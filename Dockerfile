@@ -6,4 +6,5 @@ RUN cargo build --release
 
 FROM scratch
 COPY --from=build /app/target/release/cssdiff /cssdiff
+USER 65532:65532
 ENTRYPOINT ["/cssdiff"]
