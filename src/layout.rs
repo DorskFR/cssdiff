@@ -8,6 +8,7 @@ use parley::FontContext;
 use serde::{Deserialize, Serialize};
 use style::properties::{LonghandId, PropertyDeclarationId};
 
+use crate::lang;
 use crate::lines::{self, Block, Break};
 use crate::page::{Page, Size, Source};
 
@@ -38,16 +39,20 @@ pub enum Rule {
     LineStartPunct,
     /// A last line holding a single short word
     Orphan,
+    /// French text with a breakable space before : ; ! ? » or after «, where a
+    /// line can break (needs a non-breaking space)
+    FrSpace,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 6] = [
+    pub const ALL: [Rule; 7] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
         Rule::ControlWrap,
         Rule::LineStartPunct,
         Rule::Orphan,
+        Rule::FrSpace,
     ];
 
     pub fn name(self) -> &'static str {
@@ -58,6 +63,7 @@ impl Rule {
             Rule::ControlWrap => "control-wrap",
             Rule::LineStartPunct => "line-start-punct",
             Rule::Orphan => "orphan",
+            Rule::FrSpace => "fr-space",
         }
     }
 
@@ -91,7 +97,7 @@ struct Hit {
     key: String,
     label: String,
     subject: String,
-    margin: f32,
+    margin: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,7 +110,8 @@ pub struct Finding {
     pub widths: Vec<[u32; 2]>,
     /// Pixels by which it happened at the first width: how far the text
     /// overflowed, or how far the pushed word was from fitting.
-    pub margin: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -189,10 +196,11 @@ pub fn check_page(
     if page
         .css_sources()
         .iter()
-        .any(|(css, _)| strip_comments(css).contains(":lang("))
+        .any(|(css, _)| strip_comments(css).to_ascii_lowercase().contains(":lang("))
     {
         warnings.push(
-            ":lang() selectors never match in this engine: their rules were ignored (use [lang|=\"ko\"] instead)".into(),
+            ":lang() with a list or a quoted range never matches (Chrome drops it too): its rules were ignored"
+                .into(),
         );
     }
     warnings.append(&mut page.warnings);
@@ -229,7 +237,7 @@ type HitKey = (Rule, String, String, Severity);
 
 fn group(hits: Vec<(usize, Hit)>) -> Vec<Finding> {
     let mut order: Vec<HitKey> = Vec::new();
-    let mut by_key: HashMap<HitKey, (String, Vec<usize>, f32)> = HashMap::new();
+    let mut by_key: HashMap<HitKey, (String, Vec<usize>, Option<f32>)> = HashMap::new();
     for (index, hit) in hits {
         let key = (hit.rule, hit.key, hit.subject, hit.severity);
         let entry = by_key.entry(key.clone()).or_insert_with(|| {
@@ -252,7 +260,7 @@ fn group(hits: Vec<(usize, Hit)>) -> Vec<Finding> {
                 path,
                 subject,
                 widths: ranges(&indices),
-                margin: (margin * 10.0).round() / 10.0,
+                margin: margin.map(|m| (m * 10.0).round() / 10.0),
             }
         })
         .collect()
@@ -288,11 +296,11 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
     let mut out = Vec::new();
     let lines = &block.lines;
     let doc = &page.doc;
-    let mut hit = |rule: Rule, subject: String, margin: f32| {
+    let mut hit = |rule: Rule, subject: String, margin: Option<f32>| {
         if !options.rules.contains(&rule) {
             return;
         }
-        let severity = if margin > -options.tolerance {
+        let severity = if margin.is_some_and(|m| m > -options.tolerance) {
             Severity::Uncertain
         } else {
             rule.severity()
@@ -317,7 +325,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
             continue;
         }
         if line.slack < -0.5 {
-            hit(Rule::Overflow, normalize(&line.text), line.slack);
+            hit(Rule::Overflow, normalize(&line.text), Some(line.slack));
         }
         if line.break_reason == Break::Emergency
             && let Some(next) = lines.get(i + 1)
@@ -327,7 +335,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
                 hit(
                     Rule::MidWord,
                     word.clone(),
-                    next.pull_margin.unwrap_or(f32::MIN),
+                    Some(next.pull_margin.unwrap_or(f32::MIN)),
                 );
                 split_words.push(word);
             }
@@ -338,7 +346,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
                 hit(
                     Rule::LineStartPunct,
                     format!("{} | {}", last_word(&lines[i - 1].text), first_word(text)),
-                    line.pull_margin.unwrap_or(f32::MIN),
+                    Some(line.pull_margin.unwrap_or(f32::MIN)),
                 );
             }
         }
@@ -354,7 +362,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
             hit(
                 Rule::Orphan,
                 word.to_string(),
-                last.pull_margin.unwrap_or(f32::MIN),
+                Some(last.pull_margin.unwrap_or(f32::MIN)),
             );
         }
     }
@@ -379,7 +387,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
             hit(
                 Rule::LinkSplit,
                 text,
-                lines[spans[1]].pull_margin.unwrap_or(f32::MIN),
+                Some(lines[spans[1]].pull_margin.unwrap_or(f32::MIN)),
             );
         }
     }
@@ -390,8 +398,14 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
         hit(
             Rule::ControlWrap,
             normalize(&block.text),
-            block.content_width - full,
+            Some(block.content_width - full),
         );
+    }
+
+    if lang::of(doc, block.node).is_some_and(is_french) && !in_code(page, block.node) {
+        for subject in unbound_punctuation(&block.text) {
+            hit(Rule::FrSpace, subject, None);
+        }
     }
     out
 }
@@ -424,7 +438,7 @@ fn viewport_overflow(page: &Page, size: Size) -> Vec<Hit> {
                         key,
                         label,
                         subject: "past the viewport's right edge".into(),
-                        margin: -over,
+                        margin: Some(-over),
                     });
                 }
                 continue;
@@ -521,6 +535,46 @@ fn is_closing_punct(c: char) -> bool {
             | '〗'
             | '〟'
     )
+}
+
+fn is_french(lang: &str) -> bool {
+    let lang = lang.to_ascii_lowercase();
+    lang == "fr" || lang.starts_with("fr-")
+}
+
+fn in_code(page: &Page, node: NodeId) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if ["pre", "code", "kbd", "samp"]
+            .iter()
+            .any(|tag| is_tag(page, id, tag))
+        {
+            return true;
+        }
+        current = page
+            .doc
+            .get_node(id)
+            .and_then(|n| n.layout_parent.get().or(n.parent));
+    }
+    false
+}
+
+/// Pairs of words around a space that French typography makes non-breaking:
+/// before `: ; ! ? »` and after `«`.
+fn unbound_punctuation(text: &str) -> Vec<String> {
+    let breakable = |c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}' | '\u{2007}');
+    let words: Vec<&str> = text.split(breakable).filter(|w| !w.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for pair in words.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        if after.starts_with([':', ';', '!', '?', '»']) || before.ends_with('«') {
+            let subject = format!("{before} {after}");
+            if !out.contains(&subject) {
+                out.push(subject);
+            }
+        }
+    }
+    out
 }
 
 fn word_at(text: &str, offset: usize) -> &str {
@@ -730,7 +784,7 @@ impl LayoutReport {
                 }
                 writeln!(
                     out,
-                    "    {:<9} {:<16} {:?}  {}  ({:+.1}px)",
+                    "    {:<9} {:<16} {:?}  {}{}",
                     match f.severity {
                         Severity::Error => "error",
                         Severity::Warning => "warning",
@@ -748,6 +802,8 @@ impl LayoutReport {
                         .collect::<Vec<_>>()
                         .join(", "),
                     f.margin
+                        .map(|m| format!("  ({m:+.1}px)"))
+                        .unwrap_or_default()
                 )
                 .unwrap();
             }

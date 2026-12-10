@@ -1,0 +1,7 @@
+button,
+select,
+meter,
+progress,
+input:is([type="search" i], [type="color" i], [type="checkbox" i], [type="radio" i], [type="submit" i], [type="reset" i], [type="button" i]) {
+    box-sizing: border-box;
+}

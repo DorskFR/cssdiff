@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
+use crate::lang;
+
 /// What a page's providers fetched.
 #[derive(Default)]
 pub struct Fetched {
@@ -18,6 +20,13 @@ impl Fetched {
     fn record(&mut self, url: &blitz_traits::net::Url, body: Result<Vec<u8>, String>) -> Vec<u8> {
         match body {
             Ok(bytes) => {
+                let bytes = match std::str::from_utf8(&bytes) {
+                    Ok(text) if !looks_like_font(url) => match lang::rewrite_css(text) {
+                        std::borrow::Cow::Owned(css) => css.into_bytes(),
+                        std::borrow::Cow::Borrowed(_) => bytes,
+                    },
+                    _ => bytes,
+                };
                 if looks_like_stylesheet(url) {
                     self.stylesheets
                         .push(String::from_utf8_lossy(&bytes).into_owned());

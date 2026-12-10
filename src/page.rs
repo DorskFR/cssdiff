@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use blitz_dom::{BaseDocument, DocumentConfig, Node, NodeId};
+use blitz_dom::{BaseDocument, DocumentConfig, Node, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::FontContext;
@@ -10,6 +10,7 @@ use parley::FontContext;
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 
+use crate::lang;
 use crate::net::{self, FileNetProvider, HttpNetProvider, SharedFetched};
 use crate::property::Property;
 
@@ -86,6 +87,10 @@ pub enum Source {
         agent: ureq::Agent,
     },
 }
+
+/// Chrome's `box-sizing` for form controls, which Blitz leaves `content-box`.
+static FORM_CONTROLS: std::sync::LazyLock<UserAgentStylesheet> =
+    std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("form-controls.css")));
 
 pub struct Page {
     pub doc: BaseDocument,
@@ -185,9 +190,12 @@ impl Page {
             base_url: Some(base_url),
             net_provider: Some(provider),
             font_ctx: fonts.cloned(),
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), FORM_CONTROLS.clone()],
             ..Default::default()
         };
-        let doc = HtmlDocument::from_html(html, config).into_inner();
+        let mut doc =
+            HtmlDocument::from_html(&lang::rewrite_style_elements(html), config).into_inner();
+        lang::tag(&mut doc);
         Page {
             doc,
             status,

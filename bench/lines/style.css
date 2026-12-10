@@ -1,8 +1,8 @@
 @font-face { font-family: "Latin"; src: url("fonts/latin.woff2"); }
 @font-face { font-family: "CJK"; src: url("fonts/cjk.otf"); }
 body { margin: 0; font: 16px/1.5 "Latin", "CJK"; }
-[lang|="ko"] { word-break: keep-all; }
-[lang|="ja"] { line-break: strict; }
+:lang(ko) { word-break: keep-all; }
+:lang(ja) { line-break: strict; }
 main { padding: 0 4vw; }
 h1 { font-size: 2.2rem; line-height: 1.2; width: 70%; }
 h2 { font-size: 1.4rem; width: 55%; }

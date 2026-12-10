@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod fonts;
+pub mod lang;
 pub mod layout;
 pub mod lines;
 pub mod net;
