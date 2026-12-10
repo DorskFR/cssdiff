@@ -597,14 +597,96 @@ fn server_pages_load_their_fonts_over_http() {
     assert!(run.stderr.contains("font: HTTP 404"), "{}", run.stderr);
 }
 
+fn computed(site: &Path, ids: &[&str], property: &str) -> Vec<String> {
+    let source = Source::Dir {
+        root: site.to_path_buf(),
+        base: String::new(),
+    };
+    let mut page = Page::load(&source, Path::new("index.html"), None).unwrap();
+    page.resolve_at(Size {
+        width: 400,
+        height: 800,
+    });
+    ids.iter()
+        .map(|id| {
+            let node = page.doc.query_selector(&format!("#{id}")).unwrap().unwrap();
+            page.doc.resolved_style_value(node, property)
+        })
+        .collect()
+}
+
 #[test]
-fn lang_selectors_are_reported_as_ignored() {
+fn lang_selectors_match_the_nearest_lang() {
+    let site = Site::new(
+        &[
+            (
+                "index.html",
+                r#"<!doctype html><html lang="en"><head>
+<style>p:lang(fr), span:lang(fr) { color: rgb(1, 1, 1) } :LANG(ko) b, :lang(ja) b { color: rgb(2, 2, 2) }</style>
+<link rel="stylesheet" href="s.css"></head><body>
+<p id="en">en</p>
+<div lang="fr-CA"><p id="fr">fr</p><p id="nested-en" lang="en">en <span id="deep-en">en</span></p></div>
+<div lang="KO"><b id="ko">ko</b></div>
+<p lang="ja"><b id="ja">ja</b></p>
+<p lang="de"><i id="de">de</i></p>
+</body></html>"#,
+            ),
+            ("s.css", ":lang(de) i { color: rgb(3, 3, 3) }"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        computed(
+            site.path(),
+            &["en", "fr", "nested-en", "deep-en", "ko", "ja", "de"],
+            "color"
+        ),
+        [
+            "rgb(0, 0, 0)",
+            "rgb(1, 1, 1)",
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+            "rgb(2, 2, 2)",
+            "rgb(2, 2, 2)",
+            "rgb(3, 3, 3)",
+        ]
+    );
+}
+
+#[test]
+fn lang_rules_apply_to_layout() {
     let site = Site::new(
         &[(
             "index.html",
             &page(
                 ":lang(fr) p{width:120px;overflow-wrap:anywhere}",
-                "<p>anticonstitutionnellement</p>",
+                "<div lang=fr><p>anticonstitutionnellement</p></div>",
+            ),
+        )],
+        &[TTF],
+    );
+    let run = layout(site.path(), &["-v", "400x800"]);
+    assert_eq!(
+        rules(&run),
+        vec![(
+            "error".into(),
+            "mid-word".into(),
+            "anticonstitutionnellement".into()
+        )],
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(":lang()"), "{}", run.stderr);
+}
+
+#[test]
+fn lang_forms_chrome_rejects_are_reported_as_ignored() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                ":lang(fr, de) p{width:120px;overflow-wrap:anywhere}",
+                "<div lang=fr><p>anticonstitutionnellement</p></div>",
             ),
         )],
         &[TTF],
@@ -612,8 +694,135 @@ fn lang_selectors_are_reported_as_ignored() {
     let run = layout(site.path(), &["-v", "400x800"]);
     assert!(findings(&run).is_empty());
     assert!(
-        run.stderr.contains(":lang() selectors never match"),
+        run.stderr
+            .contains(":lang() with a list or a quoted range never matches"),
         "{}",
         run.stderr
+    );
+}
+
+// Chrome's getComputedStyle() for each control with no author styles.
+const CHROME_BOX_SIZING: &[(&str, &str)] = &[
+    ("text", "content-box"),
+    ("search", "border-box"),
+    ("email", "content-box"),
+    ("url", "content-box"),
+    ("tel", "content-box"),
+    ("password", "content-box"),
+    ("number", "content-box"),
+    ("date", "content-box"),
+    ("time", "content-box"),
+    ("datetime-local", "content-box"),
+    ("month", "content-box"),
+    ("week", "content-box"),
+    ("color", "border-box"),
+    ("file", "content-box"),
+    ("range", "content-box"),
+    ("checkbox", "border-box"),
+    ("radio", "border-box"),
+    ("submit", "border-box"),
+    ("reset", "border-box"),
+    ("button", "border-box"),
+    ("image", "content-box"),
+    ("hidden", "content-box"),
+    ("BUTTON-upper", "border-box"),
+];
+
+#[test]
+fn form_controls_are_sized_like_chrome() {
+    let mut body: String = CHROME_BOX_SIZING
+        .iter()
+        .map(|(t, _)| {
+            let ty = t.strip_suffix("-upper").unwrap_or(t);
+            format!(r#"<input type="{ty}" id="i-{t}">"#)
+        })
+        .collect();
+    body.push_str(
+        r#"<button id="button">b</button><select id="select"><option>a</option></select><select id="select-multiple" multiple><option>a</option></select><textarea id="textarea"></textarea><meter id="meter"></meter><progress id="progress"></progress><fieldset id="fieldset"></fieldset><output id="output"></output>"#,
+    );
+    let site = Site::new(
+        &[(
+            "index.html",
+            &format!("<!doctype html><html><body>{body}</body></html>"),
+        )],
+        &[],
+    );
+    let mut expected: Vec<(String, String)> = CHROME_BOX_SIZING
+        .iter()
+        .map(|(t, b)| (format!("i-{t}"), b.to_string()))
+        .collect();
+    for (id, b) in [
+        ("button", "border-box"),
+        ("select", "border-box"),
+        ("select-multiple", "border-box"),
+        ("textarea", "content-box"),
+        ("meter", "border-box"),
+        ("progress", "border-box"),
+        ("fieldset", "content-box"),
+        ("output", "content-box"),
+    ] {
+        expected.push((id.into(), b.into()));
+    }
+    let ids: Vec<&str> = expected.iter().map(|(id, _)| id.as_str()).collect();
+    let got = computed(site.path(), &ids, "box-sizing");
+    let got: Vec<(String, String)> = ids.iter().map(|i| i.to_string()).zip(got).collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn padded_button_wraps_inside_its_border_box() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                "button{font:inherit;width:120px;padding:0 20px}",
+                "<button>Valider tout</button>",
+            ),
+        )],
+        &[TTF],
+    );
+    let run = layout(site.path(), &["-v", "400x800", "--rule", "control-wrap"]);
+    assert_eq!(
+        rules(&run),
+        vec![("error".into(), "control-wrap".into(), "Valider tout".into())],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn breakable_space_before_french_punctuation_is_reported() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                "",
+                "<div lang=fr><p>Impôts crypto : simplifiés et gratuits !</p>\
+                 <p>Impôts\u{a0}: simplifiés\u{202f}! « Bonjour »</p>\
+                 <pre>a ? b : c</pre><p>Lancez <code>x ? y</code></p></div>\
+                 <p lang=en>Really ?</p>",
+            ),
+        )],
+        &[TTF],
+    );
+    let run = layout(site.path(), &["--widths", "320..400", "--rule", "fr-space"]);
+    assert_eq!(
+        findings(&run)
+            .into_iter()
+            .map(|(severity, rule, _, subject, widths)| (severity, rule, subject, widths))
+            .collect::<Vec<_>>(),
+        ["crypto :", "gratuits !", "« Bonjour", "Bonjour »"].map(|s| (
+            "error".to_string(),
+            "fr-space".to_string(),
+            s.to_string(),
+            vec![[320, 400]]
+        )),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.report["pages"][0]["findings"][0]
+            .get("margin")
+            .is_none()
     );
 }

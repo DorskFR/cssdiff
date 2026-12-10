@@ -70,30 +70,29 @@ Comparing two versions in Chrome takes two dumps, about 140 s against cssdiff's 
 
 | Page | Blocks | Same breaks | Blocks ≥ 2 px from a break | Same breaks there |
 |---|---|---|---|---|
-| English | 2115 | 2089 (98.8%) | 1963 | 1941 (98.9%) |
-| French | 2115 | 2042 (96.5%) | 1923 | 1863 (96.9%) |
-| Japanese | 2115 | 2042 (96.5%) | 1892 | 1832 (96.8%) |
-| Korean | 2115 | 2080 (98.3%) | 2001 | 1972 (98.6%) |
-| **All** | **8460** | **8253 (97.6%)** | 7779 | 7608 (97.8%) |
+| English | 2115 | 2111 (99.8%) | 1958 | 1958 (100.0%) |
+| French | 2115 | 2097 (99.1%) | 1917 | 1912 (99.7%) |
+| Japanese | 2115 | 2105 (99.5%) | 1888 | 1887 (99.9%) |
+| Korean | 2115 | 2111 (99.8%) | 1998 | 1998 (100.0%) |
+| **All** | **8460** | **8424 (99.6%)** | 7761 | 7755 (99.9%) |
 
 "≥ 2 px from a break" leaves out blocks where a line was full or a pushed word missed fitting by less than 2 px, the `--tolerance` band in which `layout` reports `uncertain`. Chrome's output was identical across two runs.
 
-The 207 disagreements:
+The 36 disagreements:
 
 | Cause | Blocks |
 |---|---|
-| `<button>` text box: Chrome's user-agent stylesheet makes buttons `border-box`, Blitz's leaves them `content-box`, so cssdiff's text box is 20 px wider here | 193 |
-| A pushed word within 1 px of fitting, or a full line within 1 px of breaking | 8 |
-| Chrome breaks before `:` or `!` after a normal space (`Impôts crypto` / `: simplifiés`, `gratuitement` / `!`); cssdiff never does, so `line-start-punct` misses these | 6 |
-
-Without buttons, 7318 of 7332 blocks (99.8%) break identically.
+| `<button>` text within 2 px of a break (`width: 22%`, padded): the buttons' text boxes differ by about 1 px | 22 |
+| Chrome breaks before `:`, `!` or `?` after a normal space (`Impôts crypto` / `: simplifiés`); cssdiff never does. `fr-space` reports these spaces | 7 |
+| A pushed word within 1 px of fitting, or a full line within 1 px of breaking | 7 |
 
 ### Engine settings that change the result
 
 | Setting | Effect measured on this corpus |
 |---|---|
 | Chrome's default Linux font hinting | Glyph advances are rounded to whole pixels: a 22.4 px heading line is 576 px in Chrome, 588.7 px with `--font-render-hinting=none`, 589.1 px in cssdiff, which positions glyphs fractionally. With default hinting, agreement is 94.6% |
-| `:lang(ko)` selectors | Never match in Blitz, so `word-break: keep-all` set through `:lang()` is lost and Korean breaks between syllables: 72.8% agreement on the Korean page. `layout` warns about `:lang()`; the corpus uses `[lang\|="ko"]` |
+| Form controls' `box-sizing` | Blitz's user-agent stylesheet leaves buttons `content-box`, Chrome's makes them `border-box`. cssdiff adds Chrome's form-control `box-sizing` rules; before it did (v0.4.0), 193 button blocks disagreed and overall agreement was 97.6% |
+| `:lang()` selectors | Blitz never matches them; cssdiff rewrites `:lang(x)` to a match on the inherited `lang`. Without it, `word-break: keep-all` set through `:lang(ko)` is lost and Korean agreement drops to 72.8% |
 
 ### Speed
 

@@ -117,8 +117,9 @@ fr.html
 | `line-start-punct` | a line starting with closing punctuation (`! ? : ; » 。 」`…) | error |
 | `link-split` | a link whose text spans two lines | warning |
 | `orphan` | a last line holding one word of at most `--orphan-chars` (10) characters | warning |
+| `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
 
-Each finding lists the widths where it happens and its margin: how far the text overflowed, or how far the pushed word was from fitting. A finding within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
+Each finding lists the widths where it happens and, for layout rules, its margin: how far the text overflowed, or how far the pushed word was from fitting. A finding within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
 
 Blocks styled with `text-wrap: balance`, `text-wrap: pretty` or `hyphens: auto` are listed as `skipped`: the layout engine does not implement them.
 
@@ -172,9 +173,8 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - Values follow Firefox's engine; a feature Stylo lacks is invisible on both sides.
 - Layout never uses system fonts: text without a loaded `@font-face` font or `--font-dir` has no width, so `--mode used` sizes that depend on it differ from a browser.
 - `text-wrap: balance|pretty` and `hyphens: auto` are not implemented: `layout` skips those blocks.
-- Chrome can start a line with `:` or `!` that follows a normal space (French typography); the layout engine never breaks there, so `line-start-punct` cannot see it. Use a non-breaking space before them.
-- `:lang()` selectors never match, so their rules are ignored (`layout` warns). `[lang|="ko"]` works.
-- The user-agent stylesheet differs from Chrome's in places: buttons are `content-box`, so padded buttons without a `box-sizing` reset get a wider text box than in Chrome.
+- Chrome can start a line with `:` or `!` that follows a normal space; the layout engine never breaks there, so `line-start-punct` cannot see it. `fr-space` reports those spaces in French text.
+- `:lang()` matches like Chrome's for a single range (`:lang(ko)`). Lists and quoted ranges never match, as in Chrome, and `layout` warns about them.
 
 ## Development
 
