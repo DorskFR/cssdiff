@@ -54,6 +54,24 @@ pub fn plan(before: &Path, after: &Path) -> Result<Plan> {
     }
 }
 
+/// The root and pages of one site: a file, or every `*.html` of a directory.
+pub fn pages(path: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
+    if !path.exists() {
+        bail!("{} does not exist", path.display());
+    }
+    if path.is_dir() {
+        return Ok((path.to_path_buf(), html_files(path)?));
+    }
+    let root = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok((
+        root,
+        vec![PathBuf::from(path.file_name().unwrap_or_default())],
+    ))
+}
+
 /// Compare the same routes on two servers.
 pub fn plan_routes(routes: &[String]) -> Plan {
     Plan {

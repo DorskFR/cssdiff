@@ -5,11 +5,12 @@ use anyhow::{Context, Result};
 use blitz_dom::{BaseDocument, DocumentConfig, Node, NodeId};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
+use parley::FontContext;
 
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 
-use crate::net::{self, FileNetProvider, HttpNetProvider};
+use crate::net::{self, FileNetProvider, HttpNetProvider, SharedFetched};
 use crate::property::Property;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +94,8 @@ pub struct Page {
     /// `url("<origin>/`, rewritten to `url("/` so both servers compare equal.
     origin_url: Option<String>,
     pub warnings: Vec<String>,
-    fetch_warnings: Arc<std::sync::Mutex<Vec<String>>>,
+    pub font_warnings: Vec<String>,
+    fetched: SharedFetched,
 }
 
 /// An element (or one of its `::before`/`::after` pseudo-elements) that has styles.
@@ -108,14 +110,20 @@ pub struct Entry {
 
 impl Page {
     /// Load the page at `relative` (a file path or a route) from `source`.
-    pub fn load(source: &Source, relative: &Path) -> Result<Page> {
+    /// `fonts` replaces the default font context, which holds no fonts.
+    pub fn load(source: &Source, relative: &Path, fonts: Option<&FontContext>) -> Result<Page> {
         match source {
-            Source::Dir { root, base } => Self::load_file(root, base, relative),
-            Source::Http { origin, agent } => Self::load_http(origin, agent, relative),
+            Source::Dir { root, base } => Self::load_file(root, base, relative, fonts),
+            Source::Http { origin, agent } => Self::load_http(origin, agent, relative, fonts),
         }
     }
 
-    fn load_file(root: &Path, base: &str, relative: &Path) -> Result<Page> {
+    fn load_file(
+        root: &Path,
+        base: &str,
+        relative: &Path,
+        fonts: Option<&FontContext>,
+    ) -> Result<Page> {
         let path = root.join(relative);
         let html = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -123,7 +131,7 @@ impl Page {
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let (provider, fetch_warnings) = FileNetProvider::new(root.to_path_buf(), base);
+        let (provider, fetched) = FileNetProvider::new(root.to_path_buf(), base);
         let base_url = format!(
             "file://{}/{}",
             base.trim_end_matches('/'),
@@ -133,25 +141,32 @@ impl Page {
             &html,
             base_url,
             Arc::new(provider),
-            fetch_warnings,
+            fetched,
+            fonts,
             None,
             None,
         ))
     }
 
-    fn load_http(origin: &url::Url, agent: &ureq::Agent, route: &Path) -> Result<Page> {
+    fn load_http(
+        origin: &url::Url,
+        agent: &ureq::Agent,
+        route: &Path,
+        fonts: Option<&FontContext>,
+    ) -> Result<Page> {
         let url = origin
             .join(&route.to_string_lossy())
             .with_context(|| format!("invalid route {}", route.display()))?;
         let (status, body, final_url) =
             net::get(agent, url.as_str()).map_err(anyhow::Error::msg)?;
         let html = String::from_utf8_lossy(&body);
-        let (provider, fetch_warnings) = HttpNetProvider::new(agent.clone());
+        let (provider, fetched) = HttpNetProvider::new(agent.clone());
         Ok(Self::parse(
             &html,
             final_url,
             Arc::new(provider),
-            fetch_warnings,
+            fetched,
+            fonts,
             Some(status),
             Some(format!("url(\"{}/", origin.origin().ascii_serialization())),
         ))
@@ -161,13 +176,15 @@ impl Page {
         html: &str,
         base_url: String,
         provider: Arc<dyn blitz_traits::net::NetProvider>,
-        fetch_warnings: Arc<std::sync::Mutex<Vec<String>>>,
+        fetched: SharedFetched,
+        fonts: Option<&FontContext>,
         status: Option<u16>,
         origin_url: Option<String>,
     ) -> Page {
         let config = DocumentConfig {
             base_url: Some(base_url),
             net_provider: Some(provider),
+            font_ctx: fonts.cloned(),
             ..Default::default()
         };
         let doc = HtmlDocument::from_html(html, config).into_inner();
@@ -176,7 +193,8 @@ impl Page {
             status,
             origin_url,
             warnings: Vec::new(),
-            fetch_warnings,
+            font_warnings: Vec::new(),
+            fetched,
         }
     }
 
@@ -188,8 +206,38 @@ impl Page {
             ColorScheme::Light,
         ));
         self.doc.resolve(0.0);
-        self.warnings
-            .extend(self.fetch_warnings.lock().unwrap().drain(..));
+        let mut fetched = self.fetched.lock().unwrap();
+        self.warnings.append(&mut fetched.stylesheet_warnings);
+        self.font_warnings.append(&mut fetched.font_warnings);
+    }
+
+    /// Every stylesheet's source: loaded files, `<style>` and `style=""`.
+    pub fn css_sources(&self) -> Vec<(String, Option<NodeId>)> {
+        let mut out: Vec<(String, Option<NodeId>)> = self
+            .fetched
+            .lock()
+            .unwrap()
+            .stylesheets
+            .iter()
+            .map(|css| (css.clone(), None))
+            .collect();
+        let mut stack = vec![self.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.get_node(id) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            let Some(data) = node.element_data() else {
+                continue;
+            };
+            if &*data.name.local == "style" {
+                out.push((node.text_content(), None));
+            }
+            if let Some(style) = node.attr(blitz_dom::local_name!("style")) {
+                out.push((style.to_string(), Some(id)));
+            }
+        }
+        out
     }
 
     /// Set (or clear) `state` on every element at once, then restyle.

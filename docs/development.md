@@ -13,11 +13,16 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Path | Content |
 |---|---|
 | `src/page.rs` | Loads a page into Blitz, resolves it at a viewport, walks elements and pseudo-elements |
+| `src/fonts.rs` | Font context for `--font-dir` |
+| `src/lines.rs` | Every laid-out line: text, width, slack, break reason, owning elements |
+| `src/layout.rs` | `cssdiff layout` rules, width ranges and baseline |
 | `src/net.rs` | Serves `file://` URLs from the site directory, strips `--base` |
 | `src/property.rs` | Compared properties: every physical longhand, logical ones dropped |
 | `src/diff.rs` | Pairs elements by structural path, compares values, memoizes per shared `ComputedValues` |
 | `src/report.rs` | Groups identical changes across viewports, text and JSON output |
 | `examples/dump.rs` | Dumps every computed value of a site as JSON, for engine comparisons |
+| `examples/lines.rs` | Dumps every block's line breaks at every width, for engine comparisons |
+| `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license) |
 | `bench/` | Validation against Chrome and timing ([benchmark.md](benchmark.md)) |
 
 ## Demo GIF
@@ -45,4 +50,13 @@ bench/run.sh SITE_DIR /base-path                      # Chrome vs cssdiff per ed
 ```sh
 cargo run --release --example dump -- SITE_DIR /base-path 375x812,768x1024,1440x900 > bench/work/cssdiff.json
 python3 bench/agreement.py bench/work/chrome-base.json bench/work/cssdiff.json
+```
+
+### Line breaks
+
+Requires Node (`cd bench && npm ci`), a Chromium headless shell and `uvx` (the script subsets Noto Sans CJK with fontTools).
+
+```sh
+bench/lines.sh                  # every 8px from 320 to 1440 on bench/lines/
+bench/lines.sh 320..1440:1      # every width
 ```

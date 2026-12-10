@@ -1,0 +1,16 @@
+@font-face { font-family: "Latin"; src: url("fonts/latin.woff2"); }
+@font-face { font-family: "CJK"; src: url("fonts/cjk.otf"); }
+body { margin: 0; font: 16px/1.5 "Latin", "CJK"; }
+[lang|="ko"] { word-break: keep-all; }
+[lang|="ja"] { line-break: strict; }
+main { padding: 0 4vw; }
+h1 { font-size: 2.2rem; line-height: 1.2; width: 70%; }
+h2 { font-size: 1.4rem; width: 55%; }
+.lead { width: 80%; }
+.narrow { width: 38%; }
+.cards { display: flex; gap: 12px; }
+.card { flex: 1; min-width: 0; }
+.tabs { display: flex; gap: 4px; }
+.tabs a { flex: 1; min-width: 0; display: block; padding: 4px; }
+button { font: inherit; width: 22%; padding: 4px 8px; }
+small { display: block; width: 30%; font-size: 13px; }

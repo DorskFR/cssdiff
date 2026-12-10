@@ -53,3 +53,52 @@ hyperfine -N --warmup 2 --runs 15 \
 | Chrome, one version (median of 33 dumps) | 71 s | |
 
 Comparing two versions in Chrome takes two dumps, about 140 s against cssdiff's 0.42 s. Each Chrome dump reads 249 properties of every element at 3 viewports through `getComputedStyle()` and serializes them out of the page; cssdiff reads values in-process and serializes each shared style once.
+
+## Line breaks
+
+`cssdiff layout` and `--lines` depend on where text wraps. `bench/lines.sh` compares every text block's line breaks with Chrome's: for each block, both engines must produce the same lines, word for word.
+
+| | |
+|---|---|
+| Corpus | [`bench/lines/`](../bench/lines): the same landing page in French, English, Korean (`word-break: keep-all`) and Japanese (`line-break: strict`); headings, paragraphs, inline links, flex cards, tabs, buttons, percentage widths |
+| Fonts | DejaVu Sans (Latin subset, WOFF2) and Noto Sans CJK JP (subset to the corpus), loaded with `@font-face` |
+| Widths | 320 to 1440 px every 8 px (141 widths), height 900 |
+| Reference | Chrome for Testing 159 headless shell, `--font-render-hinting=none`; lines read from per-character `Range.getClientRects()` |
+| Machine | Intel i7-12700 |
+
+### Agreement
+
+| Page | Blocks | Same breaks | Blocks ≥ 2 px from a break | Same breaks there |
+|---|---|---|---|---|
+| English | 2115 | 2089 (98.8%) | 1963 | 1941 (98.9%) |
+| French | 2115 | 2042 (96.5%) | 1923 | 1863 (96.9%) |
+| Japanese | 2115 | 2042 (96.5%) | 1892 | 1832 (96.8%) |
+| Korean | 2115 | 2080 (98.3%) | 2001 | 1972 (98.6%) |
+| **All** | **8460** | **8253 (97.6%)** | 7779 | 7608 (97.8%) |
+
+"≥ 2 px from a break" leaves out blocks where a line was full or a pushed word missed fitting by less than 2 px, the `--tolerance` band in which `layout` reports `uncertain`. Chrome's output was identical across two runs.
+
+The 207 disagreements:
+
+| Cause | Blocks |
+|---|---|
+| `<button>` text box: Chrome's user-agent stylesheet makes buttons `border-box`, Blitz's leaves them `content-box`, so cssdiff's text box is 20 px wider here | 193 |
+| A pushed word within 1 px of fitting, or a full line within 1 px of breaking | 8 |
+| Chrome breaks before `:` or `!` after a normal space (`Impôts crypto` / `: simplifiés`, `gratuitement` / `!`); cssdiff never does, so `line-start-punct` misses these | 6 |
+
+Without buttons, 7318 of 7332 blocks (99.8%) break identically.
+
+### Engine settings that change the result
+
+| Setting | Effect measured on this corpus |
+|---|---|
+| Chrome's default Linux font hinting | Glyph advances are rounded to whole pixels: a 22.4 px heading line is 576 px in Chrome, 588.7 px with `--font-render-hinting=none`, 589.1 px in cssdiff, which positions glyphs fractionally. With default hinting, agreement is 94.6% |
+| `:lang(ko)` selectors | Never match in Blitz, so `word-break: keep-all` set through `:lang()` is lost and Korean breaks between syllables: 72.8% agreement on the Korean page. `layout` warns about `:lang()`; the corpus uses `[lang\|="ko"]` |
+
+### Speed
+
+| | Wall time |
+|---|---|
+| cssdiff, 4 pages × 141 widths, line dump | 0.06 s |
+| Chrome, same dump | 3.29 s |
+| `cssdiff layout --widths 320..1440` (1121 widths × 4 pages, every rule) | 0.12 s, 19 MB |

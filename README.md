@@ -17,6 +17,7 @@ cssdiff main/dist branch/dist                 # every page, three default viewpo
 cssdiff -v 390x844,1280x800 a.html b.html     # two files, custom viewports
 cssdiff -b /docs --json old/ new/             # site served under /docs, JSON report
 cssdiff -r routes.txt http://localhost:3001 http://localhost:3002   # server-rendered site
+cssdiff layout --widths 320..1440 dist        # text that wraps or overflows badly, at every width
 ```
 
 ## Install
@@ -75,6 +76,14 @@ cssdiff --mode used before/ after/
 
 `--mode used` returns what `getComputedStyle()` returns: `width`, `height`, margins, padding and insets as laid-out pixels.
 
+### Compare line breaks
+
+```sh
+cssdiff --lines before/ after/
+```
+
+`--lines` also reports text that wraps differently, e.g. `lines: 2 lines: "crypto : | simplifiés" → 3 lines: …`. It needs the site's fonts: see [Fonts](#fonts).
+
 ### Check interaction states
 
 ```sh
@@ -82,6 +91,53 @@ cssdiff --hover --focus --active before/ after/
 ```
 
 Each flag adds a pass with that state forced on every element at once. Changes that appear only in that pass are reported as `:hover only` (`1440x900:hover` in JSON).
+
+## Check text layout
+
+`cssdiff layout` checks one version of a site and reports text that wraps or overflows badly:
+
+```console
+$ cssdiff layout --widths 320..1440 --rule overflow,mid-word site/fr.html
+fr.html
+  html > body > main > h1
+    error     overflow         "investisseurs"  320–353px  (-23.9px)
+    uncertain overflow         "investisseurs"  354–355px  (-1.9px)
+  html > body > main > nav.tabs > a[2]
+    error     overflow         "Transactions"  320–470px  (-36.9px)
+    uncertain overflow         "Transactions"  471–478px, 480px  (-1.9px)
+  …
+1 page(s) × 1121 viewport(s): 11 error(s), 0 warning(s), 22 uncertain, 0 skipped, 0 fixed in 125ms
+```
+
+| Rule | Reports | Severity |
+|---|---|---|
+| `mid-word` | a word split across two lines | error |
+| `overflow` | a line wider than its box, or a box past the viewport's right edge | error |
+| `control-wrap` | a `button`, `summary`, `label`, `[role=button]` or `[role=tab]` whose text wraps | error |
+| `line-start-punct` | a line starting with closing punctuation (`! ? : ; » 。 」`…) | error |
+| `link-split` | a link whose text spans two lines | warning |
+| `orphan` | a last line holding one word of at most `--orphan-chars` (10) characters | warning |
+
+Each finding lists the widths where it happens and its margin: how far the text overflowed, or how far the pushed word was from fitting. A finding within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
+
+Blocks styled with `text-wrap: balance`, `text-wrap: pretty` or `hyphens: auto` are listed as `skipped`: the layout engine does not implement them.
+
+To adopt it on a site with existing findings, record them and fail only on new ones:
+
+```sh
+cssdiff layout --widths 320..1440 --write-baseline layout-baseline.json dist/
+cssdiff layout --widths 320..1440 --baseline layout-baseline.json dist/
+```
+
+Agreement with Chrome's line breaks: [docs/benchmark.md](docs/benchmark.md#line-breaks).
+
+## Fonts
+
+Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and not checked. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
+
+```sh
+cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
+```
 
 ## Configuration
 
@@ -94,6 +150,8 @@ Each flag adds a pass with that state forced on every element at once. Changes t
 | `-p, --property` / `-i, --ignore` | all 249 physical longhands | Properties compared |
 | `-m, --mode` | `computed` | `computed` or `used` values |
 | `--hover`, `--focus`, `--active` | off | Also compare with that state forced on every element |
+| `--lines` | off | Also compare where text wraps |
+| `--font-dir` | none | Fallback fonts (repeatable) |
 | `-j, --jobs` | CPU count | Pages processed in parallel |
 
 The full list is in `cssdiff --help`.
@@ -108,10 +166,15 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 
 - No JavaScript runs. Client-rendered pages need a pre-rendered build or a server render.
 - Servers are fetched over `http://` only, without compression.
+- A site directory literally named `layout` must be passed as `./layout`.
 - States are forced on every element at once: `:not(:hover)` never matches, and competing state rules on nested elements can mask each other.
 - `:focus-visible` and `:focus-within` never match.
 - Values follow Firefox's engine; a feature Stylo lacks is invisible on both sides.
-- `--mode used` lays out without system fonts: text-dependent sizes differ from a browser but stay deterministic.
+- Layout never uses system fonts: text without a loaded `@font-face` font or `--font-dir` has no width, so `--mode used` sizes that depend on it differ from a browser.
+- `text-wrap: balance|pretty` and `hyphens: auto` are not implemented: `layout` skips those blocks.
+- Chrome can start a line with `:` or `!` that follows a normal space (French typography); the layout engine never breaks there, so `line-start-punct` cannot see it. Use a non-breaking space before them.
+- `:lang()` selectors never match, so their rules are ignored (`layout` warns). `[lang|="ko"]` works.
+- The user-agent stylesheet differs from Chrome's in places: buttons are `content-box`, so padded buttons without a `box-sizing` reset get a wider text box than in Chrome.
 
 ## Development
 

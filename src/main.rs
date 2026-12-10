@@ -1,24 +1,29 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
-use cssdiff::diff::{Sources, diff_page};
+use cssdiff::diff::{Options, Sources, diff_page};
+use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity};
 use cssdiff::page::Source;
-use cssdiff::report::{PageReport, Report};
-use cssdiff::{Mode, Size, State, property, site};
+use cssdiff::report::Report;
+use cssdiff::{Mode, Size, State, fonts, parallel, property, site};
 
 /// Compare the computed styles of every element of two versions of a page or
 /// site, at every viewport, without a browser.
 ///
 /// Exits 0 when identical, 1 when computed styles differ, 2 on error.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// HTML file, directory or `http://` server of the reference version
     #[arg(required_unless_present = "list_properties")]
     before: Option<String>,
@@ -68,9 +73,125 @@ struct Cli {
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
+    /// Also compare where text wraps: line count and break positions
+    #[arg(long)]
+    lines: bool,
+    /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
+    /// fonts are missing (repeatable)
+    #[arg(long = "font-dir")]
+    font_dirs: Vec<PathBuf>,
     /// Pages processed in parallel (default: number of CPUs)
     #[arg(short, long)]
     jobs: Option<usize>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Report text that wraps or overflows badly in one version of a site.
+    ///
+    /// Exits 0 when no error is found, 1 on errors, 2 on failure.
+    Layout(LayoutArgs),
+}
+
+#[derive(clap::Args)]
+struct LayoutArgs {
+    /// HTML file, directory or `http://` server
+    site: String,
+    /// Routes to fetch from the server: `/path` values, or files listing one
+    /// route per line (repeatable or comma separated)
+    #[arg(short, long, value_delimiter = ',')]
+    routes: Vec<String>,
+    /// Seconds allowed per HTTP request
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+    /// URL path prefix the site is served under
+    #[arg(short, long, default_value = "")]
+    base: String,
+    /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated)
+    #[arg(
+        short,
+        long = "viewport",
+        value_delimiter = ',',
+        default_value = "375x812,768x1024,1440x900",
+        conflicts_with = "widths"
+    )]
+    viewports: Vec<Size>,
+    /// Check every width of a range, `MIN..MAX` or `MIN..MAX:STEP` (e.g. `320..1440`)
+    #[arg(short, long)]
+    widths: Option<WidthRange>,
+    /// Viewport height used with --widths
+    #[arg(long, default_value_t = 900)]
+    height: u32,
+    /// Only apply these rules (repeatable or comma separated)
+    #[arg(long = "rule", value_enum, value_delimiter = ',')]
+    rules: Vec<Rule>,
+    /// Skip these rules (repeatable or comma separated)
+    #[arg(long = "ignore-rule", value_enum, value_delimiter = ',')]
+    ignore_rules: Vec<Rule>,
+    /// Pixels within which a finding is `uncertain` instead of an error:
+    /// another engine's font rounding may decide either way
+    #[arg(long, default_value_t = 2.0)]
+    tolerance: f32,
+    /// Longest single word reported as an orphan, in characters
+    #[arg(long, default_value_t = 10)]
+    orphan_chars: usize,
+    /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
+    /// fonts are missing (repeatable)
+    #[arg(long = "font-dir")]
+    font_dirs: Vec<PathBuf>,
+    /// Ignore the findings recorded in this file; report the ones that are gone
+    #[arg(long, conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+    /// Record the current findings in this file and exit 0
+    #[arg(long)]
+    write_baseline: Option<PathBuf>,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+    /// Pages processed in parallel (default: number of CPUs)
+    #[arg(short, long)]
+    jobs: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct WidthRange {
+    min: u32,
+    max: u32,
+    step: u32,
+}
+
+impl std::str::FromStr for WidthRange {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (range, step) = s.split_once(':').unwrap_or((s, "1"));
+        let (min, max) = range
+            .split_once("..")
+            .ok_or_else(|| format!("widths must be MIN..MAX[:STEP], got {s:?}"))?;
+        let parse = |v: &str| {
+            v.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("invalid width {v:?} in {s:?}"))
+        };
+        let (min, max, step) = (parse(min)?, parse(max)?, parse(step)?);
+        if min > max {
+            return Err(format!("{min} is larger than {max} in {s:?}"));
+        }
+        Ok(WidthRange { min, max, step })
+    }
+}
+
+fn jobs(jobs: Option<usize>) -> usize {
+    jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn font_context(dirs: &[PathBuf]) -> Result<Option<parley::FontContext>> {
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    fonts::context(dirs).map(Some)
 }
 
 /// `Some(origin)` when `arg` is a server URL.
@@ -86,7 +207,12 @@ fn server(arg: &str) -> Result<Option<url::Url>> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Command::Layout(args)) => run_layout(args),
+        None => run(cli),
+    };
+    match result {
         Ok(true) => ExitCode::from(1),
         Ok(false) => ExitCode::SUCCESS,
         Err(e) => {
@@ -158,51 +284,29 @@ fn run(cli: Cli) -> Result<bool> {
         }
         _ => bail!("compare two servers, or two local files or directories"),
     };
+    let fonts = font_context(&cli.font_dirs)?;
     let sources = Sources {
         before: &before,
         after: &after,
+        fonts: fonts.as_ref(),
     };
-    let jobs = cli
-        .jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-        .clamp(1, plan.pairs.len().max(1));
-
-    let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<PageReport>>>> =
-        Mutex::new((0..plan.pairs.len()).map(|_| None).collect());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((b, a)) = plan.pairs.get(i) else {
-                        break;
-                    };
-                    let name = if b == a {
-                        b.display().to_string()
-                    } else {
-                        format!("{} → {}", b.display(), a.display())
-                    };
-                    let result = diff_page(
-                        &sources,
-                        b,
-                        a,
-                        &cli.viewports,
-                        &properties,
-                        cli.mode,
-                        &states,
-                    )
-                    .map(|d| Report::page(name, d));
-                    results.lock().unwrap()[i] = Some(result);
-                }
-            });
-        }
+    let options = Options {
+        viewports: &cli.viewports,
+        properties: &properties,
+        mode: cli.mode,
+        states: &states,
+        lines: cli.lines,
+    };
+    let results = parallel(plan.pairs.len(), jobs(cli.jobs), |i| {
+        let (b, a) = &plan.pairs[i];
+        let name = if b == a {
+            b.display().to_string()
+        } else {
+            format!("{} → {}", b.display(), a.display())
+        };
+        diff_page(&sources, b, a, &options).map(|d| Report::page(name, d))
     });
-
-    let mut pages = Vec::new();
-    for r in results.into_inner().unwrap() {
-        pages.push(r.expect("every page is processed")?);
-    }
+    let pages = results.into_iter().collect::<Result<Vec<_>>>()?;
     let report = Report {
         viewports: cli.viewports.iter().map(Size::to_string).collect(),
         pages,
@@ -245,4 +349,96 @@ fn run(cli: Cli) -> Result<bool> {
         start.elapsed()
     );
     Ok(report.has_differences())
+}
+
+fn run_layout(args: LayoutArgs) -> Result<bool> {
+    let start = Instant::now();
+    let (source, pages) = match server(&args.site)? {
+        Some(origin) => {
+            let routes = site::routes(&args.routes)?;
+            if routes.is_empty() {
+                bail!("checking a server needs --routes");
+            }
+            let agent = cssdiff::net::agent(std::time::Duration::from_secs(args.timeout));
+            (
+                Source::Http { origin, agent },
+                routes.into_iter().map(PathBuf::from).collect(),
+            )
+        }
+        None => {
+            if !args.routes.is_empty() {
+                bail!("--routes only applies to an http:// server");
+            }
+            let (root, pages) = site::pages(Path::new(&args.site))?;
+            (
+                Source::Dir {
+                    root,
+                    base: args.base.clone(),
+                },
+                pages,
+            )
+        }
+    };
+    let viewports: Vec<Size> = match args.widths {
+        Some(r) => (r.min..=r.max)
+            .step_by(r.step as usize)
+            .map(|width| Size {
+                width,
+                height: args.height,
+            })
+            .collect(),
+        None => args.viewports.clone(),
+    };
+    let options = layout::Options {
+        rules: Rule::ALL
+            .into_iter()
+            .filter(|r| args.rules.is_empty() || args.rules.contains(r))
+            .filter(|r| !args.ignore_rules.contains(r))
+            .collect(),
+        tolerance: args.tolerance,
+        orphan_chars: args.orphan_chars,
+    };
+    let fonts = font_context(&args.font_dirs)?;
+    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+        layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
+    });
+    let mut checked = results.into_iter().collect::<Result<Vec<_>>>()?;
+    layout::resolve_widths(&mut checked, &viewports);
+
+    if let Some(path) = &args.write_baseline {
+        Baseline::of(&checked).write(path)?;
+    }
+    let fixed = match &args.baseline {
+        Some(path) => Baseline::read(path)?.apply(&mut checked),
+        None => Vec::new(),
+    };
+    let report = LayoutReport {
+        viewports: viewports.iter().map(Size::to_string).collect(),
+        pages: checked,
+        fixed,
+    };
+    for page in &report.pages {
+        for w in &page.warnings {
+            eprintln!("warning: {}: {w}", page.page);
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.to_text());
+    }
+    let errors = report.count(Severity::Error);
+    let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
+    eprintln!(
+        "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} skipped, {} fixed in {:.0?}",
+        report.pages.len(),
+        viewports.len(),
+        errors,
+        report.count(Severity::Warning),
+        report.count(Severity::Uncertain),
+        skipped,
+        report.fixed.len(),
+        start.elapsed()
+    );
+    Ok(args.write_baseline.is_none() && errors > 0)
 }
