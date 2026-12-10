@@ -3,29 +3,61 @@ use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
+/// What a page's providers fetched.
+#[derive(Default)]
+pub struct Fetched {
+    pub stylesheet_warnings: Vec<String>,
+    pub font_warnings: Vec<String>,
+    /// Bodies of the stylesheets that loaded.
+    pub stylesheets: Vec<String>,
+}
+
+pub type SharedFetched = Arc<Mutex<Fetched>>;
+
+impl Fetched {
+    fn record(&mut self, url: &blitz_traits::net::Url, body: Result<Vec<u8>, String>) -> Vec<u8> {
+        match body {
+            Ok(bytes) => {
+                if looks_like_stylesheet(url) {
+                    self.stylesheets
+                        .push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                bytes
+            }
+            Err(warning) => {
+                if looks_like_stylesheet(url) {
+                    self.stylesheet_warnings.push(warning);
+                } else if looks_like_font(url) {
+                    self.font_warnings.push(warning);
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// Serves `file:///…` URLs from `root`, so root-relative and relative hrefs in a
 /// built site resolve against the site directory. Anything else resolves to an
 /// empty body, because a fetch that never completes blocks the document's
-/// render forever. Only failed stylesheets are reported: images and fonts do
-/// not change computed values.
+/// render forever.
 pub struct FileNetProvider {
     root: PathBuf,
     base: String,
-    warnings: Arc<Mutex<Vec<String>>>,
+    fetched: SharedFetched,
 }
 
 impl FileNetProvider {
     /// `base` is the URL path prefix the site is served under (`/docs`), which
     /// is stripped before mapping a URL onto `root`.
-    pub fn new(root: PathBuf, base: &str) -> (Self, Arc<Mutex<Vec<String>>>) {
-        let warnings = Arc::new(Mutex::new(Vec::new()));
+    pub fn new(root: PathBuf, base: &str) -> (Self, SharedFetched) {
+        let fetched = SharedFetched::default();
         (
             Self {
                 root,
                 base: base.trim_end_matches('/').to_string(),
-                warnings: warnings.clone(),
+                fetched: fetched.clone(),
             },
-            warnings,
+            fetched,
         )
     }
 
@@ -49,35 +81,27 @@ impl FileNetProvider {
 
 impl NetProvider for FileNetProvider {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        let body = match self.read(&request) {
-            Ok(bytes) => bytes,
-            Err(warning) => {
-                if looks_like_stylesheet(&request.url) {
-                    self.warnings.lock().unwrap().push(warning);
-                }
-                Vec::new()
-            }
-        };
+        let body = self.read(&request);
+        let body = self.fetched.lock().unwrap().record(&request.url, body);
         handler.bytes(request.url.to_string(), Bytes::from(body));
     }
 }
 
-/// Fetches `http://` URLs. A failed stylesheet is reported and loads empty,
-/// like a missing local file.
+/// Fetches `http://` URLs. A failed fetch loads empty, like a missing local file.
 pub struct HttpNetProvider {
     agent: ureq::Agent,
-    warnings: Arc<Mutex<Vec<String>>>,
+    fetched: SharedFetched,
 }
 
 impl HttpNetProvider {
-    pub fn new(agent: ureq::Agent) -> (Self, Arc<Mutex<Vec<String>>>) {
-        let warnings = Arc::new(Mutex::new(Vec::new()));
+    pub fn new(agent: ureq::Agent) -> (Self, SharedFetched) {
+        let fetched = SharedFetched::default();
         (
             Self {
                 agent,
-                warnings: warnings.clone(),
+                fetched: fetched.clone(),
             },
-            warnings,
+            fetched,
         )
     }
 }
@@ -86,23 +110,11 @@ impl NetProvider for HttpNetProvider {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
         let body = match get(&self.agent, &url) {
-            Ok((200..=299, body, _)) => body,
-            Ok((status, _, _)) => {
-                if looks_like_stylesheet(&request.url) {
-                    self.warnings
-                        .lock()
-                        .unwrap()
-                        .push(format!("HTTP {status}: {url}"));
-                }
-                Vec::new()
-            }
-            Err(e) => {
-                if looks_like_stylesheet(&request.url) {
-                    self.warnings.lock().unwrap().push(e);
-                }
-                Vec::new()
-            }
+            Ok((200..=299, body, _)) => Ok(body),
+            Ok((status, _, _)) => Err(format!("HTTP {status}: {url}")),
+            Err(e) => Err(e),
         };
+        let body = self.fetched.lock().unwrap().record(&request.url, body);
         handler.bytes(url, Bytes::from(body));
     }
 }
@@ -131,6 +143,18 @@ pub fn agent(timeout: std::time::Duration) -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+fn looks_like_font(url: &blitz_traits::net::Url) -> bool {
+    match url.scheme() {
+        "data" => url.path().starts_with("font/") || url.path().starts_with("application/font"),
+        _ => {
+            let path = url.path().to_ascii_lowercase();
+            [".woff2", ".woff", ".ttf", ".otf", ".ttc"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
+        }
+    }
 }
 
 fn looks_like_stylesheet(url: &blitz_traits::net::Url) -> bool {

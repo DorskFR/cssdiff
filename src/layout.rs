@@ -1,0 +1,771 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use blitz_dom::NodeId;
+use parley::FontContext;
+use serde::{Deserialize, Serialize};
+use style::properties::{LonghandId, PropertyDeclarationId};
+
+use crate::lines::{self, Block, Break};
+use crate::page::{Page, Size, Source};
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Rule {
+    /// A word split across two lines
+    MidWord,
+    /// A line wider than its box, or a box past the viewport's right edge
+    Overflow,
+    /// A link whose text spans two lines
+    LinkSplit,
+    /// A button, tab, label or summary whose text wraps
+    ControlWrap,
+    /// A line that starts with closing punctuation
+    LineStartPunct,
+    /// A last line holding a single short word
+    Orphan,
+}
+
+impl Rule {
+    pub const ALL: [Rule; 6] = [
+        Rule::MidWord,
+        Rule::Overflow,
+        Rule::LinkSplit,
+        Rule::ControlWrap,
+        Rule::LineStartPunct,
+        Rule::Orphan,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Rule::MidWord => "mid-word",
+            Rule::Overflow => "overflow",
+            Rule::LinkSplit => "link-split",
+            Rule::ControlWrap => "control-wrap",
+            Rule::LineStartPunct => "line-start-punct",
+            Rule::Orphan => "orphan",
+        }
+    }
+
+    fn severity(self) -> Severity {
+        match self {
+            Rule::LinkSplit | Rule::Orphan => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+    /// Within `tolerance` of not happening: font rounding in another engine
+    /// can decide either way.
+    Uncertain,
+}
+
+pub struct Options {
+    pub rules: Vec<Rule>,
+    pub tolerance: f32,
+    pub orphan_chars: usize,
+}
+
+struct Hit {
+    rule: Rule,
+    severity: Severity,
+    key: String,
+    label: String,
+    subject: String,
+    margin: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Finding {
+    pub rule: Rule,
+    pub severity: Severity,
+    pub element: String,
+    pub path: String,
+    pub subject: String,
+    pub widths: Vec<[u32; 2]>,
+    /// Pixels by which it happened at the first width: how far the text
+    /// overflowed, or how far the pushed word was from fitting.
+    pub margin: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Skipped {
+    pub element: String,
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PageLayout {
+    pub page: String,
+    pub findings: Vec<Finding>,
+    pub skipped: Vec<Skipped>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BaselineEntry {
+    pub page: String,
+    pub path: String,
+    pub rule: Rule,
+    pub subject: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Baseline {
+    pub findings: Vec<BaselineEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LayoutReport {
+    pub viewports: Vec<String>,
+    pub pages: Vec<PageLayout>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<BaselineEntry>,
+}
+
+pub fn check_page(
+    source: &Source,
+    relative: &Path,
+    viewports: &[Size],
+    fonts: Option<&FontContext>,
+    options: &Options,
+) -> Result<PageLayout> {
+    let mut page = Page::load(source, relative, fonts)?;
+    let name = relative.display().to_string();
+    let mut warnings = Vec::new();
+    if let Some(status) = page.status.filter(|s| !(200..300).contains(s)) {
+        warnings.push(format!("HTTP status {status}"));
+    }
+    let mut unemulated: Option<HashMap<NodeId, &'static str>> = None;
+    let mut skipped: BTreeMap<String, Skipped> = BTreeMap::new();
+    let mut fontless: BTreeSet<String> = BTreeSet::new();
+    let mut hits: Vec<(usize, Hit)> = Vec::new();
+    for (index, &size) in viewports.iter().enumerate() {
+        page.resolve_at(size);
+        let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
+        for block in lines::blocks(&page) {
+            if block.has_no_font() {
+                fontless.insert(font_family(&page, block.node));
+                continue;
+            }
+            if let Some(reason) = inherited(&page, block.node, unemulated) {
+                skipped.entry(block.key.clone()).or_insert(Skipped {
+                    element: block.label.clone(),
+                    path: block.key.clone(),
+                    reason: reason.to_string(),
+                });
+                continue;
+            }
+            for hit in block_hits(&page, &block, options) {
+                hits.push((index, hit));
+            }
+        }
+        if options.rules.contains(&Rule::Overflow) {
+            for hit in viewport_overflow(&page, size) {
+                hits.push((index, hit));
+            }
+        }
+    }
+    if page
+        .css_sources()
+        .iter()
+        .any(|(css, _)| strip_comments(css).contains(":lang("))
+    {
+        warnings.push(
+            ":lang() selectors never match in this engine: their rules were ignored (use [lang|=\"ko\"] instead)".into(),
+        );
+    }
+    warnings.append(&mut page.warnings);
+    warnings.extend(page.font_warnings.drain(..).map(|w| format!("font: {w}")));
+    if !fontless.is_empty() {
+        warnings.push(format!(
+            "text with no font was not checked (font-family: {}); load the site's fonts with @font-face or pass --font-dir",
+            fontless.into_iter().collect::<Vec<_>>().join(" / ")
+        ));
+    }
+    warnings.sort();
+    warnings.dedup();
+    let position: HashMap<String, usize> = page
+        .entries()
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (e.key, i))
+        .collect();
+    let mut findings = group(hits);
+    findings.sort_by_key(|f| {
+        let element = f.path.split("/(anonymous)").next().unwrap_or(&f.path);
+        position.get(element).copied().unwrap_or(usize::MAX)
+    });
+    Ok(PageLayout {
+        page: name,
+        findings,
+        skipped: skipped.into_values().collect(),
+        warnings,
+    })
+}
+
+/// `(rule, path, subject, severity)`
+type HitKey = (Rule, String, String, Severity);
+
+fn group(hits: Vec<(usize, Hit)>) -> Vec<Finding> {
+    let mut order: Vec<HitKey> = Vec::new();
+    let mut by_key: HashMap<HitKey, (String, Vec<usize>, f32)> = HashMap::new();
+    for (index, hit) in hits {
+        let key = (hit.rule, hit.key, hit.subject, hit.severity);
+        let entry = by_key.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (hit.label, Vec::new(), hit.margin)
+        });
+        if entry.1.last() != Some(&index) {
+            entry.1.push(index);
+        }
+    }
+    order
+        .into_iter()
+        .map(|key| {
+            let (label, indices, margin) = by_key.remove(&key).unwrap();
+            let (rule, path, subject, severity) = key;
+            Finding {
+                rule,
+                severity,
+                element: label,
+                path,
+                subject,
+                widths: ranges(&indices),
+                margin: (margin * 10.0).round() / 10.0,
+            }
+        })
+        .collect()
+}
+
+/// Index ranges until `resolve_widths` maps them to pixels.
+fn ranges(indices: &[usize]) -> Vec<[u32; 2]> {
+    let mut out: Vec<[u32; 2]> = Vec::new();
+    for &i in indices {
+        let i = i as u32;
+        match out.last_mut() {
+            Some(last) if last[1] + 1 == i => last[1] = i,
+            _ => out.push([i, i]),
+        }
+    }
+    out
+}
+
+pub fn resolve_widths(pages: &mut [PageLayout], viewports: &[Size]) {
+    for page in pages {
+        for f in &mut page.findings {
+            for r in &mut f.widths {
+                *r = [
+                    viewports[r[0] as usize].width,
+                    viewports[r[1] as usize].width,
+                ];
+            }
+        }
+    }
+}
+
+fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
+    let mut out = Vec::new();
+    let lines = &block.lines;
+    let doc = &page.doc;
+    let mut hit = |rule: Rule, subject: String, margin: f32| {
+        if !options.rules.contains(&rule) {
+            return;
+        }
+        let severity = if margin > -options.tolerance {
+            Severity::Uncertain
+        } else {
+            rule.severity()
+        };
+        out.push(Hit {
+            rule,
+            severity,
+            key: block.key.clone(),
+            label: block.label.clone(),
+            subject,
+            margin,
+        });
+    };
+    let chosen =
+        |i: usize| i > 0 && matches!(lines[i - 1].break_reason, Break::Regular | Break::None);
+    let mut offset = 0;
+    let mut split_words: Vec<String> = Vec::new();
+
+    for (i, line) in lines.iter().enumerate() {
+        offset += line.text.len();
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        if line.slack < -0.5 {
+            hit(Rule::Overflow, normalize(&line.text), line.slack);
+        }
+        if line.break_reason == Break::Emergency
+            && let Some(next) = lines.get(i + 1)
+        {
+            let word = word_at(&block.text, offset).to_string();
+            if !split_words.contains(&word) {
+                hit(
+                    Rule::MidWord,
+                    word.clone(),
+                    next.pull_margin.unwrap_or(f32::MIN),
+                );
+                split_words.push(word);
+            }
+        }
+        if chosen(i) {
+            let text = line.text.trim_start();
+            if text.chars().next().is_some_and(is_closing_punct) {
+                hit(
+                    Rule::LineStartPunct,
+                    format!("{} | {}", last_word(&lines[i - 1].text), first_word(text)),
+                    line.pull_margin.unwrap_or(f32::MIN),
+                );
+            }
+        }
+    }
+
+    if lines.len() >= 2 && chosen(lines.len() - 1) {
+        let last = &lines[lines.len() - 1];
+        let word = last.text.trim();
+        if word.chars().any(char::is_alphanumeric)
+            && !word.chars().any(char::is_whitespace)
+            && word.chars().count() <= options.orphan_chars
+        {
+            hit(
+                Rule::Orphan,
+                word.to_string(),
+                last.pull_margin.unwrap_or(f32::MIN),
+            );
+        }
+    }
+
+    let mut links: Vec<NodeId> = Vec::new();
+    for line in lines {
+        for &owner in &line.owners {
+            if is_tag(page, owner, "a") && !links.contains(&owner) {
+                links.push(owner);
+            }
+        }
+    }
+    for link in links {
+        let spans: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].owners.contains(&link))
+            .collect();
+        if spans.len() >= 2 {
+            let text = doc
+                .get_node(link)
+                .map(|n| normalize(&n.text_content()))
+                .unwrap_or_default();
+            hit(
+                Rule::LinkSplit,
+                text,
+                lines[spans[1]].pull_margin.unwrap_or(f32::MIN),
+            );
+        }
+    }
+
+    if lines.len() >= 2 && is_control(page, block.node) {
+        let full: f32 = lines.iter().map(|l| l.advance + l.hanging).sum::<f32>()
+            - lines.last().map_or(0.0, |l| l.hanging);
+        hit(
+            Rule::ControlWrap,
+            normalize(&block.text),
+            block.content_width - full,
+        );
+    }
+    out
+}
+
+/// Boxes reaching past the viewport's right edge, outermost only, unless an
+/// ancestor clips them.
+fn viewport_overflow(page: &Page, size: Size) -> Vec<Hit> {
+    let doc = &page.doc;
+    let width = size.width as f32;
+    let names: HashMap<NodeId, (String, String)> = page
+        .entries()
+        .into_iter()
+        .map(|e| (e.node, (e.key, e.label)))
+        .collect();
+    let mut out = Vec::new();
+    let mut stack = vec![(doc.root_node().id, false)];
+    while let Some((id, clipped)) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let mut clipped = clipped;
+        if node.is_element() {
+            let right = node.absolute_position(0.0, 0.0).x + node.final_layout().size.width;
+            let over = right - width;
+            if !clipped && over > 0.5 {
+                if let Some((key, label)) = names.get(&id).cloned() {
+                    out.push(Hit {
+                        rule: Rule::Overflow,
+                        severity: Severity::Error,
+                        key,
+                        label,
+                        subject: "past the viewport's right edge".into(),
+                        margin: -over,
+                    });
+                }
+                continue;
+            }
+            clipped = clipped || clips(page, id);
+        }
+        stack.extend(node.children.iter().map(|&c| (c, clipped)));
+    }
+    out
+}
+
+fn clips(page: &Page, node: NodeId) -> bool {
+    page.computed(node).is_some_and(|s| {
+        let value =
+            s.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::OverflowX));
+        value != "visible"
+    })
+}
+
+fn font_family(page: &Page, node: NodeId) -> String {
+    page.computed(node)
+        .map(|s| {
+            s.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FontFamily))
+        })
+        .unwrap_or_default()
+}
+
+fn is_tag(page: &Page, node: NodeId, tag: &str) -> bool {
+    page.doc
+        .get_node(node)
+        .and_then(|n| n.element_data())
+        .is_some_and(|d| &*d.name.local == tag)
+}
+
+fn is_control(page: &Page, node: NodeId) -> bool {
+    let mut current = Some(node);
+    for _ in 0..4 {
+        let Some(node) = current.and_then(|id| page.doc.get_node(id)) else {
+            return false;
+        };
+        if let Some(data) = node.element_data()
+            && node.is_element()
+        {
+            if matches!(&*data.name.local, "button" | "summary" | "label") {
+                return true;
+            }
+            if node
+                .attr(blitz_dom::local_name!("role"))
+                .is_some_and(|r| r == "button" || r == "tab")
+            {
+                return true;
+            }
+        }
+        current = node.layout_parent.get().or(node.parent);
+    }
+    false
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        ':' | ';'
+            | '!'
+            | '?'
+            | ','
+            | '.'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+            | '»'
+            | '›'
+            | '…'
+            | '’'
+            | '”'
+            | '、'
+            | '。'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '」'
+            | '』'
+            | '）'
+            | '】'
+            | '〉'
+            | '》'
+            | '〕'
+            | '］'
+            | '｝'
+            | '〙'
+            | '〗'
+            | '〟'
+    )
+}
+
+fn word_at(text: &str, offset: usize) -> &str {
+    let offset = offset.min(text.len());
+    let start = text[..offset].rfind(char::is_whitespace).map_or(0, |i| {
+        i + text[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let end = text[offset..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |i| offset + i);
+    &text[start..end]
+}
+
+fn first_word(text: &str) -> &str {
+    let text = text.trim_start();
+    text.split(char::is_whitespace).next().unwrap_or("")
+}
+
+fn last_word(text: &str) -> &str {
+    let text = text.trim_end();
+    text.rsplit(char::is_whitespace).next().unwrap_or("")
+}
+
+pub fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text-wrap: balance|pretty` and `hyphens: auto` change where lines break
+/// but are not implemented by the layout engine. Stylo drops them when
+/// parsing, so they are found in the stylesheet sources.
+fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
+    let mut out = HashMap::new();
+    for (css, inline) in page.css_sources() {
+        if let Some(node) = inline {
+            if let Some(reason) = declarations(&css).find_map(unsupported) {
+                out.insert(node, reason);
+            }
+            continue;
+        }
+        for (selector, body) in style_rules(&css) {
+            let Some(reason) = declarations(&body).find_map(unsupported) else {
+                continue;
+            };
+            if let Ok(nodes) = page.doc.query_selector_all(&selector) {
+                for node in nodes {
+                    out.entry(node).or_insert(reason);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Both properties inherit.
+fn inherited(
+    page: &Page,
+    node: NodeId,
+    marked: &HashMap<NodeId, &'static str>,
+) -> Option<&'static str> {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(reason) = marked.get(&id) {
+            return Some(reason);
+        }
+        let node = page.doc.get_node(id)?;
+        current = node.layout_parent.get().or(node.parent);
+    }
+    None
+}
+
+fn unsupported((property, value): (String, String)) -> Option<&'static str> {
+    let value = value.to_ascii_lowercase();
+    match property.as_str() {
+        "hyphens" | "-webkit-hyphens" | "-ms-hyphens" if value.contains("auto") => {
+            Some("hyphens: auto")
+        }
+        "text-wrap" | "text-wrap-style" if value.contains("balance") => Some("text-wrap: balance"),
+        "text-wrap" | "text-wrap-style" if value.contains("pretty") => Some("text-wrap: pretty"),
+        _ => None,
+    }
+}
+
+fn declarations(body: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    body.split(';').filter_map(|d| {
+        let (p, v) = d.split_once(':')?;
+        Some((p.trim().to_ascii_lowercase(), v.trim().to_string()))
+    })
+}
+
+fn style_rules(css: &str) -> Vec<(String, String)> {
+    let css = strip_comments(css);
+    let mut out = Vec::new();
+    let mut open: Vec<(String, usize)> = Vec::new();
+    let mut start = 0;
+    for (i, c) in css.char_indices() {
+        match c {
+            '{' => {
+                open.push((css[start..i].trim().to_string(), i + 1));
+                start = i + 1;
+            }
+            '}' => {
+                if let Some((prelude, body)) = open.pop()
+                    && !prelude.starts_with('@')
+                    && !prelude.is_empty()
+                {
+                    out.push((prelude, css[body..i].to_string()));
+                }
+                start = i + 1;
+            }
+            ';' => start = i + 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn strip_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        rest = rest[i + 2..]
+            .split_once("*/")
+            .map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    out
+}
+
+impl Baseline {
+    pub fn read(path: &Path) -> Result<Baseline> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading baseline {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing baseline {}", path.display()))
+    }
+
+    pub fn of(pages: &[PageLayout]) -> Baseline {
+        let mut findings: Vec<BaselineEntry> = pages
+            .iter()
+            .flat_map(|p| p.findings.iter().map(|f| entry(&p.page, f)))
+            .collect();
+        findings.sort();
+        findings.dedup();
+        Baseline { findings }
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
+            .with_context(|| format!("writing baseline {}", path.display()))
+    }
+
+    /// Returns the entries of checked pages that are no longer found.
+    pub fn apply(&self, pages: &mut [PageLayout]) -> Vec<BaselineEntry> {
+        let known: BTreeSet<&BaselineEntry> = self.findings.iter().collect();
+        let mut seen: BTreeSet<BaselineEntry> = BTreeSet::new();
+        for page in pages.iter_mut() {
+            let name = page.page.clone();
+            page.findings.retain(|f| {
+                let e = entry(&name, f);
+                if known.contains(&e) {
+                    seen.insert(e);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let checked: BTreeSet<&str> = pages.iter().map(|p| p.page.as_str()).collect();
+        self.findings
+            .iter()
+            .filter(|e| checked.contains(e.page.as_str()) && !seen.contains(*e))
+            .cloned()
+            .collect()
+    }
+}
+
+fn entry(page: &str, f: &Finding) -> BaselineEntry {
+    BaselineEntry {
+        page: page.to_string(),
+        path: f.path.clone(),
+        rule: f.rule,
+        subject: f.subject.clone(),
+    }
+}
+
+impl LayoutReport {
+    pub fn count(&self, severity: Severity) -> usize {
+        self.pages
+            .iter()
+            .flat_map(|p| &p.findings)
+            .filter(|f| f.severity == severity)
+            .count()
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for page in &self.pages {
+            if page.findings.is_empty() && page.skipped.is_empty() {
+                continue;
+            }
+            writeln!(out, "{}", page.page).unwrap();
+            let mut current = "";
+            for f in &page.findings {
+                if f.element != current {
+                    writeln!(out, "  {}", f.element).unwrap();
+                    current = &f.element;
+                }
+                writeln!(
+                    out,
+                    "    {:<9} {:<16} {:?}  {}  ({:+.1}px)",
+                    match f.severity {
+                        Severity::Error => "error",
+                        Severity::Warning => "warning",
+                        Severity::Uncertain => "uncertain",
+                    },
+                    f.rule.name(),
+                    f.subject,
+                    f.widths
+                        .iter()
+                        .map(|[a, b]| if a == b {
+                            format!("{a}px")
+                        } else {
+                            format!("{a}–{b}px")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    f.margin
+                )
+                .unwrap();
+            }
+            for s in &page.skipped {
+                writeln!(out, "  skipped {} ({})", s.element, s.reason).unwrap();
+            }
+        }
+        for e in &self.fixed {
+            writeln!(
+                out,
+                "fixed: {} {} {} {:?}",
+                e.page,
+                e.path,
+                e.rule.name(),
+                e.subject
+            )
+            .unwrap();
+        }
+        out
+    }
+}

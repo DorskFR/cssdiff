@@ -5,9 +5,11 @@ use std::rc::Rc;
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::lines::Block;
 use crate::page::{Page, Size, Source, State};
 use crate::property::{Mode, Property};
 use blitz_dom::NodeId;
+use parley::FontContext;
 use style::properties::{ComputedValues, PropertyDeclarationId};
 use style::servo_arc::Arc as ServoArc;
 
@@ -58,19 +60,34 @@ impl PageDiff {
 pub struct Sources<'a> {
     pub before: &'a Source,
     pub after: &'a Source,
+    pub fonts: Option<&'a FontContext>,
+}
+
+pub struct Options<'a> {
+    pub viewports: &'a [Size],
+    pub properties: &'a [Property],
+    pub mode: Mode,
+    pub states: &'a [State],
+    /// Also compare where text wraps.
+    pub lines: bool,
 }
 
 pub fn diff_page(
     sources: &Sources,
     before_rel: &Path,
     after_rel: &Path,
-    viewports: &[Size],
-    properties: &[Property],
-    mode: Mode,
-    states: &[State],
+    options: &Options,
 ) -> Result<PageDiff> {
-    let mut before = Page::load(sources.before, before_rel)?;
-    let mut after = Page::load(sources.after, after_rel)?;
+    let Options {
+        viewports,
+        properties,
+        mode,
+        states,
+        lines,
+    } = *options;
+    let mut before = Page::load(sources.before, before_rel, sources.fonts)?;
+    let mut after = Page::load(sources.after, after_rel, sources.fonts)?;
+    let mut fontless = std::collections::BTreeSet::new();
     let mut out = PageDiff {
         status: match (before.status, after.status) {
             (Some(b), Some(a)) if b != a => Some((b, a)),
@@ -172,6 +189,48 @@ pub fn diff_page(
                 }
             }
         }
+        if lines && !forced {
+            let order: HashMap<&str, usize> = before_entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.key.as_str(), i))
+                .collect();
+            let before_blocks = crate::lines::blocks(&before);
+            let after_blocks = crate::lines::blocks(&after);
+            let after_blocks: HashMap<&str, &Block> =
+                after_blocks.iter().map(|b| (b.key.as_str(), b)).collect();
+            for b in &before_blocks {
+                let Some(a) = after_blocks.get(b.key.as_str()) else {
+                    continue;
+                };
+                for block in [b, *a] {
+                    if block.has_no_font() {
+                        fontless.insert(block.label.clone());
+                    }
+                }
+                let position = order
+                    .get(b.key.split("/(anonymous)").next().unwrap_or(&b.key))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let (bt, at) = (normalize(&b.text), normalize(&a.text));
+                let (property, before_value, after_value) = if bt != at {
+                    ("text", bt, at)
+                } else if breaks(b) != breaks(a) {
+                    ("lines", describe(b), describe(a))
+                } else {
+                    continue;
+                };
+                out.changes.push(Change {
+                    element: a.label.clone(),
+                    path: a.key.clone(),
+                    order: position,
+                    property: property.to_string(),
+                    before: before_value,
+                    after: after_value,
+                    viewport: viewport.clone(),
+                });
+            }
+        }
         for a in &after_entries {
             if !forced && after_by_key.contains_key(a.key.as_str()) {
                 out.unmatched.push(Unmatched {
@@ -188,6 +247,21 @@ pub fn diff_page(
         }
     }
 
+    if lines || mode == Mode::Used {
+        for (side, page) in [("before", &mut before), ("after", &mut after)] {
+            out.warnings.extend(
+                page.font_warnings
+                    .drain(..)
+                    .map(|w| format!("{side}: font: {w}")),
+            );
+        }
+    }
+    if !fontless.is_empty() {
+        out.warnings.push(format!(
+            "{} text block(s) have no font, so their line breaks were not compared; load the site's fonts with @font-face or pass --font-dir",
+            fontless.len()
+        ));
+    }
     out.warnings
         .extend(before.warnings.drain(..).map(|w| format!("before: {w}")));
     out.warnings
@@ -195,6 +269,41 @@ pub fn diff_page(
     out.warnings.sort();
     out.warnings.dedup();
     Ok(out)
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalized text length before each line break.
+fn breaks(block: &Block) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = String::new();
+    for line in &block.lines[..block.lines.len().saturating_sub(1)] {
+        seen.push_str(&line.text);
+        seen.push(' ');
+        out.push(normalize(&seen).len());
+    }
+    out
+}
+
+/// `3 lines: "crypto : | simplifiés", "en | charge"`
+fn describe(block: &Block) -> String {
+    let n = block.lines.len();
+    let breaks: Vec<String> = block
+        .lines
+        .windows(2)
+        .map(|w| {
+            let end = w[0].text.split_whitespace().last().unwrap_or("");
+            let start = w[1].text.split_whitespace().next().unwrap_or("");
+            format!("\"{end} | {start}\"")
+        })
+        .collect();
+    if breaks.is_empty() {
+        format!("{n} line")
+    } else {
+        format!("{n} lines: {}", breaks.join(", "))
+    }
 }
 
 /// Serialized computed values, memoized per `ComputedValues`: Stylo shares one

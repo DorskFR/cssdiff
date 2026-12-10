@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let properties = property::all();
     let mut out: BTreeMap<String, BTreeMap<String, Elements>> = BTreeMap::new();
     for (rel, _) in &plan.pairs {
-        let mut page = Page::load(&source, rel)?;
+        let mut page = Page::load(&source, rel, None)?;
         for &size in &viewports {
             page.resolve_at(size);
             let mut elements = BTreeMap::new();
