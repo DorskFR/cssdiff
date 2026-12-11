@@ -8,9 +8,9 @@ use parley::FontContext;
 use serde::{Deserialize, Serialize};
 use style::properties::{LonghandId, PropertyDeclarationId};
 
-use crate::lang;
 use crate::lines::{self, Block, Break};
 use crate::page::{Page, Size, Source};
+use crate::{geometry, lang};
 
 #[derive(
     Debug,
@@ -42,10 +42,29 @@ pub enum Rule {
     /// French text with a breakable space before : ; ! ? » or after «, where a
     /// line can break (needs a non-breaking space)
     FrSpace,
+    /// Text, controls, pictures or panels drawn over one another in the flow
+    Overlap,
+    /// Text cut off by an `overflow: hidden | clip` box, without an ellipsis
+    Clipped,
+    /// A link, button or input smaller than --tap-size, with no room around it
+    /// (WCAG 2.5.8; links inside a sentence are exempt)
+    TapTarget,
+    /// Controls side by side with different heights or text baselines
+    RowMismatch,
+    /// Text or panels stacked in a column whose edges are a few pixels apart
+    NearAlign,
+    /// Repeated siblings with one spacing different from the others
+    UnevenGap,
+    /// A control whose left and right, or top and bottom, padding differ
+    AsymPadding,
+    /// A heading or label closer to the content above than to the content it introduces
+    GroupSpacing,
+    /// Paragraphs longer than --max-line-chars characters per line
+    LineLength,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 7] = [
+    pub const ALL: [Rule; 16] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
@@ -53,6 +72,15 @@ impl Rule {
         Rule::LineStartPunct,
         Rule::Orphan,
         Rule::FrSpace,
+        Rule::Overlap,
+        Rule::Clipped,
+        Rule::TapTarget,
+        Rule::RowMismatch,
+        Rule::NearAlign,
+        Rule::UnevenGap,
+        Rule::AsymPadding,
+        Rule::GroupSpacing,
+        Rule::LineLength,
     ];
 
     pub fn name(self) -> &'static str {
@@ -64,12 +92,40 @@ impl Rule {
             Rule::LineStartPunct => "line-start-punct",
             Rule::Orphan => "orphan",
             Rule::FrSpace => "fr-space",
+            Rule::Overlap => "overlap",
+            Rule::Clipped => "clipped",
+            Rule::TapTarget => "tap-target",
+            Rule::RowMismatch => "row-mismatch",
+            Rule::NearAlign => "near-align",
+            Rule::UnevenGap => "uneven-gap",
+            Rule::AsymPadding => "asym-padding",
+            Rule::GroupSpacing => "group-spacing",
+            Rule::LineLength => "line-length",
         }
     }
 
-    fn severity(self) -> Severity {
+    pub(crate) fn is_geometric(self) -> bool {
+        !matches!(
+            self,
+            Rule::MidWord
+                | Rule::Overflow
+                | Rule::LinkSplit
+                | Rule::ControlWrap
+                | Rule::LineStartPunct
+                | Rule::Orphan
+                | Rule::FrSpace
+        )
+    }
+
+    pub(crate) fn severity(self) -> Severity {
         match self {
-            Rule::LinkSplit | Rule::Orphan => Severity::Warning,
+            Rule::LinkSplit
+            | Rule::Orphan
+            | Rule::NearAlign
+            | Rule::UnevenGap
+            | Rule::AsymPadding
+            | Rule::GroupSpacing
+            | Rule::LineLength => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -89,15 +145,18 @@ pub struct Options {
     pub rules: Vec<Rule>,
     pub tolerance: f32,
     pub orphan_chars: usize,
+    pub tap_size: f32,
+    pub align_tolerance: f32,
+    pub max_line_chars: usize,
 }
 
-struct Hit {
-    rule: Rule,
-    severity: Severity,
-    key: String,
-    label: String,
-    subject: String,
-    margin: Option<f32>,
+pub(crate) struct Hit {
+    pub rule: Rule,
+    pub severity: Severity,
+    pub key: String,
+    pub label: String,
+    pub subject: String,
+    pub margin: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,7 +229,9 @@ pub fn check_page(
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
         let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
-        for block in lines::blocks(&page) {
+        let blocks = lines::blocks(&page);
+        let mut checked: Vec<&Block> = Vec::new();
+        for block in &blocks {
             if block.has_no_font() {
                 fontless.insert(font_family(&page, block.node));
                 continue;
@@ -183,9 +244,13 @@ pub fn check_page(
                 });
                 continue;
             }
-            for hit in block_hits(&page, &block, options) {
+            for hit in block_hits(&page, block, options) {
                 hits.push((index, hit));
             }
+            checked.push(block);
+        }
+        for hit in geometry::hits(&page, size, &checked, options) {
+            hits.push((index, hit));
         }
         if options.rules.contains(&Rule::Overflow) {
             for hit in viewport_overflow(&page, size) {
@@ -415,11 +480,7 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
 fn viewport_overflow(page: &Page, size: Size) -> Vec<Hit> {
     let doc = &page.doc;
     let width = size.width as f32;
-    let names: HashMap<NodeId, (String, String)> = page
-        .entries()
-        .into_iter()
-        .map(|e| (e.node, (e.key, e.label)))
-        .collect();
+    let names = page.names();
     let mut out = Vec::new();
     let mut stack = vec![(doc.root_node().id, false)];
     while let Some((id, clipped)) = stack.pop() {
@@ -542,7 +603,7 @@ fn is_french(lang: &str) -> bool {
     lang == "fr" || lang.starts_with("fr-")
 }
 
-fn in_code(page: &Page, node: NodeId) -> bool {
+pub(crate) fn in_code(page: &Page, node: NodeId) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
         if ["pre", "code", "kbd", "samp"]

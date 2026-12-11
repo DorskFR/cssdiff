@@ -15,13 +15,16 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `src/page.rs` | Loads a page into Blitz, resolves it at a viewport, walks elements and pseudo-elements |
 | `src/fonts.rs` | Font context for `--font-dir` |
 | `src/lines.rs` | Every laid-out line: text, width, slack, break reason, owning elements |
-| `src/layout.rs` | `cssdiff layout` rules, width ranges and baseline |
+| `src/layout.rs` | `cssdiff layout` text rules, width ranges and baseline |
+| `src/geometry.rs` | `cssdiff layout` box rules: every element's box, visibility and clipping at one width |
+| `src/tokens.rs` | `cssdiff tokens`: value census, near-duplicates, scale resolved through a probe page |
 | `src/net.rs` | Serves `file://` URLs from the site directory, strips `--base` |
 | `src/property.rs` | Compared properties: every physical longhand, logical ones dropped |
 | `src/diff.rs` | Pairs elements by structural path, compares values, memoizes per shared `ComputedValues` |
 | `src/report.rs` | Groups identical changes across viewports, text and JSON output |
 | `examples/dump.rs` | Dumps every computed value of a site as JSON, for engine comparisons |
 | `examples/lines.rs` | Dumps every block's line breaks at every width, for engine comparisons |
+| `examples/boxes.rs` | Dumps every element's border box at every width, for engine comparisons |
 | `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license) |
 | `bench/` | Validation against Chrome and timing ([benchmark.md](benchmark.md)) |
 
@@ -59,4 +62,14 @@ Requires Node (`cd bench && npm ci`), a Chromium headless shell and `uvx` (the s
 ```sh
 bench/lines.sh                  # every 8px from 320 to 1440 on bench/lines/
 bench/lines.sh 320..1440:1      # every width
+```
+
+### Element boxes
+
+Requires Node (`cd bench && npm ci`) and a Chromium headless shell.
+
+```sh
+bench/boxes.sh SITE_DIR /base-path 320..1440:64          # boxes, Chrome vs cssdiff
+cargo run --release -- layout -b /base-path --widths 320..1440:64 --json bench/work/boxes > bench/work/layout.json
+python3 -I bench/geometry-check.py bench/work/chrome-boxes.json bench/work/layout.json
 ```

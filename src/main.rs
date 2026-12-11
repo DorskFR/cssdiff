@@ -9,6 +9,7 @@ use cssdiff::diff::{Options, Sources, diff_page};
 use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity};
 use cssdiff::page::Source;
 use cssdiff::report::Report;
+use cssdiff::tokens::{self, Category};
 use cssdiff::{Mode, Size, State, fonts, parallel, property, site};
 
 /// Compare the computed styles of every element of two versions of a page or
@@ -87,10 +88,63 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Report text that wraps or overflows badly in one version of a site.
+    /// Report text that wraps or overflows badly, and boxes that overlap, are cut
+    /// off, too small or misaligned, in one version of a site.
     ///
     /// Exits 0 when no error is found, 1 on errors, 2 on failure.
     Layout(LayoutArgs),
+    /// List the spacing, type, colour, radius and shadow values a site uses,
+    /// near-duplicates among them, and values off the design scale.
+    ///
+    /// Exits 1 when values are off the --scale, 0 otherwise, 2 on failure.
+    Tokens(TokensArgs),
+}
+
+#[derive(clap::Args)]
+struct TokensArgs {
+    /// HTML file, directory or `http://` server
+    site: String,
+    /// Routes to fetch from the server: `/path` values, or files listing one
+    /// route per line (repeatable or comma separated)
+    #[arg(short, long, value_delimiter = ',')]
+    routes: Vec<String>,
+    /// Seconds allowed per HTTP request
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+    /// URL path prefix the site is served under
+    #[arg(short, long, default_value = "")]
+    base: String,
+    /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated)
+    #[arg(
+        short,
+        long = "viewport",
+        value_delimiter = ',',
+        default_value = "375x812,768x1024,1440x900"
+    )]
+    viewports: Vec<Size>,
+    /// Only list these categories (repeatable or comma separated)
+    #[arg(short, long = "category", value_enum, value_delimiter = ',')]
+    categories: Vec<Category>,
+    /// Allowed values: a JSON file mapping categories to CSS values
+    /// (`{"spacing": ["4px", "0.5rem"]}`), or `site` for the custom
+    /// properties the site defines on `:root`
+    #[arg(long)]
+    scale: Option<String>,
+    /// Values listed per category in the text report (0: all)
+    #[arg(long, default_value_t = 12)]
+    top: usize,
+    /// Ignore the findings recorded in this file; report the ones that are gone
+    #[arg(long, conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+    /// Record the current findings in this file and exit 0
+    #[arg(long)]
+    write_baseline: Option<PathBuf>,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+    /// Pages processed in parallel (default: number of CPUs)
+    #[arg(short, long)]
+    jobs: Option<usize>,
 }
 
 #[derive(clap::Args)]
@@ -135,6 +189,15 @@ struct LayoutArgs {
     /// Longest single word reported as an orphan, in characters
     #[arg(long, default_value_t = 10)]
     orphan_chars: usize,
+    /// Smallest width and height of a link, button or input, in pixels
+    #[arg(long, default_value_t = 24.0)]
+    tap_size: f32,
+    /// Largest offset between edges reported by near-align, in pixels
+    #[arg(long, default_value_t = 4.0)]
+    align_tolerance: f32,
+    /// Longest average paragraph line before line-length reports it, in characters
+    #[arg(long, default_value_t = 80)]
+    max_line_chars: usize,
     /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
     /// fonts are missing (repeatable)
     #[arg(long = "font-dir")]
@@ -210,6 +273,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Layout(args)) => run_layout(args),
+        Some(Command::Tokens(args)) => run_tokens(args),
         None => run(cli),
     };
     match result {
@@ -351,34 +415,103 @@ fn run(cli: Cli) -> Result<bool> {
     Ok(report.has_differences())
 }
 
-fn run_layout(args: LayoutArgs) -> Result<bool> {
-    let start = Instant::now();
-    let (source, pages) = match server(&args.site)? {
+/// The pages of one site: a directory, a file or a server's routes.
+fn one_site(
+    site_arg: &str,
+    routes: &[String],
+    timeout: u64,
+    base: &str,
+) -> Result<(Source, Vec<PathBuf>)> {
+    Ok(match server(site_arg)? {
         Some(origin) => {
-            let routes = site::routes(&args.routes)?;
+            let routes = site::routes(routes)?;
             if routes.is_empty() {
                 bail!("checking a server needs --routes");
             }
-            let agent = cssdiff::net::agent(std::time::Duration::from_secs(args.timeout));
+            let agent = cssdiff::net::agent(std::time::Duration::from_secs(timeout));
             (
                 Source::Http { origin, agent },
                 routes.into_iter().map(PathBuf::from).collect(),
             )
         }
         None => {
-            if !args.routes.is_empty() {
+            if !routes.is_empty() {
                 bail!("--routes only applies to an http:// server");
             }
-            let (root, pages) = site::pages(Path::new(&args.site))?;
+            let (root, pages) = site::pages(Path::new(site_arg))?;
             (
                 Source::Dir {
                     root,
-                    base: args.base.clone(),
+                    base: base.to_string(),
                 },
                 pages,
             )
         }
+    })
+}
+
+fn run_tokens(args: TokensArgs) -> Result<bool> {
+    let start = Instant::now();
+    let (source, pages) = one_site(&args.site, &args.routes, args.timeout, &args.base)?;
+    let scale_file = match args.scale.as_deref() {
+        None | Some("site") => None,
+        Some(path) => Some(tokens::read_scale(Path::new(path))?),
     };
+    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+        tokens::census_page(&source, &pages[i], &args.viewports, None)
+            .map(|(c, w)| (pages[i].display().to_string(), c, w))
+    });
+    let mut census = tokens::Census::default();
+    for result in results {
+        let (page, c, warnings) = result?;
+        for w in warnings {
+            eprintln!("warning: {page}: {w}");
+        }
+        census.merge(c);
+    }
+    let scale = match (&args.scale, &scale_file) {
+        (_, Some(file)) => Some(tokens::file_scale(&census, file)?),
+        (Some(_), None) => Some(tokens::site_scale(&census)),
+        (None, None) => None,
+    };
+    let categories: Vec<Category> = Category::ALL
+        .into_iter()
+        .filter(|c| args.categories.is_empty() || args.categories.contains(c))
+        .collect();
+    let mut report = tokens::report(
+        &census,
+        &args.viewports,
+        pages.len(),
+        &categories,
+        scale.as_ref(),
+    );
+    if let Some(path) = &args.write_baseline {
+        tokens::Baseline::of(&report).write(path)?;
+    }
+    if let Some(path) = &args.baseline {
+        tokens::Baseline::read(path)?.apply(&mut report);
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.to_text(args.top));
+    }
+    let off = report.count(tokens::Kind::OffScale);
+    eprintln!(
+        "{} page(s) × {} viewport(s): {} value(s) off the scale, {} near-duplicate(s), {} fixed in {:.0?}",
+        report.pages,
+        report.viewports.len(),
+        off,
+        report.count(tokens::Kind::NearDuplicate),
+        report.fixed.len(),
+        start.elapsed()
+    );
+    Ok(args.write_baseline.is_none() && off > 0)
+}
+
+fn run_layout(args: LayoutArgs) -> Result<bool> {
+    let start = Instant::now();
+    let (source, pages) = one_site(&args.site, &args.routes, args.timeout, &args.base)?;
     let viewports: Vec<Size> = match args.widths {
         Some(r) => (r.min..=r.max)
             .step_by(r.step as usize)
@@ -397,6 +530,9 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
             .collect(),
         tolerance: args.tolerance,
         orphan_chars: args.orphan_chars,
+        tap_size: args.tap_size,
+        align_tolerance: args.align_tolerance,
+        max_line_chars: args.max_line_chars,
     };
     let fonts = font_context(&args.font_dirs)?;
     let results = parallel(pages.len(), jobs(args.jobs), |i| {

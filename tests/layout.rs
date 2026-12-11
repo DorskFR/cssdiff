@@ -826,3 +826,339 @@ fn breakable_space_before_french_punctuation_is_reported() {
             .is_none()
     );
 }
+
+/// `(page, severity, rule, element, subject)` of the given rule.
+fn rule_findings(run: &Run, rule: &str) -> Vec<(String, String, String, String)> {
+    run.report["pages"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .flat_map(|p| {
+            let page = p["page"].as_str().unwrap().to_string();
+            p["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["rule"] == rule)
+                .map(move |f| {
+                    let s = |k: &str| f[k].as_str().unwrap().to_string();
+                    (page.clone(), s("severity"), s("element"), s("subject"))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn check_rule(rule: &str, pages: &[(&str, &str, &str)]) -> Vec<(String, String, String, String)> {
+    let files: Vec<(String, String)> = pages
+        .iter()
+        .map(|(name, css, body)| (name.to_string(), page(css, body)))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_str()))
+        .collect();
+    let site = Site::new(&refs, &[TTF]);
+    let run = layout(site.path(), &["-v", "400x800", "--rule", rule]);
+    assert!(run.code <= 1, "{}", run.stderr);
+    rule_findings(&run, rule)
+}
+
+fn found(
+    page: &str,
+    severity: &str,
+    element: &str,
+    subject: &str,
+) -> (String, String, String, String) {
+    (page.into(), severity.into(), element.into(), subject.into())
+}
+
+#[test]
+fn overlapping_text_in_the_flow_is_reported() {
+    let text = "<div id=a style='height:18px'>First block of text</div>";
+    assert_eq!(
+        check_rule(
+            "overlap",
+            &[
+                (
+                    "bad.html",
+                    "",
+                    &format!("{text}<p id=b style='margin-top:-12px'>Second block</p>")
+                ),
+                ("ok.html", "", &format!("{text}<p id=b>Second block</p>")),
+                (
+                    "layered.html",
+                    "",
+                    &format!("{text}<span style='position:absolute;top:4px;left:4px'>Badge</span>"),
+                ),
+                (
+                    "inline-block.html",
+                    "",
+                    "<div><p>Intro</p><a href=# style='display:inline-block;padding:8px'>Go</a></div>",
+                ),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "error",
+            "html > body > p#b",
+            "overlaps html > body > div#a"
+        )]
+    );
+}
+
+#[test]
+fn text_cut_off_by_overflow_hidden_is_reported() {
+    let long = "A sentence long enough to wrap onto several lines in this box";
+    assert_eq!(
+        check_rule(
+            "clipped",
+            &[
+                (
+                    "bad.html",
+                    "",
+                    &format!(
+                        "<div id=c style='width:150px;height:40px;overflow:hidden'>{long}</div>"
+                    )
+                ),
+                (
+                    "ellipsis.html",
+                    "",
+                    &format!(
+                        "<div style='width:150px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>{long}</div>"
+                    )
+                ),
+                (
+                    "sr-only.html",
+                    "",
+                    &format!(
+                        "<span style='position:absolute;width:1px;height:1px;overflow:hidden'>{long}</span>"
+                    )
+                ),
+                (
+                    "fits.html",
+                    "",
+                    &format!("<div style='width:150px;overflow:hidden'>{long}</div>")
+                ),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "error",
+            "html > body > div#c",
+            "cut off by html > body > div#c"
+        )]
+    );
+}
+
+#[test]
+fn small_crowded_targets_are_reported() {
+    let css = ".i{display:inline-block;width:16px;height:16px}";
+    assert_eq!(
+        check_rule(
+            "tap-target",
+            &[
+                (
+                    "bad.html",
+                    css,
+                    "<nav><a class=i id=x href=#></a><a class=i id=y href=#></a></nav>"
+                ),
+                (
+                    "spaced.html",
+                    css,
+                    "<nav><a class=i href=#></a><a class=i style='margin-left:40px' href=#></a></nav>"
+                ),
+                (
+                    "sentence.html",
+                    css,
+                    "<p>Pick <a href=#>a</a>, <a href=#>b</a> or <a href=#>c</a> to go on.</p>"
+                ),
+            ],
+        ),
+        vec![
+            found(
+                "bad.html",
+                "error",
+                "html > body > nav > a#x.i",
+                "smaller than 24px"
+            ),
+            found(
+                "bad.html",
+                "error",
+                "html > body > nav > a#y.i[2]",
+                "smaller than 24px"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn controls_side_by_side_must_share_height_and_baseline() {
+    let row = "display:flex;gap:8px;align-items:flex-start";
+    let css = "button{font:inherit}";
+    assert_eq!(
+        check_rule(
+            "row-mismatch",
+            &[
+                (
+                    "height.html",
+                    css,
+                    &format!(
+                        "<div style='{row}'><button style='height:36px'>Save</button><button id=c style='height:40px'>Cancel</button></div>"
+                    )
+                ),
+                (
+                    "baseline.html",
+                    css,
+                    &format!(
+                        "<div style='{row}'><button style='padding:8px'>Save</button><button id=c style='padding:12px 8px 4px'>Cancel</button></div>"
+                    )
+                ),
+                (
+                    "ok.html",
+                    css,
+                    &format!(
+                        "<div style='{row}'><button>Save</button><button>Cancel</button></div>"
+                    )
+                ),
+            ],
+        ),
+        vec![
+            found(
+                "baseline.html",
+                "error",
+                "html > body > div > button#c[2]",
+                "text baseline differs from html > body > div > button"
+            ),
+            found(
+                "height.html",
+                "error",
+                "html > body > div > button#c[2]",
+                "height differs from html > body > div > button"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn edges_a_few_pixels_apart_are_reported() {
+    let css = ".card{background:#eee;padding:8px}";
+    let cards = |a: u32, b: u32| {
+        format!(
+            "<div class=card style='margin-left:{a}px'>One</div><div class=card id=b style='margin-left:{b}px'>Two</div>"
+        )
+    };
+    assert_eq!(
+        check_rule(
+            "near-align",
+            &[
+                ("bad.html", css, &cards(10, 12)),
+                ("aligned.html", css, &cards(10, 10)),
+                ("indented.html", css, &cards(10, 30)),
+                (
+                    "no-border-style.html",
+                    ".card{border-width:3px;text-align:center}",
+                    &cards(10, 12)
+                ),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "warning",
+            "html > body > div#b.card[2]",
+            "left edge not aligned with html > body > div.card"
+        ),]
+    );
+}
+
+#[test]
+fn one_uneven_gap_among_repeated_siblings_is_reported() {
+    let css = "ul{margin:0;padding:0;list-style:none} li{margin:0 0 8px}";
+    let items = "<li>One</li><li>Two</li><li>Three</li><li>Four</li>";
+    assert_eq!(
+        check_rule(
+            "uneven-gap",
+            &[
+                (
+                    "bad.html",
+                    &format!("{css} li:nth-child(3){{margin-top:12px}}"),
+                    &format!("<ul>{items}</ul>")
+                ),
+                ("ok.html", css, &format!("<ul>{items}</ul>")),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "warning",
+            "html > body > ul > li[3]",
+            "spacing differs from its siblings"
+        )]
+    );
+}
+
+#[test]
+fn asymmetric_control_padding_is_reported() {
+    assert_eq!(
+        check_rule(
+            "asym-padding",
+            &[
+                (
+                    "bad.html",
+                    "",
+                    "<button style='padding:8px 12px 8px 16px'>Save</button>"
+                ),
+                (
+                    "ok.html",
+                    "",
+                    "<button style='padding:8px 16px'>Save</button><select style='display:block;padding:4px 24px 4px 8px'><option>A</option></select>"
+                ),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "warning",
+            "html > body > button",
+            "left and right padding differ (16px, 12px)"
+        )]
+    );
+}
+
+#[test]
+fn heading_closer_to_what_precedes_it_is_reported() {
+    let body = "<p>Intro paragraph</p><h2>Title</h2><p>Body text</p>";
+    assert_eq!(
+        check_rule(
+            "group-spacing",
+            &[
+                ("bad.html", "p{margin:0} h2{margin:4px 0 24px}", body),
+                ("ok.html", "p{margin:0} h2{margin:24px 0 4px}", body),
+            ],
+        ),
+        vec![found(
+            "bad.html",
+            "warning",
+            "html > body > h2",
+            "closer to html > body > p than to html > body > p[2]"
+        )]
+    );
+}
+
+#[test]
+fn long_lines_are_reported() {
+    let text = "Words of a paragraph that goes on and on. ".repeat(12);
+    assert_eq!(
+        check_rule(
+            "line-length",
+            &[
+                ("wide.html", "p{width:1000px}", &format!("<p>{text}</p>")),
+                ("narrow.html", "p{width:400px}", &format!("<p>{text}</p>")),
+            ],
+        ),
+        vec![found(
+            "wide.html",
+            "warning",
+            "html > body > p",
+            "over 80 characters per line"
+        )]
+    );
+}

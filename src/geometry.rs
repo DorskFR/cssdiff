@@ -1,0 +1,925 @@
+use std::collections::{HashMap, HashSet};
+
+use blitz_dom::{NodeId, local_name};
+use style::computed_values::overflow_x::T as Overflow;
+use style::computed_values::position::T as Position;
+use style::computed_values::visibility::T as Visibility;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::values::computed::Image;
+
+use crate::layout::{Hit, Options, Rule, Severity, in_code, normalize};
+use crate::lines::{Block, is_cjk};
+use crate::page::{Page, Size};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let (right, bottom) = (
+            self.right().min(other.right()),
+            self.bottom().min(other.bottom()),
+        );
+        (right > x && bottom > y).then_some(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+
+    fn union(&self, other: &Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Rect {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    fn overlaps_x(&self, other: &Rect) -> bool {
+        self.x < other.right() && other.x < self.right()
+    }
+
+    fn center(&self) -> (f32, f32) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    fn distance_to(&self, (x, y): (f32, f32)) -> f32 {
+        let dx = (self.x - x).max(0.0).max(x - self.right());
+        let dy = (self.y - y).max(0.0).max(y - self.bottom());
+        dx.hypot(dy)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Target,
+    Media,
+    Other,
+}
+
+struct Element {
+    node: NodeId,
+    key: String,
+    label: String,
+    tag: String,
+    rect: Rect,
+    kind: Kind,
+    /// Has a background, border or shadow: its edges are seen.
+    panel: bool,
+    visible: bool,
+    /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
+    layered: bool,
+    in_table: bool,
+    inline: bool,
+    content_clip: Option<Rect>,
+    /// Where `overflow: hidden | clip` boxes cut the content, and the innermost of them.
+    hard_clip: Option<(Rect, usize)>,
+    parent: Option<usize>,
+    padding: [f32; 4],
+}
+
+impl Element {
+    fn is_button_like(&self) -> bool {
+        self.kind == Kind::Target
+            && !self.inline
+            && match self.tag.as_str() {
+                "button" | "select" | "input" => true,
+                "textarea" => false,
+                _ => self.panel,
+            }
+    }
+}
+
+fn within(outer: &str, inner: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn related(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
+struct Model<'a> {
+    elements: Vec<Element>,
+    index: HashMap<NodeId, usize>,
+    blocks: Vec<(&'a Block, usize)>,
+}
+
+const TARGET_ROLES: [&str; 9] = [
+    "button", "link", "tab", "checkbox", "radio", "switch", "menuitem", "option", "slider",
+];
+
+fn value(styles: &ComputedValues, id: LonghandId) -> String {
+    styles.computed_value_to_string(PropertyDeclarationId::Longhand(id))
+}
+
+fn is_target(page: &Page, id: NodeId, tag: &str) -> bool {
+    let Some(node) = page.doc.get_node(id) else {
+        return false;
+    };
+    let attr = |name| node.attr(name);
+    match tag {
+        "a" => attr(local_name!("href")).is_some(),
+        "button" | "select" | "textarea" | "summary" => true,
+        "input" => attr(local_name!("type")).is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
+        _ => attr(local_name!("role")).is_some_and(|r| TARGET_ROLES.contains(&r)),
+    }
+}
+
+fn has_panel(styles: &ComputedValues) -> bool {
+    let background = styles.get_background();
+    let border = styles.get_border();
+    styles.resolve_color(&background.background_color).alpha > 0.0
+        || background
+            .background_image
+            .0
+            .iter()
+            .any(|i| !matches!(i, Image::None))
+        || !styles.get_effects().box_shadow.0.is_empty()
+        || [
+            (border.border_top_style, &border.border_top_width),
+            (border.border_right_style, &border.border_right_width),
+            (border.border_bottom_style, &border.border_bottom_width),
+            (border.border_left_style, &border.border_left_width),
+        ]
+        .into_iter()
+        .any(|(style, width)| !style.none_or_hidden() && width.0.0 != 0)
+}
+
+#[derive(Clone, Copy)]
+struct Inherited {
+    clip: Option<Rect>,
+    hard_clip: Option<(Rect, usize)>,
+    transparent: bool,
+    layered: bool,
+    in_table: bool,
+    parent: Option<usize>,
+}
+
+impl<'a> Model<'a> {
+    fn new(page: &Page, size: Size, blocks: &'a [&'a Block]) -> Model<'a> {
+        let names = page.names();
+        let mut model = Model {
+            elements: Vec::new(),
+            index: HashMap::new(),
+            blocks: Vec::new(),
+        };
+        let root = Inherited {
+            clip: None,
+            hard_clip: None,
+            transparent: false,
+            layered: false,
+            in_table: false,
+            parent: None,
+        };
+        model.walk(page, size, names, page.doc.root_node().id, root);
+        for &block in blocks {
+            let mut current = Some(block.node);
+            while let Some(id) = current {
+                if let Some(&i) = model.index.get(&id) {
+                    model.blocks.push((block, i));
+                    break;
+                }
+                current = page.doc.get_node(id).and_then(|n| n.parent);
+            }
+        }
+        model
+    }
+
+    fn walk(
+        &mut self,
+        page: &Page,
+        size: Size,
+        names: &HashMap<NodeId, (String, String)>,
+        id: NodeId,
+        state: Inherited,
+    ) {
+        let doc = &page.doc;
+        let Some(node) = doc.get_node(id) else {
+            return;
+        };
+        let mut state = state;
+        if let (Some(data), Some((key, label))) = (node.element_data(), names.get(&id)) {
+            let Some(styles) = node.primary_styles() else {
+                return;
+            };
+            if styles.get_box().display.is_none() {
+                return;
+            }
+            let tag = data.name.local.to_string();
+            let rect = doc
+                .get_client_bounding_rect(id)
+                .map_or(Rect::default(), |r| Rect {
+                    x: r.x as f32,
+                    y: r.y as f32,
+                    width: r.width as f32,
+                    height: r.height as f32,
+                });
+            let transparent = state.transparent || styles.get_effects().opacity == 0.0;
+            let layered = state.layered
+                || matches!(
+                    styles.clone_position(),
+                    Position::Absolute | Position::Fixed
+                );
+            let shown = state.clip.map_or(Some(rect), |c| rect.intersect(&c));
+            let visible = styles.clone_visibility() == Visibility::Visible
+                && !transparent
+                && rect.width >= 1.0
+                && rect.height >= 1.0
+                && shown.is_some_and(|r| {
+                    r.right() > 0.0 && r.x < size.width as f32 && r.bottom() > 0.0
+                });
+            let layout = node.final_layout();
+            let kind = if is_target(page, id, &tag) {
+                Kind::Target
+            } else if matches!(
+                tag.as_str(),
+                "img" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed"
+            ) {
+                Kind::Media
+            } else {
+                Kind::Other
+            };
+            let index = self.elements.len();
+            let mut content_clip = state.clip;
+            let mut hard_clip = state.hard_clip;
+            let (ox, oy) = (styles.clone_overflow_x(), styles.clone_overflow_y());
+            if (ox != Overflow::Visible || oy != Overflow::Visible)
+                && !matches!(tag.as_str(), "html" | "body")
+            {
+                let padding_box = Rect {
+                    x: rect.x + layout.border.left,
+                    y: rect.y + layout.border.top,
+                    width: rect.width - layout.border.left - layout.border.right,
+                    height: rect.height - layout.border.top - layout.border.bottom,
+                };
+                content_clip = Some(match content_clip {
+                    Some(c) => c.intersect(&padding_box).unwrap_or_default(),
+                    None => padding_box,
+                });
+                let hard = |o| matches!(o, Overflow::Hidden | Overflow::Clip);
+                if hard(ox) || hard(oy) {
+                    let cut = match hard_clip {
+                        Some((c, _)) => c.intersect(&padding_box).unwrap_or_default(),
+                        None => padding_box,
+                    };
+                    hard_clip = Some((cut, index));
+                }
+            }
+            self.elements.push(Element {
+                node: id,
+                key: key.clone(),
+                label: label.clone(),
+                rect,
+                kind,
+                panel: has_panel(&styles),
+                visible,
+                layered,
+                in_table: state.in_table,
+                inline: node.inline_fragment_boxes().is_some(),
+                content_clip,
+                hard_clip,
+                parent: state.parent,
+                padding: [
+                    layout.padding.top,
+                    layout.padding.right,
+                    layout.padding.bottom,
+                    layout.padding.left,
+                ],
+                tag,
+            });
+            self.index.insert(id, index);
+            state = Inherited {
+                clip: content_clip,
+                hard_clip,
+                transparent,
+                layered,
+                in_table: state.in_table || self.elements[index].tag == "table",
+                parent: Some(index),
+            };
+        }
+        for &child in node.children.iter() {
+            self.walk(page, size, names, child, state);
+        }
+    }
+
+    fn element(&self, i: usize) -> &Element {
+        &self.elements[i]
+    }
+
+    /// Blocks drawn in the flow, with the element that holds them.
+    fn flow_blocks(&self) -> impl Iterator<Item = (&'a Block, &Element)> + '_ {
+        self.blocks.iter().filter_map(|&(b, i)| {
+            let e = &self.elements[i];
+            (e.visible && !e.layered && !e.in_table).then_some((b, e))
+        })
+    }
+
+    fn flow_elements(&self) -> impl Iterator<Item = (usize, &Element)> + '_ {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.visible && !e.layered && !e.in_table)
+    }
+}
+
+struct Hits<'o> {
+    options: &'o Options,
+    out: Vec<Hit>,
+}
+
+impl Hits<'_> {
+    /// `sensitive`: the margin depends on text metrics, so another engine may
+    /// land on the other side of it.
+    fn push(
+        &mut self,
+        rule: Rule,
+        (key, label): (&str, &str),
+        subject: String,
+        margin: Option<f32>,
+        sensitive: bool,
+    ) {
+        if !self.options.rules.contains(&rule) {
+            return;
+        }
+        let severity = if sensitive && margin.is_some_and(|m| m > -self.options.tolerance) {
+            Severity::Uncertain
+        } else {
+            rule.severity()
+        };
+        self.out.push(Hit {
+            rule,
+            severity,
+            key: key.to_string(),
+            label: label.to_string(),
+            subject,
+            margin,
+        });
+    }
+}
+
+pub(crate) fn hits(page: &Page, size: Size, blocks: &[&Block], options: &Options) -> Vec<Hit> {
+    if !options.rules.iter().any(|r| r.is_geometric()) {
+        return Vec::new();
+    }
+    let model = Model::new(page, size, blocks);
+    let mut hits = Hits {
+        options,
+        out: Vec::new(),
+    };
+    overlap(&model, &mut hits);
+    clipped(page, &model, &mut hits);
+    tap_targets(page, &model, &mut hits);
+    rows(&model, &mut hits);
+    near_align(page, &model, &mut hits);
+    uneven_gaps(page, &model, &mut hits);
+    asym_padding(&model, &mut hits);
+    group_spacing(&model, &mut hits);
+    line_length(page, &model, &mut hits);
+    hits.out
+}
+
+/// Something drawn: a line of text, a control, a picture or a panel.
+struct Shape<'m> {
+    rect: Rect,
+    key: &'m str,
+    label: &'m str,
+    order: usize,
+}
+
+fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
+    let mut out = Vec::new();
+    for &(block, i) in &model.blocks {
+        let e = model.element(i);
+        if !e.visible || e.layered || e.in_table {
+            continue;
+        }
+        for line in &block.lines {
+            if line.ink.width < 0.5 {
+                continue;
+            }
+            let rect = match e.content_clip {
+                Some(c) => match line.ink.intersect(&c) {
+                    Some(r) => r,
+                    None => continue,
+                },
+                None => line.ink,
+            };
+            out.push(Shape {
+                rect,
+                key: &block.key,
+                label: &block.label,
+                order: i,
+            });
+        }
+    }
+    for (i, e) in model.flow_elements() {
+        if e.inline || !(e.kind != Kind::Other || e.panel) {
+            continue;
+        }
+        let rect = match e.parent.and_then(|p| model.element(p).content_clip) {
+            Some(c) => match e.rect.intersect(&c) {
+                Some(r) => r,
+                None => continue,
+            },
+            None => e.rect,
+        };
+        out.push(Shape {
+            rect,
+            key: &e.key,
+            label: &e.label,
+            order: i,
+        });
+    }
+    out
+}
+
+fn overlap(model: &Model, hits: &mut Hits) {
+    let mut shapes = shapes(model);
+    shapes.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for (i, a) in shapes.iter().enumerate() {
+        for b in &shapes[i + 1..] {
+            if b.rect.x >= a.rect.right() {
+                break;
+            }
+            if related(a.key, b.key) {
+                continue;
+            }
+            let Some(common) = a.rect.intersect(&b.rect) else {
+                continue;
+            };
+            if common.width <= 0.5 || common.height <= 0.5 {
+                continue;
+            }
+            let (first, later) = if a.order <= b.order { (a, b) } else { (b, a) };
+            if !seen.insert((later.key, first.key)) {
+                continue;
+            }
+            hits.push(
+                Rule::Overlap,
+                (later.key, later.label),
+                format!("overlaps {}", first.label),
+                Some(-common.width.min(common.height)),
+                true,
+            );
+        }
+    }
+}
+
+fn clipped(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut done: HashSet<&str> = HashSet::new();
+    for &(block, i) in &model.blocks {
+        let e = model.element(i);
+        if !e.visible || e.in_table || done.contains(block.key.as_str()) {
+            continue;
+        }
+        let Some((clip, clipper)) = e.hard_clip else {
+            continue;
+        };
+        let c = model.element(clipper);
+        if c.rect.width <= 2.0 || c.rect.height <= 2.0 || intentional_cut(page, model, i, clipper) {
+            continue;
+        }
+        let cut = block
+            .lines
+            .iter()
+            .filter(|l| l.ink.width > 0.5)
+            .map(|l| {
+                (clip.x - l.ink.x)
+                    .max(l.ink.right() - clip.right())
+                    .max(clip.y - l.ink.y)
+                    .max(l.ink.bottom() - clip.bottom())
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        if cut > 0.5 {
+            done.insert(&block.key);
+            hits.push(
+                Rule::Clipped,
+                (&block.key, &block.label),
+                format!("cut off by {}", c.label),
+                Some(-cut),
+                true,
+            );
+        }
+    }
+}
+
+/// Truncation the author asked for: an ellipsis, or a clip that hides on purpose.
+fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -> bool {
+    let mut current = Some(element);
+    while let Some(i) = current {
+        let e = model.element(i);
+        if let Some(styles) = page.doc.get_node(e.node).and_then(|n| n.primary_styles())
+            && (value(&styles, LonghandId::TextOverflow) != "clip"
+                || value(&styles, LonghandId::Clip) != "auto"
+                || value(&styles, LonghandId::ClipPath) != "none")
+        {
+            return true;
+        }
+        if i == clipper {
+            break;
+        }
+        current = e.parent;
+    }
+    false
+}
+
+fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
+    let size = hits.options.tap_size;
+    let targets: Vec<&Element> = model
+        .elements
+        .iter()
+        .filter(|e| e.kind == Kind::Target && e.visible)
+        .collect();
+    let small = |e: &Element| e.rect.width < size || e.rect.height < size;
+    for t in &targets {
+        if !small(t) || in_sentence(page, model, t) {
+            continue;
+        }
+        let center = t.rect.center();
+        let crowded = targets.iter().any(|u| {
+            !related(&t.key, &u.key)
+                && (u.rect.distance_to(center) < size / 2.0
+                    || (small(u) && {
+                        let (x, y) = u.rect.center();
+                        (x - center.0).hypot(y - center.1) < size
+                    }))
+        });
+        if crowded {
+            hits.push(
+                Rule::TapTarget,
+                (&t.key, &t.label),
+                format!("smaller than {size}px"),
+                Some(t.rect.width.min(t.rect.height) - size),
+                true,
+            );
+        }
+    }
+}
+
+/// WCAG 2.5.8 exempts a link inside a sentence: its size is the text's.
+fn in_sentence(page: &Page, model: &Model, target: &Element) -> bool {
+    if !target.inline {
+        return false;
+    }
+    let own = page
+        .doc
+        .get_node(target.node)
+        .map(|n| normalize(&n.text_content()))
+        .unwrap_or_default();
+    model
+        .blocks
+        .iter()
+        .any(|(b, _)| within(&b.key, &target.key) && normalize(&b.text).len() > own.len())
+}
+
+/// First text baseline inside the element.
+fn baseline(model: &Model, e: &Element) -> Option<f32> {
+    model
+        .blocks
+        .iter()
+        .find(|(b, _)| within(&e.key, &b.key))
+        .and_then(|(b, _)| b.lines.iter().find(|l| l.ink.width > 0.5))
+        .map(|l| l.baseline)
+}
+
+fn rows(model: &Model, hits: &mut Hits) {
+    let controls: Vec<&Element> = model
+        .elements
+        .iter()
+        .filter(|e| e.visible && !e.in_table && e.is_button_like())
+        .collect();
+    for a in &controls {
+        let neighbour = controls
+            .iter()
+            .filter(|b| {
+                let gap = b.rect.x - a.rect.right();
+                let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
+                (-0.5..=32.0).contains(&gap)
+                    && shared >= 0.5 * a.rect.height.min(b.rect.height)
+                    && !related(&a.key, &b.key)
+            })
+            .min_by(|x, y| x.rect.x.total_cmp(&y.rect.x));
+        let Some(b) = neighbour else {
+            continue;
+        };
+        let height = (a.rect.height - b.rect.height).abs();
+        if height >= 1.0 {
+            hits.push(
+                Rule::RowMismatch,
+                (&b.key, &b.label),
+                format!("height differs from {}", a.label),
+                Some(-height),
+                true,
+            );
+        }
+        if let (Some(x), Some(y)) = (baseline(model, a), baseline(model, b)) {
+            let off = (x - y).abs();
+            if off >= 1.0 {
+                hits.push(
+                    Rule::RowMismatch,
+                    (&b.key, &b.label),
+                    format!("text baseline differs from {}", a.label),
+                    Some(-off),
+                    true,
+                );
+            }
+        }
+    }
+}
+
+fn left_aligned(page: &Page, block: &Block) -> bool {
+    page.computed(block.node).is_none_or(|s| {
+        matches!(
+            value(&s, LonghandId::TextAlign).as_str(),
+            "start" | "left" | "justify"
+        ) && value(&s, LonghandId::Direction) == "ltr"
+    })
+}
+
+/// Things whose edges line up with their neighbours: text columns and panels.
+struct Edge<'m> {
+    rect: Rect,
+    key: &'m str,
+    label: &'m str,
+    panel: bool,
+}
+
+fn near_align(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut edges: Vec<Edge> = Vec::new();
+    for (block, _) in model.flow_blocks() {
+        let lines: Vec<Rect> = block
+            .lines
+            .iter()
+            .filter(|l| l.ink.width > 0.5)
+            .map(|l| l.ink)
+            .collect();
+        if lines.is_empty() || !left_aligned(page, block) {
+            continue;
+        }
+        let rect = lines.iter().skip(1).fold(lines[0], |a, b| a.union(b));
+        edges.push(Edge {
+            rect,
+            key: &block.key,
+            label: &block.label,
+            panel: false,
+        });
+    }
+    for (_, e) in model.flow_elements() {
+        if e.panel && !e.inline && !matches!(e.tag.as_str(), "html" | "body") {
+            edges.push(Edge {
+                rect: e.rect,
+                key: &e.key,
+                label: &e.label,
+                panel: true,
+            });
+        }
+    }
+    let tolerance = hits.options.align_tolerance;
+    for c in &edges {
+        let above = edges
+            .iter()
+            .filter(|a| {
+                a.panel == c.panel
+                    && a.rect.bottom() <= c.rect.y + 0.5
+                    && c.rect.y - a.rect.bottom() <= 96.0
+                    && a.rect.overlaps_x(&c.rect)
+                    && !related(a.key, c.key)
+            })
+            .max_by(|x, y| x.rect.bottom().total_cmp(&y.rect.bottom()));
+        let Some(a) = above else {
+            continue;
+        };
+        let mut sides = vec![("left", c.rect.x - a.rect.x)];
+        if c.panel {
+            sides.push(("right", c.rect.right() - a.rect.right()));
+        }
+        for (side, off) in sides {
+            if off.abs() > 0.5 && off.abs() <= tolerance {
+                hits.push(
+                    Rule::NearAlign,
+                    (c.key, c.label),
+                    format!("{side} edge not aligned with {}", a.label),
+                    Some(-off.abs()),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+fn uneven_gaps(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut children: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    for (i, e) in model.flow_elements() {
+        let Some(parent) = e.parent else { continue };
+        if e.inline {
+            continue;
+        }
+        let class = page
+            .doc
+            .get_node(e.node)
+            .and_then(|n| n.attr(local_name!("class")).map(str::to_string))
+            .unwrap_or_default();
+        children
+            .entry(parent)
+            .or_default()
+            .push((i, format!("{}.{class}", e.tag)));
+    }
+    let mut parents: Vec<usize> = children.keys().copied().collect();
+    parents.sort_unstable();
+    for parent in parents {
+        for run in children[&parent].chunk_by(|a, b| a.1 == b.1) {
+            if run.len() >= 3 {
+                let members: Vec<usize> = run.iter().map(|(i, _)| *i).collect();
+                report_gaps(model, &members, hits);
+            }
+        }
+    }
+}
+
+fn report_gaps(model: &Model, members: &[usize], hits: &mut Hits) {
+    let mut horizontal: Vec<(f32, usize)> = Vec::new();
+    let mut vertical: Vec<(f32, usize)> = Vec::new();
+    for pair in members.windows(2) {
+        let (a, b) = (model.element(pair[0]).rect, model.element(pair[1]).rect);
+        let shared_y = a.bottom().min(b.bottom()) - a.y.max(b.y);
+        if shared_y > 0.0 && b.x >= a.right() - 0.5 {
+            horizontal.push((b.x - a.right(), pair[1]));
+        } else if a.overlaps_x(&b) && b.y >= a.bottom() - 0.5 {
+            vertical.push((b.y - a.bottom(), pair[1]));
+        }
+    }
+    for gaps in [horizontal, vertical] {
+        let mut counts: Vec<(f32, usize)> = Vec::new();
+        for &(g, _) in &gaps {
+            match counts.iter_mut().find(|(v, _)| (*v - g).abs() <= 0.5) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((g, 1)),
+            }
+        }
+        let Some(&(mode, n)) = counts.iter().max_by_key(|(_, n)| *n) else {
+            continue;
+        };
+        if n < 2 || counts.iter().filter(|(_, m)| *m == n).count() > 1 {
+            continue;
+        }
+        for (g, i) in gaps {
+            let off = (g - mode).abs();
+            if off > 0.5 {
+                let e = model.element(i);
+                hits.push(
+                    Rule::UnevenGap,
+                    (&e.key, &e.label),
+                    "spacing differs from its siblings".into(),
+                    Some(-off),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+fn asym_padding(model: &Model, hits: &mut Hits) {
+    for e in &model.elements {
+        if !e.visible || e.in_table || !e.is_button_like() {
+            continue;
+        }
+        let [top, right, bottom, left] = e.padding;
+        for (pair, a, b) in [
+            ("left and right", left, right),
+            ("top and bottom", top, bottom),
+        ] {
+            let arrow = e.tag == "select" && pair == "left and right";
+            if (a - b).abs() >= 1.0 && !arrow {
+                hits.push(
+                    Rule::AsymPadding,
+                    (&e.key, &e.label),
+                    format!("{pair} padding differ ({a}px, {b}px)"),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+fn introduces(e: &Element, model: &Model) -> bool {
+    match e.tag.as_str() {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "legend" | "dt" => true,
+        "label" => !model
+            .elements
+            .iter()
+            .any(|c| c.kind == Kind::Target && within(&e.key, &c.key) && c.key != e.key),
+        _ => false,
+    }
+}
+
+const GROUP_REACH: f32 = 96.0;
+
+fn group_spacing(model: &Model, hits: &mut Hits) {
+    let mut neighbours: Vec<(Rect, &str, &str, bool)> = Vec::new();
+    for &(block, i) in &model.blocks {
+        let e = model.element(i);
+        let lines: Vec<Rect> = block
+            .lines
+            .iter()
+            .filter(|l| l.ink.width > 0.5)
+            .map(|l| l.ink)
+            .collect();
+        if let (Some(first), true) = (lines.first(), e.visible && !e.layered) {
+            let rect = lines.iter().skip(1).fold(*first, |a, b| a.union(b));
+            neighbours.push((rect, &block.key, &block.label, false));
+        }
+    }
+    for e in &model.elements {
+        let solid = e.kind != Kind::Other
+            || e.panel
+            || matches!(e.tag.as_str(), "table" | "pre" | "hr" | "figure");
+        if e.visible && !e.layered && !e.inline && solid {
+            neighbours.push((e.rect, &e.key, &e.label, e.kind == Kind::Target));
+        }
+    }
+    for (_, h) in model.flow_elements() {
+        if !introduces(h, model) {
+            continue;
+        }
+        let r = h.rect;
+        let candidates = || {
+            neighbours
+                .iter()
+                .filter(|(n, key, ..)| n.overlaps_x(&r) && !related(key, &h.key))
+        };
+        let above = candidates()
+            .filter(|(n, ..)| n.bottom() <= r.y + 0.5)
+            .max_by(|a, b| a.0.bottom().total_cmp(&b.0.bottom()));
+        let below = candidates()
+            .filter(|(n, ..)| n.y >= r.bottom() - 0.5)
+            .min_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let (Some(above), Some(below)) = (above, below) else {
+            continue;
+        };
+        if h.tag == "label" && !below.3 {
+            continue;
+        }
+        let (gap_above, gap_below) = (r.y - above.0.bottom(), below.0.y - r.bottom());
+        if gap_above + 0.5 < gap_below && gap_below <= GROUP_REACH {
+            hits.push(
+                Rule::GroupSpacing,
+                (&h.key, &h.label),
+                format!("closer to {} than to {}", above.2, below.2),
+                Some(gap_above - gap_below),
+                true,
+            );
+        }
+    }
+}
+
+fn line_length(page: &Page, model: &Model, hits: &mut Hits) {
+    let max = hits.options.max_line_chars;
+    for (block, _) in model.flow_blocks() {
+        let lines: Vec<&str> = block
+            .lines
+            .iter()
+            .map(|l| l.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if lines.len() < 3 || in_code(page, block.node) {
+            continue;
+        }
+        let width = |t: &str| {
+            t.chars()
+                .map(|c| if is_cjk(c) { 2 } else { 1 })
+                .sum::<usize>()
+        };
+        let full = &lines[..lines.len() - 1];
+        let average = full.iter().map(|t| width(t)).sum::<usize>() / full.len();
+        if average > max {
+            hits.push(
+                Rule::LineLength,
+                (&block.key, &block.label),
+                format!("over {max} characters per line"),
+                None,
+                false,
+            );
+        }
+    }
+}
