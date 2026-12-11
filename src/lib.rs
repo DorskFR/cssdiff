@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod fonts;
+pub mod geometry;
 pub mod lang;
 pub mod layout;
 pub mod lines;
@@ -8,6 +9,7 @@ pub mod page;
 pub mod property;
 pub mod report;
 pub mod site;
+pub mod tokens;
 
 pub use diff::{Change, PageDiff, Side, Unmatched, diff_page};
 pub use page::{Size, State};

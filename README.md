@@ -17,7 +17,8 @@ cssdiff main/dist branch/dist                 # every page, three default viewpo
 cssdiff -v 390x844,1280x800 a.html b.html     # two files, custom viewports
 cssdiff -b /docs --json old/ new/             # site served under /docs, JSON report
 cssdiff -r routes.txt http://localhost:3001 http://localhost:3002   # server-rendered site
-cssdiff layout --widths 320..1440 dist        # text that wraps or overflows badly, at every width
+cssdiff layout --widths 320..1440 dist        # bad wraps, overlaps, clipped text, small or misaligned boxes
+cssdiff tokens --scale site dist              # spacing, type and colour values off the design scale
 ```
 
 ## Install
@@ -92,9 +93,9 @@ cssdiff --hover --focus --active before/ after/
 
 Each flag adds a pass with that state forced on every element at once. Changes that appear only in that pass are reported as `:hover only` (`1440x900:hover` in JSON).
 
-## Check text layout
+## Check layout
 
-`cssdiff layout` checks one version of a site and reports text that wraps or overflows badly:
+`cssdiff layout` checks one version of a site and reports text that wraps or overflows badly, and boxes that overlap, are cut off, too small or misaligned:
 
 ```console
 $ cssdiff layout --widths 320..1440 --rule overflow,mid-word site/fr.html
@@ -118,8 +119,36 @@ fr.html
 | `link-split` | a link whose text spans two lines | warning |
 | `orphan` | a last line holding one word of at most `--orphan-chars` (10) characters | warning |
 | `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
+| `overlap` | text, controls, pictures or panels (boxes with a background, border or shadow) drawn over one another; `position: absolute` and `fixed` boxes are left out | error |
+| `clipped` | text cut off by an `overflow: hidden` or `clip` box, unless the box has `text-overflow: ellipsis`, `clip` or `clip-path`, or is 2 px or smaller (visually hidden text) | error |
+| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose 24 px circle touches another target (WCAG 2.5.8); links inside a sentence are exempt | error |
+| `row-mismatch` | controls side by side (at most 32 px apart) with different heights or text baselines | error |
+| `near-align` | text or panels stacked in a column whose left or right edges are 0.5 to `--align-tolerance` (4) px apart | warning |
+| `uneven-gap` | three or more adjacent siblings with the same tag and class where one spacing differs from the others | warning |
+| `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
+| `group-spacing` | a heading, `legend`, `dt` or `label` closer to the content above it than to the content it introduces | warning |
+| `line-length` | a paragraph of three or more lines averaging over `--max-line-chars` (80) characters per line (CJK characters count double) | warning |
 
-Each finding lists the widths where it happens and, for layout rules, its margin: how far the text overflowed, or how far the pushed word was from fitting. A finding within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
+```console
+$ cssdiff layout -v 390x844,1280x800 settings.html
+settings.html
+  html > body > div.toolbar > button.primary[2]
+    error     row-mismatch     "height differs from html > body > div.toolbar > button"  390–1280px  (-4.0px)
+  html > body > nav.icons > a
+    error     tap-target       "smaller than 24px"  390–1280px  (-8.0px)
+  html > body > h2
+    warning   group-spacing    "closer to html > body > p than to html > body > div.card[2]"  390–1280px  (-4.8px)
+  html > body > div.card.billing[3]
+    warning   near-align       "left edge not aligned with html > body > div.card[2]"  390–1280px  (-2.0px)
+  html > body > div.plan[4]
+    error     clipped          "cut off by html > body > div.plan[4]"  390–1280px  (-44.8px)
+  …
+1 page(s) × 2 viewport(s): 4 error(s), 3 warning(s), 0 uncertain, 0 skipped, 0 fixed in 4ms
+```
+
+Box rules skip table contents, whose boxes the layout engine places differently from Chrome. Agreement of element boxes and findings with Chrome: [docs/benchmark.md](docs/benchmark.md#element-boxes).
+
+Each finding lists the widths where it happens and its margin: how far the text overflowed, how far the pushed word was from fitting, by how much boxes overlap or differ. A finding that depends on text metrics and is within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
 
 Blocks styled with `text-wrap: balance`, `text-wrap: pretty` or `hyphens: auto` are listed as `skipped`: the layout engine does not implement them.
 
@@ -131,6 +160,44 @@ cssdiff layout --widths 320..1440 --baseline layout-baseline.json dist/
 ```
 
 Agreement with Chrome's line breaks: [docs/benchmark.md](docs/benchmark.md#line-breaks).
+
+## Check design values
+
+`cssdiff tokens` lists the values a site renders, per category, with how many elements use each: spacing (margins, paddings, gaps), font sizes, line heights, weights and families, text, background and border colours, border widths, corner radii and shadows. Only values that show count: text styles on elements holding text, backgrounds that are not transparent, borders that are drawn. Values a little apart from a more common one are reported as near-duplicates: lengths within 1 px and 10%, colours closer than 0.02 in OKLab.
+
+`--scale` turns it into a check: values off the scale are errors and fail the run.
+
+```console
+$ cssdiff tokens -v 390x844 -c spacing,background --top 3 --scale scale.json settings.html
+spacing (6 values)
+  16px                              6 elements    1 pages  e.g. settings.html html > body
+  2px                               3 elements    1 pages  e.g. settings.html html > body > nav.icons > a
+  8px                               3 elements    1 pages  e.g. settings.html html > body > div.toolbar
+  … 3 more
+background (2 values)
+  rgb(239, 239, 239)                2 elements    1 pages  e.g. settings.html html > body > div.toolbar > button
+  rgb(244, 244, 244)                2 elements    1 pages  e.g. settings.html html > body > div.card[2]
+error     spacing      2px (3 elements): off the scale  e.g. settings.html html > body > nav.icons > a
+error     spacing      12px (2 elements): off the scale  e.g. settings.html html > body > div.card[2]
+error     spacing      10px (1 elements): off the scale  e.g. settings.html html > body > div.toolbar > button.primary[2]
+error     background   rgb(239, 239, 239) (2 elements): off the scale  e.g. settings.html html > body > div.toolbar > button
+warning   background   rgb(244, 244, 244) (2 elements): near-duplicate of rgb(239, 239, 239)  e.g. settings.html html > body > div.card[2]
+1 page(s) × 1 viewport(s): 4 value(s) off the scale, 1 near-duplicate(s), 0 fixed in 5ms
+```
+
+The scale is a JSON file of CSS values per category. Values are resolved by the same engine at the site's root font size, so `rem`, `calc()` and keywords compare with what the page computes. `0` and transparent colours are always allowed, and a negative margin matches its absolute value:
+
+```json
+{
+  "spacing": ["4px", "0.5rem", "1rem", "calc(1rem + 8px)"],
+  "font-size": ["14px", "1rem", "1.25rem"],
+  "font-weight": [400, 600],
+  "color": ["#1f2328", "#57606a"],
+  "radius": ["4px", "8px", "9999px"]
+}
+```
+
+Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
 
 ## Fonts
 
@@ -154,6 +221,12 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | `--lines` | off | Also compare where text wraps |
 | `--font-dir` | none | Fallback fonts (repeatable) |
 | `-j, --jobs` | CPU count | Pages processed in parallel |
+| `layout --tap-size` | `24` | Smallest target width and height, px |
+| `layout --align-tolerance` | `4` | Largest edge offset `near-align` reports, px |
+| `layout --max-line-chars` | `80` | Longest average paragraph line, characters |
+| `tokens -c, --category` | all | Categories listed |
+| `tokens --scale` | none | JSON scale file, or `site` |
+| `tokens --top` | `12` | Values listed per category (`0`: all) |
 
 The full list is in `cssdiff --help`.
 
@@ -175,6 +248,8 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - `text-wrap: balance|pretty` and `hyphens: auto` are not implemented: `layout` skips those blocks.
 - Chrome can start a line with `:` or `!` that follows a normal space; the layout engine never breaks there, so `line-start-punct` cannot see it. `fr-space` reports those spaces in French text.
 - `:lang()` matches like Chrome's for a single range (`:lang(ko)`). Lists and quoted ranges never match, as in Chrome, and `layout` warns about them.
+- Box positions follow the layout engine: table cells and rows, inline `<svg>` sized only by `viewBox`, and `select` elements left `inline-block` are placed or sized differently from Chrome. Box rules skip table contents.
+- An inline element's box (`span`, `a` in text) is as tall as its line in cssdiff, and as its font's ascent and descent in Chrome.
 
 ## Development
 

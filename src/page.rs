@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -101,6 +102,7 @@ pub struct Page {
     pub warnings: Vec<String>,
     pub font_warnings: Vec<String>,
     fetched: SharedFetched,
+    names: std::sync::OnceLock<HashMap<NodeId, (String, String)>>,
 }
 
 /// An element (or one of its `::before`/`::after` pseudo-elements) that has styles.
@@ -203,6 +205,7 @@ impl Page {
             warnings: Vec::new(),
             font_warnings: Vec::new(),
             fetched,
+            names: std::sync::OnceLock::new(),
         }
     }
 
@@ -271,6 +274,16 @@ impl Page {
             });
         }
         self.doc.resolve(0.0);
+    }
+
+    /// `(key, label)` of every entry: the tree does not change once loaded.
+    pub fn names(&self) -> &HashMap<NodeId, (String, String)> {
+        self.names.get_or_init(|| {
+            self.entries()
+                .into_iter()
+                .map(|e| (e.node, (e.key, e.label)))
+                .collect()
+        })
     }
 
     pub fn entries(&self) -> Vec<Entry> {

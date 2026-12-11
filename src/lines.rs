@@ -4,6 +4,7 @@ use blitz_dom::{BaseDocument, Node, NodeId};
 use parley::{BreakReason, PositionedLayoutItem};
 use serde::Serialize;
 
+use crate::geometry::Rect;
 use crate::page::Page;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,6 +31,12 @@ pub struct Line {
     pub break_reason: Break,
     #[serde(skip)]
     pub owners: Vec<NodeId>,
+    /// Page coordinates of the text's glyphs, advances across and ascent to
+    /// descent; inline boxes are left to their own element.
+    #[serde(skip)]
+    pub ink: Rect,
+    #[serde(skip)]
+    pub baseline: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,11 +58,7 @@ impl Block {
 }
 
 pub fn blocks(page: &Page) -> Vec<Block> {
-    let names: HashMap<NodeId, (String, String)> = page
-        .entries()
-        .into_iter()
-        .map(|e| (e.node, (e.key, e.label)))
-        .collect();
+    let names = page.names();
     let doc = &page.doc;
     let mut out = Vec::new();
     let mut stack = vec![doc.root_node().id];
@@ -68,7 +71,7 @@ pub fn blocks(page: &Page) -> Vec<Block> {
             None => node.children.to_vec(),
         };
         stack.extend(children.iter().rev());
-        if let Some(block) = block(doc, node, &names) {
+        if let Some(block) = block(doc, node, names) {
             out.push(block);
         }
     }
@@ -88,6 +91,13 @@ fn block(
         - box_.padding.right
         - box_.border.left
         - box_.border.right;
+    let origin = doc
+        .get_client_bounding_rect(node.id)
+        .map_or((0.0, 0.0), |r| (r.x as f32, r.y as f32));
+    let origin = (
+        origin.0 + box_.border.left + box_.padding.left,
+        origin.1 + box_.border.top + box_.padding.top,
+    );
 
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
@@ -95,14 +105,31 @@ fn block(
         let metrics = line.metrics();
         let advance = metrics.advance - metrics.hanging_advance;
         let mut owners = Vec::new();
+        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(run) = item {
-                for owner in ancestors(doc, run.style().brush.id, node.id) {
-                    if !owners.contains(&owner) {
-                        owners.push(owner);
+            match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    let text = layout.text.get(run.run().text_range()).unwrap_or("");
+                    if !text.trim().is_empty() {
+                        let font = run.run().font_metrics();
+                        left = left.min(run.offset());
+                        right = right.max(run.offset() + run.advance());
+                        top = top.min(run.baseline() - font.ascent);
+                        bottom = bottom.max(run.baseline() + font.descent);
+                    }
+                    for owner in ancestors(doc, run.style().brush.id, node.id) {
+                        if !owners.contains(&owner) {
+                            owners.push(owner);
+                        }
                     }
                 }
+                PositionedLayoutItem::InlineBox(_) => {}
             }
+        }
+        if left > right {
+            (left, right) = (metrics.offset, metrics.offset);
+            (top, bottom) = (metrics.baseline, metrics.baseline);
         }
         let first_segment = first_segment(&layout.text, &line);
         lines.push(Line {
@@ -118,6 +145,13 @@ fn block(
                 BreakReason::Emergency => Break::Emergency,
             },
             owners,
+            ink: Rect {
+                x: origin.0 + left,
+                y: origin.1 + top,
+                width: right - left,
+                height: bottom - top,
+            },
+            baseline: origin.1 + metrics.baseline,
         });
         previous_full_advance = Some(metrics.advance);
     }

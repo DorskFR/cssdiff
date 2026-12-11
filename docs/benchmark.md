@@ -100,4 +100,51 @@ The 36 disagreements:
 |---|---|
 | cssdiff, 4 pages × 141 widths, line dump | 0.06 s |
 | Chrome, same dump | 3.29 s |
-| `cssdiff layout --widths 320..1440` (1121 widths × 4 pages, every rule) | 0.12 s, 19 MB |
+| `cssdiff layout --widths 320..1440` (1121 widths × 4 pages, text rules) | 0.12 s, 19 MB |
+| Same, every rule including box rules (v0.6.0, measured on a loaded machine where the text rules took 0.19 s) | 0.21 s, 23 MB |
+
+## Element boxes
+
+The box rules of `cssdiff layout` (`overlap`, `tap-target`, `row-mismatch`, `near-align`…) read each element's border box, as `getBoundingClientRect()` returns it. `bench/boxes.sh` compares those boxes with Chrome's, and `bench/geometry-check.py` re-measures each finding in Chrome's boxes.
+
+| | |
+|---|---|
+| Corpus | The 28-page documentation site above, plus its 404 page |
+| Fonts | DejaVu Sans forced on every element of a copy of the site, in both engines (the site uses system fonts) |
+| Widths | 320 to 1440 px every 64 px (18 widths), height 900 |
+| Reference | Chrome for Testing 159 headless shell, `--font-render-hinting=none`, JavaScript off |
+
+### Agreement
+
+Elements Chrome renders, except SVG content and `<br>`, per (page, width, element):
+
+| Boxes | Count | Size within 0.5 px | within 2 px | Width within 0.5 px | Position in parent within 0.5 px | within 2 px |
+|---|---|---|---|---|---|---|
+| Own layout box | 82,480 | 53.3% | 60.1% | 63.2% | 83.4% | 85.7% |
+| Inline (`span`, `a`, `code` in text) | 33,924 | 0.0% | 1.4% | 80.3% | 6.6% | 32.9% |
+| Table contents | 17,856 | 0.1% | 1.0% | 6.1% | 23.4% | 23.4% |
+
+- Heights follow text: a paragraph that wraps into one more line makes it and every ancestor taller, so sizes agree less often than positions.
+- An inline element's box is as tall as its line in cssdiff and as its font's ascent plus descent in Chrome (28 px against 19 px here). Box rules measure text by its glyphs instead.
+- The layout engine places table rows and cells differently from Chrome. Box rules skip table contents.
+- An inline `<svg>` sized by its `viewBox` alone gets a 34 px height instead of Chrome's 138 to 450 px.
+
+### Findings
+
+`cssdiff layout --widths 320..1440:64` on the same copy, every finding with a box in Chrome (not anonymous text blocks) re-measured in Chrome's boxes at the same width:
+
+| Rule | Confirmed by Chrome | Not confirmed |
+|---|---|---|
+| `row-mismatch` | 216 | 0 |
+| `near-align` | 275 | 4 |
+
+The 4 are one code line's right edge: 1 px from its frame header's in cssdiff, 9.4 px in Chrome, past `--align-tolerance`. The site had no `overlap`, `clipped` or `tap-target` findings: its small header links are spaced more than 24 px apart, which WCAG 2.5.8 accepts. Those rules are checked by fixture tests.
+
+### Speed
+
+Same copy, every 4 px from 320 to 1440 (281 widths × 29 pages), one thread, CPU time:
+
+| | CPU time |
+|---|---|
+| `layout`, text rules only | 11.6 s |
+| `layout`, every rule | 15.4 s |
