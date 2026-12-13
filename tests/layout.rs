@@ -2227,3 +2227,168 @@ fn sticky_headers_that_hide_focus_are_reported() {
         vec![("unverified".into(), "html > body > header".into())]
     );
 }
+
+#[test]
+fn content_stress_reports_lost_content() {
+    let site = one_page(
+        ".card { width: 200px; height: 60px; overflow: hidden; border: 1px solid #ccc }
+         .card h3 { margin: 0; font-size: 16px }
+         .price { display: inline-block; width: 60px; white-space: nowrap; overflow: hidden }
+         .tags { display: flex; gap: 4px; width: 200px; overflow: hidden }
+         .tags span { flex: none; padding: 0 4px; border: 1px solid #ccc }
+         .shelf { display: flex; gap: 8px; height: 60px; overflow: hidden; width: 300px }
+         .shelf img { width: 60px }
+         .empty:empty { display: none }",
+        "<div class=card><h3>Album title</h3></div>
+         <span class=price>$42</span>
+         <div class=tags><span>rock</span><span>pop</span></div>",
+    );
+    let found = |stress: &str| -> Vec<String> {
+        let run = layout(
+            site.path(),
+            &[
+                "-v",
+                "400x800",
+                "--rule",
+                "overflow,overlap,clipped",
+                "--stress",
+                stress,
+            ],
+        );
+        conditioned(&run)
+            .into_iter()
+            .map(|f| format!("{} [{}]", f.2, f.4))
+            .collect()
+    };
+    assert_eq!(
+        found("long"),
+        vec![
+            "html > body > div.card > h3 [long]",
+            "html > body > span.price [long]",
+            "html > body > div.tags[2] > span [long]",
+        ]
+    );
+    assert_eq!(found("numbers"), vec!["html > body > span.price [numbers]"]);
+    assert_eq!(
+        found("many"),
+        found("many")
+            .into_iter()
+            .filter(|f| f.starts_with("html > body > div.tags[2] > span"))
+            .collect::<Vec<_>>()
+    );
+    assert!(!found("many").is_empty());
+    assert!(found("one").is_empty());
+    assert!(found("none").is_empty());
+}
+
+#[test]
+fn cjk_stress_without_a_cjk_font_is_a_warning() {
+    let site = one_page("", "<p>Settings</p>");
+    let run = layout(site.path(), &["-v", "400x800", "--stress", "cjk"]);
+    assert!(
+        run.report["pages"][0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap()
+                .starts_with("--stress cjk: the fonts loaded have no CJK glyphs")),
+        "{}",
+        run.report
+    );
+}
+
+fn stressed(body: &str, f: impl Fn(&mut Page)) -> Page {
+    let site = one_page("", body);
+    let source = Source::Dir {
+        root: site.path().to_path_buf(),
+        base: String::new(),
+    };
+    let mut page = Page::load(&source, Path::new("index.html"), None).unwrap();
+    f(&mut page);
+    page
+}
+
+fn attrs(page: &Page, selector: &str, name: &str) -> Vec<Option<String>> {
+    page.doc
+        .query_selector_all(selector)
+        .unwrap()
+        .into_iter()
+        .map(|id| {
+            page.doc
+                .get_node(id)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .attrs()
+                .iter()
+                .find(|a| &*a.name.local == name)
+                .map(|a| a.value.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn missing_media_removes_every_picture_source() {
+    let page = stressed(
+        "<img src=a.png><picture><source srcset=b.webp><img src=b.png></picture><video poster=c.jpg></video>",
+        cssdiff::content::remove_media,
+    );
+    assert_eq!(attrs(&page, "img", "src"), vec![None, None]);
+    assert_eq!(attrs(&page, "source", "srcset"), vec![None]);
+    assert_eq!(attrs(&page, "video", "poster"), vec![None]);
+}
+
+#[test]
+fn repeated_content_is_emptied_cut_or_grown() {
+    use cssdiff::content::{Count, set_count};
+    let body =
+        "<ul><li>a</li><li>b</li><li>c</li></ul><div class=card>1</div><div class=card>2</div>";
+    let count = |c: Count, selector: &str| {
+        stressed(body, |p| set_count(p, c))
+            .doc
+            .query_selector_all(selector)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(Count::None, "li"), 0);
+    assert_eq!(count(Count::One, "li"), 1);
+    assert_eq!(count(Count::Many, "li"), 20);
+    assert_eq!(count(Count::One, ".card"), 1);
+    assert_eq!(count(Count::Many, ".card"), 20);
+}
+
+#[test]
+fn accessibility_tree_lists_roles_names_and_states() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &doc(
+                "",
+                "<h2>Plan</h2><div><label><input type=checkbox checked> Annual</label></div>
+                 <details><summary>More</summary><p>x</p></details>
+                 <button aria-pressed=true>Bold</button><img src=x.png alt=''>
+                 <a href=/n>Previous<br>Settings</a>",
+            ),
+        )],
+        &[],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(["a11y", "--tree", "-v", "800x600"])
+        .arg(site.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "index.html (800x600)
+  main \"\"
+    heading \"Plan\" (level 2)
+    checkbox \"Annual\" (checked)
+    group \"\"
+      button \"More\" (collapsed)
+    button \"Bold\" (pressed)
+    link \"Previous Settings\"
+"
+    );
+}

@@ -1,5 +1,6 @@
 pub mod a11y;
 pub mod checks;
+pub mod content;
 pub mod diff;
 pub mod emulate;
 pub mod fonts;

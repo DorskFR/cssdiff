@@ -57,6 +57,9 @@ pub struct Block {
     /// Why the engine's breaks differ from Chrome's here.
     #[serde(skip)]
     pub unemulated: Option<&'static str>,
+    /// Some characters have no glyph in the fonts loaded.
+    #[serde(skip)]
+    pub missing_glyphs: bool,
 }
 
 impl Block {
@@ -116,6 +119,7 @@ fn block(
     let block_wraps = styles.as_ref().is_none_or(|s| wraps(s));
     drop(styles);
     let mut unemulated = None;
+    let mut missing_glyphs = false;
 
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
@@ -130,6 +134,7 @@ fn block(
         for item in line.items() {
             match item {
                 PositionedLayoutItem::GlyphRun(run) => {
+                    missing_glyphs |= run.glyphs().any(|g| g.id == 0);
                     let text = layout.text.get(run.run().text_range()).unwrap_or("");
                     if !text.trim().is_empty() {
                         let font = run.run().font_metrics();
@@ -216,6 +221,7 @@ fn block(
         text: layout.text.clone(),
         lines,
         unemulated,
+        missing_glyphs,
     })
 }
 

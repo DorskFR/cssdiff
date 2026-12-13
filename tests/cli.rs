@@ -631,3 +631,37 @@ fn urls_are_compared_without_the_server_origin() {
         )]
     );
 }
+
+#[test]
+fn a11y_compares_roles_names_and_states() {
+    let before = page(
+        r#"<button class=icon aria-label="Close"><svg></svg></button><input type=checkbox id=c><label for=c>Keep</label><a href=/x class=old>Docs</a><p class=hint>Hint</p>"#,
+    );
+    let after = page(
+        r#"<button class=icon><svg></svg></button><input type=checkbox id=c checked><label for=c>Keep</label><a href=/x class=new>Docs</a><p class=hint style="display:none">Hint</p>"#,
+    );
+    let args = ["-p", "color", "-v", "1000x800", "--a11y"];
+    let run = compare_html(&before, &after, "", "", &args);
+    assert_eq!(
+        changes(&run)
+            .into_iter()
+            .map(|c| (c.0, c.1, c.2, c.3))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "html > body > button.icon".into(),
+                "a11y name".into(),
+                "Close".into(),
+                "".into()
+            ),
+            (
+                "html > body > input#c".into(),
+                "a11y states".into(),
+                "not checked".into(),
+                "checked".into()
+            ),
+        ]
+    );
+    let without = compare_html(&before, &after, "", "", &args[..4]);
+    assert!(changes(&without).is_empty());
+}
