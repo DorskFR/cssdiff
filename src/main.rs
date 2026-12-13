@@ -6,11 +6,11 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use cssdiff::diff::{Options, Sources, diff_page};
-use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity};
+use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity, Stress, Theme};
 use cssdiff::page::Source;
 use cssdiff::report::Report;
 use cssdiff::tokens::{self, Category};
-use cssdiff::{Mode, Size, State, fonts, parallel, property, site};
+use cssdiff::{Device, Mode, Size, State, fonts, parallel, property, site};
 
 /// Compare the computed styles of every element of two versions of a page or
 /// site, at every viewport, without a browser.
@@ -150,7 +150,8 @@ struct TokensArgs {
 #[derive(clap::Args)]
 struct LayoutArgs {
     /// HTML file, directory or `http://` server
-    site: String,
+    #[arg(required_unless_present = "list_rules")]
+    site: Option<String>,
     /// Routes to fetch from the server: `/path` values, or files listing one
     /// route per line (repeatable or comma separated)
     #[arg(short, long, value_delimiter = ',')]
@@ -161,12 +162,15 @@ struct LayoutArgs {
     /// URL path prefix the site is served under
     #[arg(short, long, default_value = "")]
     base: String,
-    /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated)
+    /// The device the page is checked on
+    #[arg(long, value_enum, default_value_t = Device::Desktop)]
+    device: Device,
+    /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated) [default:
+    /// 375x812,768x1024,1440x900; with --device mobile: 390x844,844x390]
     #[arg(
         short,
         long = "viewport",
         value_delimiter = ',',
-        default_value = "375x812,768x1024,1440x900",
         conflicts_with = "widths"
     )]
     viewports: Vec<Size>,
@@ -182,6 +186,22 @@ struct LayoutArgs {
     /// Skip these rules (repeatable or comma separated)
     #[arg(long = "ignore-rule", value_enum, value_delimiter = ',')]
     ignore_rules: Vec<Rule>,
+    /// Print every rule, its severity and the document it implements, and exit
+    #[arg(long)]
+    list_rules: bool,
+    /// Also check contrast in these themes: `dark` (prefers-color-scheme), or
+    /// NAME:ATTRIBUTE=VALUE set on <html> (`dark:data-theme=dark`,
+    /// `dark:class=dark`) (repeatable or comma separated)
+    #[arg(long = "theme", value_delimiter = ',')]
+    themes: Vec<Theme>,
+    /// Interaction states forced on every element to recheck contrast, or
+    /// `none` (repeatable or comma separated)
+    #[arg(long = "state", value_delimiter = ',', default_value = "hover,focus")]
+    states: Vec<StateArg>,
+    /// Stress the page and report content it loses: overflow, overlap,
+    /// clipping (repeatable or comma separated)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    stress: Vec<Stress>,
     /// Pixels within which a finding is `uncertain` instead of an error:
     /// another engine's font rounding may decide either way
     #[arg(long, default_value_t = 2.0)]
@@ -190,14 +210,18 @@ struct LayoutArgs {
     #[arg(long, default_value_t = 10)]
     orphan_chars: usize,
     /// Smallest width and height of a link, button or input, in pixels
-    #[arg(long, default_value_t = 24.0)]
-    tap_size: f32,
+    /// [default: 24; with --device mobile: 44]
+    #[arg(long)]
+    tap_size: Option<f32>,
     /// Largest offset between edges reported by near-align, in pixels
     #[arg(long, default_value_t = 4.0)]
     align_tolerance: f32,
     /// Longest average paragraph line before line-length reports it, in characters
     #[arg(long, default_value_t = 80)]
     max_line_chars: usize,
+    /// Share of the viewport height that fixed and sticky bars may cover, in percent
+    #[arg(long, default_value_t = 25.0)]
+    sticky_max: f32,
     /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
     /// fonts are missing (repeatable)
     #[arg(long = "font-dir")]
@@ -214,6 +238,14 @@ struct LayoutArgs {
     /// Pages processed in parallel (default: number of CPUs)
     #[arg(short, long)]
     jobs: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum StateArg {
+    Hover,
+    Focus,
+    Active,
+    None,
 }
 
 #[derive(Clone, Copy)]
@@ -509,9 +541,34 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
     Ok(args.write_baseline.is_none() && off > 0)
 }
 
+fn list_rules() {
+    for rule in Rule::ALL {
+        println!(
+            "{:<16} {:<8} {}\n{:<25} {}",
+            rule.name(),
+            match rule.severity() {
+                Severity::Error => "error",
+                _ => "warning",
+            },
+            rule.help(),
+            "",
+            rule.source().unwrap_or("heuristic: no standard defines it")
+        );
+    }
+    for stress in Stress::ALL {
+        println!("--stress {:<16} {}", stress.name(), stress.source());
+    }
+}
+
 fn run_layout(args: LayoutArgs) -> Result<bool> {
+    if args.list_rules {
+        list_rules();
+        return Ok(false);
+    }
     let start = Instant::now();
-    let (source, pages) = one_site(&args.site, &args.routes, args.timeout, &args.base)?;
+    let site = args.site.as_deref().expect("clap requires the site");
+    let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
+    let mobile = args.device == Device::Mobile;
     let viewports: Vec<Size> = match args.widths {
         Some(r) => (r.min..=r.max)
             .step_by(r.step as usize)
@@ -520,20 +577,58 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
                 height: args.height,
             })
             .collect(),
-        None => args.viewports.clone(),
+        None if !args.viewports.is_empty() => args.viewports.clone(),
+        None if mobile => vec![
+            Size {
+                width: 390,
+                height: 844,
+            },
+            Size {
+                width: 844,
+                height: 390,
+            },
+        ],
+        None => vec![
+            Size {
+                width: 375,
+                height: 812,
+            },
+            Size {
+                width: 768,
+                height: 1024,
+            },
+            Size {
+                width: 1440,
+                height: 900,
+            },
+        ],
     };
-    let options = layout::Options {
-        rules: Rule::ALL
+    let mut options = layout::Options::new(
+        Rule::ALL
             .into_iter()
             .filter(|r| args.rules.is_empty() || args.rules.contains(r))
             .filter(|r| !args.ignore_rules.contains(r))
             .collect(),
-        tolerance: args.tolerance,
-        orphan_chars: args.orphan_chars,
-        tap_size: args.tap_size,
-        align_tolerance: args.align_tolerance,
-        max_line_chars: args.max_line_chars,
-    };
+    );
+    options.tolerance = args.tolerance;
+    options.orphan_chars = args.orphan_chars;
+    options.tap_size = args.tap_size.unwrap_or(if mobile { 44.0 } else { 24.0 });
+    options.align_tolerance = args.align_tolerance;
+    options.max_line_chars = args.max_line_chars;
+    options.sticky_max = args.sticky_max;
+    options.device = args.device;
+    options.themes = args.themes.clone();
+    options.states = args
+        .states
+        .iter()
+        .filter_map(|s| match s {
+            StateArg::Hover => Some(State::Hover),
+            StateArg::Focus => Some(State::Focus),
+            StateArg::Active => Some(State::Active),
+            StateArg::None => None,
+        })
+        .collect();
+    options.stress = args.stress.clone();
     let fonts = font_context(&args.font_dirs)?;
     let results = parallel(pages.len(), jobs(args.jobs), |i| {
         layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
@@ -565,15 +660,18 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     }
     let errors = report.count(Severity::Error);
     let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
+    let layouts: usize = report.pages.iter().map(|p| p.layouts).sum();
     eprintln!(
-        "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} skipped, {} fixed in {:.0?}",
+        "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
         report.pages.len(),
         viewports.len(),
         errors,
         report.count(Severity::Warning),
         report.count(Severity::Uncertain),
+        report.count(Severity::Unverified),
         skipped,
         report.fixed.len(),
+        layouts,
         start.elapsed()
     );
     Ok(args.write_baseline.is_none() && errors > 0)

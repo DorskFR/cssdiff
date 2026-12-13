@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
-use crate::lang;
+use crate::{emulate, lang};
 
 /// What a page's providers fetched.
 #[derive(Default)]
@@ -12,16 +12,40 @@ pub struct Fetched {
     pub font_warnings: Vec<String>,
     /// Bodies of the stylesheets that loaded.
     pub stylesheets: Vec<String>,
+    pub touch: bool,
 }
 
 pub type SharedFetched = Arc<Mutex<Fetched>>;
+
+fn shared(touch: bool) -> SharedFetched {
+    Arc::new(Mutex::new(Fetched {
+        touch,
+        ..Default::default()
+    }))
+}
+
+pub fn rewrite_css(css: &str, touch: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    fn then<'a>(css: Cow<'a, str>, f: fn(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+        match f(&css) {
+            Cow::Owned(out) => Cow::Owned(out),
+            Cow::Borrowed(_) => css,
+        }
+    }
+    let css = then(lang::rewrite_css(css), emulate::focus);
+    if touch {
+        then(css, emulate::touch)
+    } else {
+        css
+    }
+}
 
 impl Fetched {
     fn record(&mut self, url: &blitz_traits::net::Url, body: Result<Vec<u8>, String>) -> Vec<u8> {
         match body {
             Ok(bytes) => {
                 let bytes = match std::str::from_utf8(&bytes) {
-                    Ok(text) if !looks_like_font(url) => match lang::rewrite_css(text) {
+                    Ok(text) if !looks_like_font(url) => match rewrite_css(text, self.touch) {
                         std::borrow::Cow::Owned(css) => css.into_bytes(),
                         std::borrow::Cow::Borrowed(_) => bytes,
                     },
@@ -58,8 +82,8 @@ pub struct FileNetProvider {
 impl FileNetProvider {
     /// `base` is the URL path prefix the site is served under (`/docs`), which
     /// is stripped before mapping a URL onto `root`.
-    pub fn new(root: PathBuf, base: &str) -> (Self, SharedFetched) {
-        let fetched = SharedFetched::default();
+    pub fn new(root: PathBuf, base: &str, touch: bool) -> (Self, SharedFetched) {
+        let fetched = shared(touch);
         (
             Self {
                 root,
@@ -103,8 +127,8 @@ pub struct HttpNetProvider {
 }
 
 impl HttpNetProvider {
-    pub fn new(agent: ureq::Agent) -> (Self, SharedFetched) {
-        let fetched = SharedFetched::default();
+    pub fn new(agent: ureq::Agent, touch: bool) -> (Self, SharedFetched) {
+        let fetched = shared(touch);
         (
             Self {
                 agent,

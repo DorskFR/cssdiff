@@ -57,7 +57,7 @@ pub enum State {
 }
 
 impl State {
-    fn flags(self) -> stylo_dom::ElementState {
+    pub(crate) fn flags(self) -> stylo_dom::ElementState {
         use stylo_dom::ElementState as S;
         match self {
             State::Hover => S::HOVER,
@@ -73,6 +73,15 @@ impl State {
             State::Active => ":active",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Device {
+    /// A mouse: `pointer: fine`, `hover: hover`
+    #[default]
+    Desktop,
+    /// A touch phone: `pointer: coarse`, `hover: none`
+    Mobile,
 }
 
 /// Where pages and their stylesheets come from.
@@ -103,6 +112,8 @@ pub struct Page {
     pub font_warnings: Vec<String>,
     fetched: SharedFetched,
     names: std::sync::OnceLock<HashMap<NodeId, (String, String)>>,
+    scheme: ColorScheme,
+    size: Option<Size>,
 }
 
 /// An element (or one of its `::before`/`::after` pseudo-elements) that has styles.
@@ -119,9 +130,21 @@ impl Page {
     /// Load the page at `relative` (a file path or a route) from `source`.
     /// `fonts` replaces the default font context, which holds no fonts.
     pub fn load(source: &Source, relative: &Path, fonts: Option<&FontContext>) -> Result<Page> {
+        Self::load_as(source, relative, fonts, Device::Desktop)
+    }
+
+    pub fn load_as(
+        source: &Source,
+        relative: &Path,
+        fonts: Option<&FontContext>,
+        device: Device,
+    ) -> Result<Page> {
+        let touch = device == Device::Mobile;
         match source {
-            Source::Dir { root, base } => Self::load_file(root, base, relative, fonts),
-            Source::Http { origin, agent } => Self::load_http(origin, agent, relative, fonts),
+            Source::Dir { root, base } => Self::load_file(root, base, relative, fonts, touch),
+            Source::Http { origin, agent } => {
+                Self::load_http(origin, agent, relative, fonts, touch)
+            }
         }
     }
 
@@ -130,6 +153,7 @@ impl Page {
         base: &str,
         relative: &Path,
         fonts: Option<&FontContext>,
+        touch: bool,
     ) -> Result<Page> {
         let path = root.join(relative);
         let html = std::fs::read_to_string(&path)
@@ -138,7 +162,7 @@ impl Page {
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let (provider, fetched) = FileNetProvider::new(root.to_path_buf(), base);
+        let (provider, fetched) = FileNetProvider::new(root.to_path_buf(), base, touch);
         let base_url = format!(
             "file://{}/{}",
             base.trim_end_matches('/'),
@@ -160,6 +184,7 @@ impl Page {
         agent: &ureq::Agent,
         route: &Path,
         fonts: Option<&FontContext>,
+        touch: bool,
     ) -> Result<Page> {
         let url = origin
             .join(&route.to_string_lossy())
@@ -167,7 +192,7 @@ impl Page {
         let (status, body, final_url) =
             net::get(agent, url.as_str()).map_err(anyhow::Error::msg)?;
         let html = String::from_utf8_lossy(&body);
-        let (provider, fetched) = HttpNetProvider::new(agent.clone());
+        let (provider, fetched) = HttpNetProvider::new(agent.clone(), touch);
         Ok(Self::parse(
             &html,
             final_url,
@@ -188,6 +213,7 @@ impl Page {
         status: Option<u16>,
         origin_url: Option<String>,
     ) -> Page {
+        let touch = fetched.lock().unwrap().touch;
         let config = DocumentConfig {
             base_url: Some(base_url),
             net_provider: Some(provider),
@@ -195,8 +221,11 @@ impl Page {
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), CHROME_UA.clone()],
             ..Default::default()
         };
-        let mut doc =
-            HtmlDocument::from_html(&lang::rewrite_style_elements(html), config).into_inner();
+        let mut doc = HtmlDocument::from_html(
+            &lang::rewrite_style_elements(html, |css| net::rewrite_css(css, touch)),
+            config,
+        )
+        .into_inner();
         lang::tag(&mut doc);
         Page {
             doc,
@@ -206,21 +235,75 @@ impl Page {
             font_warnings: Vec::new(),
             fetched,
             names: std::sync::OnceLock::new(),
+            scheme: ColorScheme::Light,
+            size: None,
         }
     }
 
     pub fn resolve_at(&mut self, size: Size) {
-        self.doc.set_viewport(Viewport::new(
-            size.width,
-            size.height,
-            1.0,
-            ColorScheme::Light,
-        ));
+        self.size = Some(size);
+        self.doc
+            .set_viewport(Viewport::new(size.width, size.height, 1.0, self.scheme));
         self.doc.resolve(0.0);
         self.names = std::sync::OnceLock::new();
         let mut fetched = self.fetched.lock().unwrap();
         self.warnings.append(&mut fetched.stylesheet_warnings);
         self.font_warnings.append(&mut fetched.font_warnings);
+    }
+
+    pub fn size(&self) -> Option<Size> {
+        self.size
+    }
+
+    /// `prefers-color-scheme: dark`, from the next `resolve_at` on.
+    pub fn set_dark(&mut self, dark: bool) {
+        self.scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+    }
+
+    pub fn restyle(&mut self) {
+        if let Some(size) = self.size {
+            self.resolve_at(size);
+        }
+    }
+
+    pub fn set_root_attr(&mut self, name: &str, value: Option<&str>) {
+        let Some(root) = self.doc.try_root_element().map(|n| n.id) else {
+            return;
+        };
+        let qual = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::LocalName::from(name),
+        );
+        let mut mutator = self.doc.mutate();
+        match value {
+            Some(v) => mutator.set_attribute(root, qual, v),
+            None => mutator.clear_attribute(root, qual),
+        }
+    }
+
+    pub fn root_attr(&self, name: &str) -> Option<String> {
+        self.doc.try_root_element().and_then(|n| {
+            n.element_data()?
+                .attrs()
+                .iter()
+                .find(|a| &*a.name.local == name)
+                .map(|a| a.value.to_string())
+        })
+    }
+
+    pub fn add_ua_sheet(&mut self, css: &str) -> UserAgentStylesheet {
+        let sheet = UserAgentStylesheet::parse(css);
+        self.doc.add_user_agent_stylesheet(sheet.clone());
+        sheet
+    }
+
+    pub fn remove_ua_sheet(&mut self, sheet: &UserAgentStylesheet) {
+        self.doc.remove_user_agent_stylesheet(sheet);
     }
 
     /// Every stylesheet's source: loaded files, `<style>` and `style=""`.
@@ -254,7 +337,12 @@ impl Page {
 
     /// Set (or clear) `state` on every element at once, then restyle.
     pub fn force_state(&mut self, state: State, on: bool) {
-        let flags = state.flags();
+        self.set_flags(state.flags(), on);
+        self.doc.resolve(0.0);
+        self.names = std::sync::OnceLock::new();
+    }
+
+    pub(crate) fn set_flags(&mut self, flags: stylo_dom::ElementState, on: bool) {
         let mut ids = Vec::new();
         let mut stack = vec![self.doc.root_node().id];
         while let Some(id) = stack.pop() {
@@ -274,8 +362,6 @@ impl Page {
                 node.mark_ancestors_dirty();
             });
         }
-        self.doc.resolve(0.0);
-        self.names = std::sync::OnceLock::new();
     }
 
     /// `(key, label)` of every entry. Pseudo-elements come and go with the

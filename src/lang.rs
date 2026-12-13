@@ -82,9 +82,12 @@ fn attribute_selector(range: &str) -> Option<String> {
         .then(|| format!("[{ATTR}|=\"{range}\" i]"))
 }
 
-pub fn rewrite_style_elements(html: &str) -> Cow<'_, str> {
+pub fn rewrite_style_elements<'a>(
+    html: &'a str,
+    rewrite: impl Fn(&str) -> Cow<'_, str>,
+) -> Cow<'a, str> {
     let lower = html.to_ascii_lowercase();
-    if !lower.contains(":lang(") {
+    if !lower.contains("<style") {
         return Cow::Borrowed(html);
     }
     let mut out = String::with_capacity(html.len());
@@ -107,7 +110,7 @@ pub fn rewrite_style_elements(html: &str) -> Cow<'_, str> {
             .find("</style")
             .map_or(html.len(), |j| open_end + j);
         out.push_str(&html[copied..open_end]);
-        out.push_str(&rewrite_css(&html[open_end..close]));
+        out.push_str(&rewrite(&html[open_end..close]));
         copied = close;
         from = close;
     }
@@ -137,7 +140,7 @@ mod tests {
     fn only_style_elements_are_rewritten() {
         let html = "<p>:lang(ko)</p><STYLE media=all>:lang(ko){}</STYLE><stylesheet>:lang(ko)";
         assert_eq!(
-            rewrite_style_elements(html),
+            rewrite_style_elements(html, rewrite_css),
             "<p>:lang(ko)</p><STYLE media=all>[data-cssdiff-lang|=\"ko\" i]{}</STYLE><stylesheet>:lang(ko)"
         );
     }

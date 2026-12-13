@@ -107,7 +107,7 @@ fr.html
     error     overflow         "Transactions"  320–470px  (-36.9px)
     uncertain overflow         "Transactions"  471–478px, 480px  (-1.9px)
   …
-1 page(s) × 1121 viewport(s): 11 error(s), 0 warning(s), 22 uncertain, 0 skipped, 0 fixed in 125ms
+1 page(s) × 1121 viewport(s): 11 error(s), 0 warning(s), 22 uncertain, 0 unverified, 0 skipped, 0 fixed; 1121 layouts in 125ms
 ```
 
 | Rule | Reports | Severity |
@@ -121,13 +121,20 @@ fr.html
 | `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
 | `overlap` | text, controls, pictures or panels (boxes with a background, border or shadow) drawn over one another; `position: absolute` and `fixed` boxes are left out | error |
 | `clipped` | text cut off by an `overflow: hidden` or `clip` box, unless the box has `text-overflow: ellipsis`, `clip` or `clip-path`, or is 2 px or smaller (visually hidden text) | error |
-| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose 24 px circle touches another target (WCAG 2.5.8); links inside a sentence are exempt | error |
+| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
 | `row-mismatch` | controls side by side (at most 32 px apart) with different heights or text baselines | error |
 | `near-align` | text or panels stacked in a column whose left or right edges are 0.5 to `--align-tolerance` (4) px apart | warning |
 | `uneven-gap` | three or more adjacent siblings with the same tag and class where one spacing differs from the others | warning |
 | `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
 | `group-spacing` | a heading, `legend`, `dt` or `label` closer to the content above it than to the content it introduces | warning |
 | `line-length` | a paragraph of three or more lines averaging over `--max-line-chars` (80) characters per line (CJK characters count double) | warning |
+| `contrast` | text under 4.5:1 against its background, or 3:1 when large (24 px, or 18.66 px bold), WCAG 1.4.3; disabled controls are exempt; `unverified` over a background image or gradient, over positioned content, or with a `text-shadow` | error |
+| `hover-only` | content that `:hover` shows and neither `:focus`, `:focus-visible` nor `:focus-within` shows: out of reach of keyboards and touch screens | warning |
+| `sticky-space` | fixed and sticky bars across at least half the width that cover over `--sticky-max` (25) % of the viewport height together; `unverified` when only transformed bars (often closed drawers) cross the line | warning |
+| `zoom-blocked` | a `<meta name=viewport>` with `user-scalable=no` or `maximum-scale` under 2 | error |
+| `input-zoom` | with `--device mobile`: a text field, `select` or `textarea` under 16 px, which iOS Safari zooms into on focus | warning |
+
+`cssdiff layout --list-rules` prints each rule with the document it implements (WCAG, CSS, JLReq, the W3C ACT rules, WebKit), or `heuristic` for the typographic and spacing rules no standard defines.
 
 ```console
 $ cssdiff layout -v 390x844,1280x800 settings.html
@@ -143,16 +150,53 @@ settings.html
   html > body > div.plan[4]
     error     clipped          "cut off by html > body > div.plan[4]"  390–1280px  (-44.8px)
   …
-1 page(s) × 2 viewport(s): 4 error(s), 3 warning(s), 0 uncertain, 0 skipped, 0 fixed in 4ms
+1 page(s) × 2 viewport(s): 4 error(s), 3 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 6 layouts in 4ms
 ```
 
 Box rules skip table contents, whose boxes the layout engine places differently from Chrome. Agreement of element boxes and findings with Chrome: [docs/benchmark.md](docs/benchmark.md#element-boxes).
 
-Each finding lists the widths where it happens and its margin: how far the text overflowed, how far the pushed word was from fitting, by how much boxes overlap or differ. A finding that depends on text metrics and is within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
+Each finding lists the widths where it happens and its margin: how far the text overflowed, how far the pushed word was from fitting, by how much boxes overlap or differ. Besides `error` and `warning`, a finding can be:
+
+- `uncertain`: it depends on text metrics and is within `--tolerance` (2 px) of not happening; another engine's font rounding can decide either way.
+- `unverified`: cssdiff sees the condition but cannot measure it, like text over a background image. Check it by hand.
+
+Only errors fail the run (exit `1`). In JSON, each finding carries the `source` of its rule.
 
 Text nobody can see is not checked: cut away by an `overflow: hidden` box (a closed drawer), by `clip` or `clip-path` (visually hidden text), or moved left of the page by `text-indent`.
 
 Blocks whose line breaks the layout engine gets wrong are listed as `skipped`: `text-wrap: balance`, `text-wrap: pretty`, `hyphens: auto`, `line-clamp`, inputs with `field-sizing: content`, and a `white-space: nowrap` inline holding an icon or other inline box.
+
+### Themes, states, stress and phones
+
+Each condition is another style and layout pass at every viewport, and findings carry the condition they appeared under:
+
+```console
+$ cssdiff layout --theme dark --stress text-spacing,text-200 --device mobile dist/
+settings/index.html
+  html > body > header.top
+    warning    sticky-space     "fixed and sticky bars cover over 25% of the viewport height"  844px  (-22.5px)
+  html > body > main > nav.tabs
+    error      contrast         "1.05:1, needs 4.5:1 (#f3f4f6 on #f9fafb)" [dark]  390–844px
+  html > body > main > p.hint
+    error      contrast         "1.94:1, needs 4.5:1 (#4b5563 on #1f2937)" [dark]  390–844px
+  html > body > main > div.plan > span.tag
+    error      clipped          "cut off by html > body > main > div.plan > span.tag" [text-200]  390–844px  (-5.3px)
+  …
+1 page(s) × 2 viewport(s): 4 error(s), 1 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 8 layouts in 3ms
+```
+
+| Option | Checks | Source |
+|---|---|---|
+| `--theme dark` | contrast with `prefers-color-scheme: dark` | WCAG 1.4.3 |
+| `--theme NAME:ATTR=VALUE` | contrast with an attribute set on `<html>`, for themes a script switches: `dark:data-theme=dark`, `hc:class=high-contrast` (classes are added) | WCAG 1.4.3 |
+| `--state hover,focus,active` | contrast with the state forced on every element; `hover,focus` by default, `none` to skip | WCAG 1.4.3 |
+| `--stress text-spacing` | lost content (`overflow`, `overlap`, `clipped`) with line height 1.5, letter spacing 0.12em, word spacing 0.16em and 2em after paragraphs, as user-agent `!important` | [WCAG 1.4.12](https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html) |
+| `--stress text-200` | lost content with every font size doubled, fixed pixel sizes included | [WCAG 1.4.4](https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html) |
+| `--device mobile` | the page as a touch phone sees it: `pointer: coarse`, `hover: none`; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
+
+A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
+
+Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` two more, and each theme, extra state and stress one more. The 29-page cctui documentation site at three viewports takes 0.3 s with the defaults and 0.6 s with a dark theme and both stresses ([docs/benchmark.md](docs/benchmark.md#accessibility-conditions)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
 
 To adopt it on a site with existing findings, record them and fail only on new ones:
 
