@@ -9,3 +9,14 @@ input:is([type="search" i], [type="color" i], [type="checkbox" i], [type="radio"
 picture {
     display: inline;
 }
+
+/* Chrome's focus ring (:focus-visible there; cssdiff forces :focus, as keyboard focus). */
+:focus {
+    outline: auto 1px;
+}
+
+html:focus,
+body:focus,
+iframe:focus {
+    outline-style: none;
+}

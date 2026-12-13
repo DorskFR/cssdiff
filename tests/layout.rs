@@ -1651,7 +1651,7 @@ fn a_theme_the_css_ignores_is_skipped() {
         "{}",
         run.report
     );
-    assert!(run.stderr.contains("; 1 layouts in"), "{}", run.stderr);
+    assert!(run.stderr.contains("; 2 layouts in"), "{}", run.stderr);
 }
 
 #[test]
@@ -1854,7 +1854,7 @@ fn text_spacing_and_text_200_report_lost_content() {
             .iter()
             .all(|s| *s == "https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html")
     );
-    assert!(run.stderr.contains("; 3 layouts in"), "{}", run.stderr);
+    assert!(run.stderr.contains("; 4 layouts in"), "{}", run.stderr);
 }
 
 #[test]
@@ -1931,4 +1931,299 @@ fn list_rules_names_each_rule_s_source() {
     assert!(text.contains("https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html"));
     assert!(text.contains("heuristic: no standard defines it"));
     assert!(text.contains("--stress text-spacing"));
+}
+
+fn a11y(site: &Path, args: &[&str]) -> Run {
+    let mut all = vec!["a11y", "--json"];
+    all.extend_from_slice(args);
+    let site = site.to_str().unwrap().to_string();
+    all.push(&site);
+    cssdiff(&all)
+}
+
+/// `(severity, rule, element, subject)`
+fn announced(run: &Run) -> Vec<(String, String, String, String)> {
+    conditioned(run)
+        .into_iter()
+        .map(|f| (f.0, f.1, f.2, f.3))
+        .collect()
+}
+
+fn doc(head: &str, body: &str) -> String {
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>T</title>{head}</head><body><main>{body}</main></body></html>"#
+    )
+}
+
+fn a11y_of(body: &str, rules: &str) -> Vec<(String, String, String, String)> {
+    let site = Site::new(&[("index.html", &doc("", body))], &[]);
+    announced(&a11y(site.path(), &["-v", "800x600", "--rule", rules]))
+}
+
+#[test]
+fn controls_without_a_name_are_errors() {
+    let found = a11y_of(
+        r#"<button id=a><svg></svg></button>
+           <button id=b aria-label="Close"><svg></svg></button>
+           <a id=c href=/x><img src=x.png></a>
+           <a id=d href=/x><img src=x.png alt="Home"></a>
+           <input id=e>
+           <label>Email <input id=f></label>
+           <label for=g>Phone</label><input id=g>
+           <input id=h placeholder="Search">
+           <span id=i aria-labelledby=lab role=button></span><span id=lab>Save</span>
+           <button id=j><span style="display:none">Hidden</span></button>
+           <button id=k class=icon></button>
+           <input type=submit id=l>
+           <div role=checkbox aria-checked=false id=m></div>
+           <iframe src=x.html id=n></iframe>"#,
+        "no-name,img-alt",
+    );
+    let names: Vec<(String, String)> = found.into_iter().map(|f| (f.1, f.2)).collect();
+    assert_eq!(
+        names,
+        vec![
+            ("no-name".into(), "html > body > main > button#a".into()),
+            ("no-name".into(), "html > body > main > a#c".into()),
+            ("img-alt".into(), "html > body > main > a#c > img".into()),
+            ("no-name".into(), "html > body > main > input#e".into()),
+            ("no-name".into(), "html > body > main > button#j[3]".into()),
+            (
+                "no-name".into(),
+                "html > body > main > button#k.icon[4]".into()
+            ),
+            ("no-name".into(), "html > body > main > div#m".into()),
+            ("no-name".into(), "html > body > main > iframe#n".into()),
+        ]
+    );
+}
+
+#[test]
+fn css_generated_content_names_a_control() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &doc(
+                "<style>.close::before { content: 'Close' } .gone::before { content: 'Gone'; display: none }</style>",
+                "<button class=close></button><button class=gone></button>",
+            ),
+        )],
+        &[],
+    );
+    let found = announced(&a11y(site.path(), &["-v", "800x600", "--rule", "no-name"]));
+    assert_eq!(
+        found.into_iter().map(|f| f.2).collect::<Vec<_>>(),
+        vec!["html > body > main > button.gone[2]"]
+    );
+}
+
+#[test]
+fn a_name_must_contain_the_visible_label() {
+    let found = a11y_of(
+        r#"<button aria-label="Submit form">Send</button>
+           <button aria-label="Send the message">Send</button>
+           <a href=/x aria-label="Read more about pricing">Read more</a>
+           <a href=/y aria-label="Pricing">Read more</a>
+           <svg role=img aria-label="Sales chart"><text>Q1 Q2</text></svg>
+           <button aria-label="Close"><span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">x</span><svg></svg></button>"#,
+        "label-in-name",
+    );
+    assert_eq!(
+        found.into_iter().map(|f| f.3).collect::<Vec<_>>(),
+        vec![
+            "name \"Submit form\" does not contain the visible label \"Send\"",
+            "name \"Pricing\" does not contain the visible label \"Read more\"",
+        ]
+    );
+}
+
+#[test]
+fn broken_references_are_errors() {
+    let found = a11y_of(
+        r#"<input aria-describedby="help missing"><p id=help>Help</p>
+           <label for=nowhere>Name</label>
+           <label for=para>Text</label><p id=para>Paragraph</p>
+           <div id=dup></div><div id=dup></div><button aria-controls=dup>Toggle</button>"#,
+        "aria-ref",
+    );
+    assert_eq!(
+        found.into_iter().map(|f| f.3).collect::<Vec<_>>(),
+        vec![
+            "aria-describedby points to a missing #missing",
+            "for points to a missing #nowhere",
+            "for points to #para, which is not a form control",
+            "aria-controls points to #dup, which 2 elements share",
+        ]
+    );
+}
+
+#[test]
+fn aria_roles_need_their_states_and_context() {
+    let found = a11y_of(
+        r#"<div role=buton>x</div>
+           <div role=checkbox aria-label=a>x</div>
+           <div role=checkbox aria-checked=true aria-label=b>x</div>
+           <input type=checkbox role=switch aria-label=c>
+           <div role=tab>Tab</div>
+           <div role=tablist><div role=tab>Tab</div></div>
+           <li>Loose item</li>
+           <ul><li>Item</li></ul>
+           <div role=heading>Title</div>"#,
+        "aria-role",
+    );
+    assert_eq!(
+        found.into_iter().map(|f| f.3).collect::<Vec<_>>(),
+        vec![
+            "unknown role \"buton\"",
+            "role=\"checkbox\" without aria-checked",
+            "tab outside tablist",
+            "listitem outside list or directory",
+            "role=\"heading\" without aria-level",
+        ]
+    );
+}
+
+#[test]
+fn focusable_content_inside_aria_hidden_is_an_error() {
+    let found = a11y_of(
+        r#"<div aria-hidden=true><a href=/x>Link</a></div>
+           <div aria-hidden=true><a>No href</a><button tabindex=-1>Skipped</button><button disabled>Off</button></div>
+           <div aria-hidden=true style="display:none"><a href=/y>Hidden</a></div>"#,
+        "aria-hidden-focus",
+    );
+    assert_eq!(
+        found.into_iter().map(|f| f.2).collect::<Vec<_>>(),
+        vec!["html > body > main > div > a"]
+    );
+}
+
+#[test]
+fn interactive_content_inside_links_and_buttons_is_an_error() {
+    let found = a11y_of(
+        r#"<a href=/x>Card <button>Buy</button></a>
+           <button>Open <a href=/y>link</a></button>
+           <a href=/z><span>Fine</span></a>"#,
+        "nested-interactive",
+    );
+    assert_eq!(
+        found.into_iter().map(|f| f.3).collect::<Vec<_>>(),
+        vec!["button inside a", "a inside button"]
+    );
+}
+
+#[test]
+fn page_structure_is_checked() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            "<!doctype html><html><head><meta charset=utf-8></head><body><h1>A</h1><h3>B</h3><h2>C</h2><a href=/x tabindex=2>x</a></body></html>",
+        )],
+        &[],
+    );
+    let found = announced(&a11y(site.path(), &["-v", "800x600"]));
+    let subjects: Vec<(String, String)> = found.into_iter().map(|f| (f.0, f.3)).collect();
+    assert_eq!(
+        subjects,
+        vec![
+            ("error".into(), "<html> without lang".into()),
+            ("error".into(), "no <title>".into()),
+            ("warning".into(), "no main landmark".into()),
+            ("warning".into(), "h3 after h1".into()),
+            ("warning".into(), "tabindex=\"2\"".into()),
+        ]
+    );
+}
+
+#[test]
+fn css_reordering_is_unverified() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &doc(
+                "<style>@font-face { font-family: Site; src: url(fonts/DejaVuSans-Latin.ttf) } body { font-family: Site } .row { display: flex } .first { order: 2 } .rev { display: flex; flex-direction: row-reverse }</style>",
+                "<div class=row><a href=/a class=first>A</a><a href=/b>B</a></div>
+                 <div class=rev><a href=/c>C</a><a href=/d>D</a></div>
+                 <div class=row><a href=/e>E</a><a href=/f>F</a></div>",
+            ),
+        )],
+        &[TTF],
+    );
+    let run = a11y(site.path(), &["-v", "800x600", "--rule", "reading-order"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        announced(&run)
+            .into_iter()
+            .map(|f| (f.0, f.2))
+            .collect::<Vec<_>>(),
+        vec![
+            ("unverified".into(), "html > body > main > div.row".into()),
+            (
+                "unverified".into(),
+                "html > body > main > div.rev[2]".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn focus_without_a_visible_change_is_an_error() {
+    let site = one_page(
+        "a, button { outline: none }
+         .ring:focus { outline: 2px solid #005fcc }
+         .faint:focus { outline: 2px solid #eee }
+         .fill:focus { background: #003 ; color: #fff }
+         .glow:focus { box-shadow: 0 0 0 3px #9cf }
+         .child:focus span { text-decoration: underline }
+         .visible:focus-visible { outline: 2px solid #005fcc }",
+        "<a href=/a>None</a> <a href=/b class=ring>Ring</a> <a href=/c class=faint>Faint</a>
+         <button class=fill>Fill</button> <button class=glow>Glow</button>
+         <a href=/d class=child><span>Child</span></a> <a href=/e class=visible>Visible</a>
+         <a href=/f style=\"outline:revert\">Browser ring</a>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "focus-visible"]);
+    assert_eq!(
+        conditioned(&run)
+            .into_iter()
+            .map(|f| (f.0, f.2))
+            .collect::<Vec<_>>(),
+        vec![
+            ("error".into(), "html > body > a".into()),
+            ("warning".into(), "html > body > a.faint[3]".into()),
+            ("unverified".into(), "html > body > button.glow[2]".into()),
+            ("unverified".into(), "html > body > a.child[4]".into()),
+        ]
+    );
+}
+
+#[test]
+fn sticky_headers_that_hide_focus_are_reported() {
+    let page_with = |extra: &str| {
+        one_page(
+            &format!(
+                "header {{ position: sticky; top: 0; height: 80px; background: #eee }} {extra}"
+            ),
+            "<header>Head</header><p><a href=/a>Link</a></p>",
+        )
+    };
+    let bare = page_with("");
+    let padded = page_with("html { scroll-padding-top: 80px }");
+    let variable = page_with(":root { --h: 80px; scroll-padding-top: var(--h) }");
+    let found = |site: &Site| {
+        conditioned(&layout(
+            site.path(),
+            &["-v", "800x600", "--rule", "focus-obscured"],
+        ))
+        .into_iter()
+        .map(|f| (f.0, f.2))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        found(&bare),
+        vec![("warning".into(), "html > body > header".into())]
+    );
+    assert!(found(&padded).is_empty());
+    assert_eq!(
+        found(&variable),
+        vec![("unverified".into(), "html > body > header".into())]
+    );
 }

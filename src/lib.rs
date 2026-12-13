@@ -1,3 +1,4 @@
+pub mod a11y;
 pub mod checks;
 pub mod diff;
 pub mod emulate;

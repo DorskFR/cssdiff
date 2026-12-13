@@ -1,0 +1,73 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Accessible names</title>
+<style>
+.close::before { content: "Close"; }
+.gone::before { content: "Gone"; display: none; }
+.hide { display: none; }
+.invisible { visibility: hidden; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+.contents { display: contents; }
+</style></head><body><main>
+<button></button>
+<button><svg></svg></button>
+<button class="close"></button>
+<button class="gone"></button>
+<button><span class="hide">Hidden</span></button>
+<button><span class="invisible">Invisible</span></button>
+<button><span class="sr">Screen reader text</span></button>
+<button aria-label="  "></button>
+<button aria-labelledby="missing"></button>
+<button aria-labelledby="hidden-ref"></button><span id="hidden-ref" class="hide">Referenced while hidden</span>
+<button title="Tooltip"></button>
+<button><img src="a.png"></button>
+<button><img src="a.png" alt=""></button>
+<button><img src="a.png" alt="Save"></button>
+<button><span aria-hidden="true">X</span></button>
+<button><span class="contents">Contents</span></button>
+<a href="/a"></a>
+<a href="/b"><img src="b.png"></a>
+<a href="/c"><img src="c.png" alt="Home"></a>
+<a href="/d"><svg><title>Profile</title></svg></a>
+<a href="/e" title="Settings"><svg></svg></a>
+<a>No href</a>
+<input>
+<input placeholder="Search">
+<input title="Title">
+<input aria-labelledby="lbl1"><span id="lbl1">By id</span>
+<label>Wrapped <input></label>
+<label for="f1">For</label><input id="f1">
+<label for="f2"></label><input id="f2">
+<input type="checkbox">
+<label><input type="checkbox"> Remember me</label>
+<input type="submit">
+<input type="reset">
+<input type="button">
+<input type="button" value="Go">
+<input type="image" src="go.png">
+<input type="image" src="go.png" alt="Go">
+<input type="range">
+<input type="hidden">
+<select><option>One</option></select>
+<label>Size <select><option>S</option></select></label>
+<textarea></textarea>
+<textarea placeholder="Notes"></textarea>
+<img src="d.png">
+<img src="e.png" alt="">
+<img src="f.png" alt="Logo">
+<img src="g.png" title="Titled">
+<svg role="img"></svg>
+<svg role="img" aria-label="Chart"></svg>
+<div role="button"></div>
+<div role="button">Text</div>
+<div role="checkbox" aria-checked="false"></div>
+<div role="link" tabindex="0">Link text</div>
+<div role="tab"></div>
+<div role="tablist"><div role="tab">Named tab</div><div role="tab"></div></div>
+<iframe src="about:blank"></iframe>
+<iframe src="about:blank" title="Frame"></iframe>
+<progress></progress>
+<meter value="0.5"></meter>
+<div aria-hidden="true"><button></button></div>
+<button class="hide"></button>
+<details><summary></summary></details>
+<details><summary>More</summary></details>
+</main></body></html>

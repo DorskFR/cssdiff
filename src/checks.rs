@@ -291,16 +291,22 @@ fn root_is_dark(page: &Page) -> bool {
         .is_some_and(|s| value(&s, LonghandId::ColorScheme).contains("dark"))
 }
 
-/// Fixed and sticky bars across most of the width, and how much of the
-/// viewport height they cover together.
-pub(crate) fn sticky_space(page: &Page, model: &Model, size: Size, options: &Options) -> Vec<Hit> {
+pub(crate) struct Bar {
+    pub(crate) element: usize,
+    pub(crate) top: f32,
+    pub(crate) bottom: f32,
+    pub(crate) transformed: bool,
+}
+
+/// Fixed and sticky boxes across at least half the width, clipped to the viewport.
+pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
     let (width, height) = (size.width as f32, size.height as f32);
-    let mut bars: Vec<(usize, f32, f32, bool)> = Vec::new();
+    let mut bars: Vec<Bar> = Vec::new();
     for (i, e) in model.elements.iter().enumerate() {
         if !e.visible
             || bars
                 .iter()
-                .any(|&(b, ..)| within(&model.elements[b].key, &e.key))
+                .any(|b| within(&model.elements[b.element].key, &e.key))
         {
             continue;
         }
@@ -330,13 +336,23 @@ pub(crate) fn sticky_space(page: &Page, model: &Model, size: Size, options: &Opt
         if e.rect.width < width / 2.0 || bottom <= 0.0 || top >= height {
             continue;
         }
-        bars.push((i, top.max(0.0), bottom.min(height), transformed));
+        bars.push(Bar {
+            element: i,
+            top: top.max(0.0),
+            bottom: bottom.min(height),
+            transformed,
+        });
     }
+    bars
+}
+
+pub(crate) fn sticky_space(bars: &[Bar], model: &Model, size: Size, options: &Options) -> Vec<Hit> {
+    let height = size.height as f32;
     let cover = |keep: &dyn Fn(bool) -> bool| {
         let mut bands: Vec<(f32, f32)> = bars
             .iter()
-            .filter(|b| keep(b.3))
-            .map(|b| (b.1, b.2))
+            .filter(|b| keep(b.transformed))
+            .map(|b| (b.top, b.bottom))
             .collect();
         bands.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (mut total, mut reach) = (0.0, f32::NEG_INFINITY);
@@ -358,14 +374,14 @@ pub(crate) fn sticky_space(page: &Page, model: &Model, size: Size, options: &Opt
     } else {
         return Vec::new();
     };
-    let Some(&(largest, ..)) = bars
+    let Some(largest) = bars
         .iter()
-        .filter(|b| severity == Severity::Unverified || !b.3)
-        .max_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1)))
+        .filter(|b| severity == Severity::Unverified || !b.transformed)
+        .max_by(|a, b| (a.bottom - a.top).total_cmp(&(b.bottom - b.top)))
     else {
         return Vec::new();
     };
-    let e = &model.elements[largest];
+    let e = &model.elements[largest.element];
     vec![hit(
         Rule::StickySpace,
         severity,
@@ -617,4 +633,243 @@ mod tests {
         );
         assert_eq!(faded.known(), [0.5; 3]);
     }
+}
+
+/// `scroll-padding` on the root, which Stylo does not implement: read from
+/// the stylesheets, measured when in `px` or `rem`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Padding {
+    None,
+    Px(f32),
+    Unknown,
+}
+
+impl Padding {
+    pub(crate) fn parse(value: &str, rem: f32) -> Padding {
+        let v = value.trim().trim_end_matches("!important").trim();
+        if let Some(n) = v
+            .strip_suffix("px")
+            .and_then(|n| n.trim().parse::<f32>().ok())
+        {
+            Padding::Px(n)
+        } else if let Some(n) = v
+            .strip_suffix("rem")
+            .and_then(|n| n.trim().parse::<f32>().ok())
+        {
+            Padding::Px(n * rem)
+        } else if v == "0" || v == "auto" {
+            Padding::Px(0.0)
+        } else {
+            Padding::Unknown
+        }
+    }
+}
+
+/// WCAG F110: a bar at the viewport's edge that is taller than a focusable
+/// control, with no `scroll-padding` keeping scrolled-to controls out from under it.
+pub(crate) fn focus_obscured(
+    page: &Page,
+    model: &Model,
+    bars: &[Bar],
+    size: Size,
+    padding: [Padding; 2],
+) -> Vec<Hit> {
+    let height = size.height as f32;
+    let outside = |e: &crate::geometry::Element| {
+        !bars
+            .iter()
+            .any(|b| within(&model.elements[b.element].key, &e.key))
+    };
+    let smallest = model
+        .elements
+        .iter()
+        .filter(|e| e.visible && !e.layered && outside(e))
+        .filter(|e| {
+            page.doc.get_node(e.node).is_some_and(|n| {
+                crate::a11y::focusable(n) && !crate::a11y::aria_hidden(page, e.node)
+            })
+        })
+        .map(|e| e.rect.height)
+        .fold(f32::INFINITY, f32::min);
+    let mut out = Vec::new();
+    for bar in bars.iter().filter(|b| !b.transformed) {
+        let e = &model.elements[bar.element];
+        let (edge, band, pad, property) = if bar.top <= 0.5 {
+            ("top", bar.bottom, padding[0], "scroll-padding-top")
+        } else if bar.bottom >= height - 0.5 {
+            (
+                "bottom",
+                height - bar.top,
+                padding[1],
+                "scroll-padding-bottom",
+            )
+        } else {
+            continue;
+        };
+        let (covered, severity) = match pad {
+            Padding::None => (band, Severity::Warning),
+            Padding::Px(px) => (band - px, Severity::Warning),
+            Padding::Unknown => (band, Severity::Unverified),
+        };
+        if covered > 0.5 && smallest <= covered {
+            out.push(hit(
+                Rule::FocusObscured,
+                severity,
+                &e.key,
+                &e.label,
+                format!("can hide a focused control at the {edge} edge: set {property}"),
+                Some(-covered),
+            ));
+        }
+    }
+    out
+}
+
+const PAINTED: [LonghandId; 17] = [
+    LonghandId::OutlineStyle,
+    LonghandId::OutlineWidth,
+    LonghandId::OutlineColor,
+    LonghandId::OutlineOffset,
+    LonghandId::BackgroundColor,
+    LonghandId::BackgroundImage,
+    LonghandId::BoxShadow,
+    LonghandId::Color,
+    LonghandId::TextDecorationLine,
+    LonghandId::TextDecorationColor,
+    LonghandId::BorderTopColor,
+    LonghandId::BorderRightColor,
+    LonghandId::BorderBottomColor,
+    LonghandId::BorderLeftColor,
+    LonghandId::BorderBottomWidth,
+    LonghandId::Opacity,
+    LonghandId::Transform,
+];
+
+fn painted(page: &Page, element: NodeId) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![element];
+    while let Some(id) = stack.pop() {
+        let Some(node) = page.doc.get_node(id) else {
+            continue;
+        };
+        if !node.is_element() {
+            continue;
+        }
+        if let Some(styles) = page.computed(id) {
+            for (i, p) in PAINTED.iter().enumerate() {
+                out.push((i, value(&styles, *p)));
+            }
+        }
+        stack.extend(node.before());
+        stack.extend(node.after());
+        stack.extend(node.children.iter().copied());
+    }
+    out
+}
+
+pub(crate) struct Unfocused {
+    node: NodeId,
+    key: String,
+    label: String,
+    painted: Vec<(usize, String)>,
+    fill: Pixel,
+}
+
+fn fill(page: &Page, node: NodeId) -> Pixel {
+    paint(&layers(page, node), Pixel::WHITE, [0.0; 4]).0
+}
+
+pub(crate) fn unfocused(page: &Page, model: &Model) -> Vec<Unfocused> {
+    model
+        .elements
+        .iter()
+        .filter(|e| e.visible && !matches!(e.tag.as_str(), "html" | "body" | "iframe"))
+        .filter(|e| {
+            page.doc.get_node(e.node).is_some_and(|n| {
+                crate::a11y::focusable(n) && !crate::a11y::aria_hidden(page, e.node)
+            })
+        })
+        .map(|e| Unfocused {
+            node: e.node,
+            key: e.key.clone(),
+            label: e.label.clone(),
+            painted: painted(page, e.node),
+            fill: fill(page, e.node),
+        })
+        .collect()
+}
+
+/// With `:focus` forced: an error when nothing painted changes (WCAG F78),
+/// a pass for an outline or a 3:1 background change, otherwise unverified.
+pub(crate) fn focus_visible(page: &Page, before: &[Unfocused]) -> Vec<Hit> {
+    let mut out = Vec::new();
+    for f in before {
+        let now = painted(page, f.node);
+        let push = |out: &mut Vec<Hit>, severity, subject: String| {
+            out.push(hit(
+                Rule::FocusVisible,
+                severity,
+                &f.key,
+                &f.label,
+                subject,
+                None,
+            ));
+        };
+        if now == f.painted {
+            push(&mut out, Severity::Error, "nothing changes on focus".into());
+            continue;
+        }
+        let Some(styles) = page.computed(f.node) else {
+            continue;
+        };
+        let outline = value(&styles, LonghandId::OutlineStyle);
+        let width = styles.get_outline().outline_width.0.to_f32_px();
+        if outline == "auto" {
+            continue;
+        }
+        if outline != "none" && width >= 1.0 {
+            let parent = page.doc.get_node(f.node).and_then(|n| n.parent);
+            let around = parent.map_or(Pixel::WHITE, |p| fill(page, p));
+            if around.unknown > 0.01 {
+                continue;
+            }
+            let color = rgba(styles.resolve_color(&styles.get_outline().outline_color));
+            let drawn = around.under(color);
+            let ratio = contrast_ratio(drawn.known(), around.known());
+            if ratio + 0.005 < 3.0 {
+                push(
+                    &mut out,
+                    Severity::Warning,
+                    format!(
+                        "focus outline {:.2}:1 against its background, needs 3:1 ({} on {})",
+                        ratio,
+                        hex(drawn.known()),
+                        hex(around.known())
+                    ),
+                );
+            }
+            continue;
+        }
+        let filled = fill(page, f.node);
+        if filled.unknown <= 0.01
+            && f.fill.unknown <= 0.01
+            && contrast_ratio(filled.known(), f.fill.known()) >= 3.0
+        {
+            continue;
+        }
+        let mut changed: Vec<&str> = now
+            .iter()
+            .zip(&f.painted)
+            .filter(|(a, b)| a != b)
+            .map(|((i, _), _)| PAINTED[*i].name())
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        push(
+            &mut out,
+            Severity::Unverified,
+            format!("focus changes {}: check it is visible", changed.join(", ")),
+        );
+    }
+    out
 }
