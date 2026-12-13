@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -8,10 +8,11 @@ use parley::FontContext;
 use serde::{Deserialize, Serialize};
 use style::properties::{LonghandId, PropertyDeclarationId};
 
+use crate::checks;
 use crate::geometry::{self, View};
 use crate::lang;
 use crate::lines::{self, Block, Break};
-use crate::page::{Page, Size, Source};
+use crate::page::{Device, Page, Size, Source, State};
 
 #[derive(
     Debug,
@@ -62,10 +63,20 @@ pub enum Rule {
     GroupSpacing,
     /// Paragraphs longer than --max-line-chars characters per line
     LineLength,
+    /// Text below 4.5:1 contrast with its background, 3:1 when large
+    Contrast,
+    /// Fixed and sticky bars covering more than --sticky-max percent of the viewport height
+    StickySpace,
+    /// A text field under 16px, which iOS Safari zooms into on focus (--device mobile)
+    InputZoom,
+    /// A viewport meta tag that disables zooming
+    ZoomBlocked,
+    /// Content shown by :hover that neither :focus nor :focus-within shows
+    HoverOnly,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 16] = [
+    pub const ALL: [Rule; 21] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
@@ -82,6 +93,11 @@ impl Rule {
         Rule::AsymPadding,
         Rule::GroupSpacing,
         Rule::LineLength,
+        Rule::Contrast,
+        Rule::StickySpace,
+        Rule::InputZoom,
+        Rule::ZoomBlocked,
+        Rule::HoverOnly,
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,7 +118,56 @@ impl Rule {
             Rule::AsymPadding => "asym-padding",
             Rule::GroupSpacing => "group-spacing",
             Rule::LineLength => "line-length",
+            Rule::Contrast => "contrast",
+            Rule::StickySpace => "sticky-space",
+            Rule::InputZoom => "input-zoom",
+            Rule::ZoomBlocked => "zoom-blocked",
+            Rule::HoverOnly => "hover-only",
         }
+    }
+
+    /// The document the rule implements; `None` for typographic and layout
+    /// heuristics, which no standard defines.
+    pub fn source(self) -> Option<&'static str> {
+        Some(match self {
+            Rule::MidWord => "https://www.w3.org/TR/css-text-3/#overflow-wrap-property",
+            Rule::Overflow | Rule::Clipped => {
+                "https://www.w3.org/WAI/WCAG22/Understanding/reflow.html"
+            }
+            Rule::LineStartPunct => "https://www.w3.org/TR/jlreq/#prohibition_rules_for_line_start",
+            Rule::TapTarget => {
+                "https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html"
+            }
+            Rule::LineLength => {
+                "https://www.w3.org/WAI/WCAG22/Understanding/visual-presentation.html"
+            }
+            Rule::Contrast => "https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html",
+            Rule::InputZoom => INPUT_ZOOM_SOURCE,
+            Rule::ZoomBlocked => "https://www.w3.org/WAI/standards-guidelines/act/rules/b4f0c3/",
+            Rule::HoverOnly => "https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html",
+            Rule::LinkSplit
+            | Rule::ControlWrap
+            | Rule::Orphan
+            | Rule::FrSpace
+            | Rule::Overlap
+            | Rule::RowMismatch
+            | Rule::NearAlign
+            | Rule::UnevenGap
+            | Rule::AsymPadding
+            | Rule::GroupSpacing
+            | Rule::StickySpace => return None,
+        })
+    }
+
+    pub fn help(self) -> String {
+        use clap::ValueEnum;
+        self.to_possible_value()
+            .and_then(|v| v.get_help().map(|h| h.to_string()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn loses_content(self) -> bool {
+        matches!(self, Rule::Overflow | Rule::Overlap | Rule::Clipped)
     }
 
     pub(crate) fn is_geometric(self) -> bool {
@@ -118,7 +183,7 @@ impl Rule {
         )
     }
 
-    pub(crate) fn severity(self) -> Severity {
+    pub fn severity(self) -> Severity {
         match self {
             Rule::LinkSplit
             | Rule::Orphan
@@ -126,11 +191,17 @@ impl Rule {
             | Rule::UnevenGap
             | Rule::AsymPadding
             | Rule::GroupSpacing
-            | Rule::LineLength => Severity::Warning,
+            | Rule::LineLength
+            | Rule::StickySpace
+            | Rule::InputZoom
+            | Rule::HoverOnly => Severity::Warning,
             _ => Severity::Error,
         }
     }
 }
+
+/// No Apple or MDN document states it; WebKit zooms to `16 / font-size`.
+const INPUT_ZOOM_SOURCE: &str = "https://github.com/WebKit/WebKit/blob/dd7a9ead4080ace80af12e293b87616b6b3eae36/Source/WebKit/UIProcess/API/ios/WKWebViewIOS.mm#L1899-L1900";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +211,19 @@ pub enum Severity {
     /// Within `tolerance` of not happening: font rounding in another engine
     /// can decide either way.
     Uncertain,
+    /// Detected, but cssdiff cannot measure whether it is a problem: check it by hand.
+    Unverified,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Uncertain => "uncertain",
+            Severity::Unverified => "unverified",
+        }
+    }
 }
 
 pub struct Options {
@@ -149,8 +233,112 @@ pub struct Options {
     pub tap_size: f32,
     pub align_tolerance: f32,
     pub max_line_chars: usize,
+    pub sticky_max: f32,
+    pub device: Device,
+    pub themes: Vec<Theme>,
+    pub states: Vec<State>,
+    pub stress: Vec<Stress>,
 }
 
+impl Options {
+    pub fn new(rules: Vec<Rule>) -> Options {
+        Options {
+            rules,
+            tolerance: 2.0,
+            orphan_chars: 10,
+            tap_size: 24.0,
+            align_tolerance: 4.0,
+            max_line_chars: 80,
+            sticky_max: 25.0,
+            device: Device::Desktop,
+            themes: Vec::new(),
+            states: Vec::new(),
+            stress: Vec::new(),
+        }
+    }
+
+    pub(crate) fn on(&self, rule: Rule) -> bool {
+        self.rules.contains(&rule)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    /// An attribute set on `<html>`, for themes switched by a script.
+    Attr {
+        name: String,
+        attr: String,
+        value: String,
+    },
+}
+
+impl Theme {
+    pub fn name(&self) -> &str {
+        match self {
+            Theme::Dark => "dark",
+            Theme::Attr { name, .. } => name,
+        }
+    }
+}
+
+impl std::str::FromStr for Theme {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "dark" {
+            return Ok(Theme::Dark);
+        }
+        let parse = || {
+            let (name, rest) = s.split_once(':')?;
+            let (attr, value) = rest.split_once('=')?;
+            let valid = |v: &str| {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            };
+            (valid(name) && valid(attr)).then(|| Theme::Attr {
+                name: name.to_string(),
+                attr: attr.to_ascii_lowercase(),
+                value: value.to_string(),
+            })
+        };
+        parse().ok_or_else(|| {
+            format!("a theme is `dark` or NAME:ATTRIBUTE=VALUE (`dark:data-theme=dark`), got {s:?}")
+        })
+    }
+}
+
+/// A change that users make to a page, under which it must not lose content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, clap::ValueEnum)]
+pub enum Stress {
+    /// WCAG 1.4.12 spacing: line height 1.5, letter spacing 0.12em, word
+    /// spacing 0.16em, 2em after paragraphs
+    TextSpacing,
+    /// Every font size doubled, pixel sizes included (WCAG 1.4.4)
+    #[value(name = "text-200")]
+    Text200,
+}
+
+impl Stress {
+    pub const ALL: [Stress; 2] = [Stress::TextSpacing, Stress::Text200];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stress::TextSpacing => "text-spacing",
+            Stress::Text200 => "text-200",
+        }
+    }
+
+    pub fn source(self) -> &'static str {
+        match self {
+            Stress::TextSpacing => "https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html",
+            Stress::Text200 => "https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Hit {
     pub rule: Rule,
     pub severity: Severity,
@@ -167,7 +355,12 @@ pub struct Finding {
     pub element: String,
     pub path: String,
     pub subject: String,
+    /// The theme, forced state or stress the page was under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     pub widths: Vec<[u32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     /// Pixels by which it happened at the first width: how far the text
     /// overflowed, or how far the pushed word was from fitting.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +380,8 @@ pub struct PageLayout {
     pub findings: Vec<Finding>,
     pub skipped: Vec<Skipped>,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub layouts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -195,6 +390,8 @@ pub struct BaselineEntry {
     pub path: String,
     pub rule: Rule,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -217,23 +414,70 @@ pub fn check_page(
     fonts: Option<&FontContext>,
     options: &Options,
 ) -> Result<PageLayout> {
-    let mut page = Page::load(source, relative, fonts)?;
+    let mut page = Page::load_as(source, relative, fonts, options.device)?;
     let name = relative.display().to_string();
     let mut warnings = Vec::new();
     if let Some(status) = page.status.filter(|s| !(200..300).contains(s)) {
         warnings.push(format!("HTTP status {status}"));
     }
+    let css: String = page
+        .css_sources()
+        .iter()
+        .map(|(css, _)| strip_comments(css).to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let themes: Vec<&Theme> = options
+        .themes
+        .iter()
+        .filter(|t| {
+            let reacts = match t {
+                Theme::Dark => {
+                    css.contains("prefers-color-scheme")
+                        || css.contains("light-dark(")
+                        || css.contains("color-scheme")
+                }
+                Theme::Attr { attr, value, .. } if attr == "class" => value
+                    .split_whitespace()
+                    .all(|c| css.contains(&format!(".{}", c.to_ascii_lowercase()))),
+                Theme::Attr { attr, .. } => css.contains(attr.as_str()),
+            };
+            if !reacts {
+                warnings.push(format!(
+                    "theme {} skipped: no stylesheet reacts to it",
+                    t.name()
+                ));
+            }
+            reacts
+        })
+        .collect();
+    let contrast = options.on(Rule::Contrast);
+    let hover_only = options.on(Rule::HoverOnly) && css.contains(":hover");
+    let hover = hover_only
+        || (css.contains(":hover") && contrast && options.states.contains(&State::Hover));
+    let focus = hover_only
+        || (css.contains(":focus") && contrast && options.states.contains(&State::Focus));
+    let active = css.contains(":active") && contrast && options.states.contains(&State::Active);
+
     let mut unemulated: Option<HashMap<NodeId, &'static str>> = None;
     let mut skipped: BTreeMap<String, Skipped> = BTreeMap::new();
     let mut fontless: BTreeSet<String> = BTreeSet::new();
-    let mut hits: Vec<(usize, Hit)> = Vec::new();
+    let mut hits: Vec<(usize, Option<String>, Hit)> = Vec::new();
+    let page_hits = if options.on(Rule::ZoomBlocked) {
+        checks::zoom_blocked(&page)
+    } else {
+        Vec::new()
+    };
+    let mut layouts = 0;
+    let mut labels: HashMap<String, String> = HashMap::new();
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
+        layouts += 1;
         let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
         let blocks = lines::blocks(&page);
         let all: Vec<&Block> = blocks.iter().collect();
         let mut model = geometry::Model::new(&page, size, &all);
         let mut checked: Vec<NodeId> = Vec::new();
+        let mut base: Vec<Hit> = Vec::new();
         for block in &blocks {
             if block.has_no_font() {
                 fontless.insert(font_family(&page, block.node));
@@ -253,26 +497,163 @@ pub fn check_page(
                 });
                 continue;
             }
-            for hit in block_hits(&page, block, &view, options) {
-                hits.push((index, hit));
-            }
+            base.extend(block_hits(&page, block, &view, options));
             checked.push(block.node);
         }
         model.keep_blocks(|b| checked.contains(&b.node));
-        for hit in geometry::hits(&page, &model, options) {
-            hits.push((index, hit));
+        let text: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| checked.contains(&b.node))
+            .collect();
+        base.extend(geometry::hits(&page, &model, options));
+        if options.on(Rule::Overflow) {
+            base.extend(viewport_overflow(&page, size));
         }
-        if options.rules.contains(&Rule::Overflow) {
-            for hit in viewport_overflow(&page, size) {
-                hits.push((index, hit));
+        let mut contrast_base: BTreeSet<(String, String)> = BTreeSet::new();
+        if contrast {
+            for h in checks::contrast(&page, &model, &text, false) {
+                contrast_base.insert((h.key.clone(), h.subject.clone()));
+                base.push(h);
             }
         }
+        if options.on(Rule::StickySpace) {
+            base.extend(checks::sticky_space(&page, &model, size, options));
+        }
+        if options.on(Rule::InputZoom) && options.device == Device::Mobile {
+            base.extend(checks::input_zoom(&page, &model));
+        }
+        base.extend(page_hits.iter().map(Hit::clone));
+        let seen = checks::seen(&model);
+        let sizes = if options.stress.contains(&Stress::Text200) {
+            checks::font_sizes(&page)
+        } else {
+            Vec::new()
+        };
+        drop(model);
+        let loss: BTreeSet<(Rule, String, String)> = base
+            .iter()
+            .filter(|h| h.rule.loses_content())
+            .map(|h| (h.rule, h.key.clone(), h.subject.clone()))
+            .collect();
+        hits.extend(base.into_iter().map(|h| (index, None, h)));
+        labels.extend(page.names().values().cloned());
+
+        let pass =
+            |page: &Page, check: bool, name: &str, hits: &mut Vec<(usize, Option<String>, Hit)>| {
+                let blocks = lines::blocks(page);
+                let all: Vec<&Block> = blocks
+                    .iter()
+                    .filter(|b| checked.contains(&b.node))
+                    .collect();
+                let model = geometry::Model::new(page, size, &all);
+                if check {
+                    for h in checks::contrast(page, &model, &all, false) {
+                        if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
+                            hits.push((index, Some(name.to_string()), h));
+                        }
+                    }
+                }
+                model
+                    .elements
+                    .iter()
+                    .filter(|e| e.visible)
+                    .map(|e| e.key.clone())
+                    .collect::<HashSet<String>>()
+            };
+        let mut hover_only: Vec<Hit> = Vec::new();
+        if hover {
+            page.set_flags(State::Hover.flags(), true);
+            page.restyle();
+            layouts += 1;
+            let shown = pass(
+                &page,
+                contrast && options.states.contains(&State::Hover),
+                ":hover",
+                &mut hits,
+            );
+            if options.on(Rule::HoverOnly) {
+                hover_only = checks::hover_only(&page, &shown, &seen);
+            }
+            page.set_flags(State::Hover.flags(), false);
+        }
+        if focus {
+            page.set_flags(State::Focus.flags(), true);
+            page.restyle();
+            layouts += 1;
+            let focused = pass(
+                &page,
+                contrast && options.states.contains(&State::Focus),
+                ":focus",
+                &mut hits,
+            );
+            for h in hover_only.drain(..) {
+                if !focused.contains(&h.key) {
+                    hits.push((index, None, h));
+                }
+            }
+            page.set_flags(State::Focus.flags(), false);
+        }
+        if active {
+            page.set_flags(State::Active.flags(), true);
+            page.restyle();
+            layouts += 1;
+            pass(&page, true, ":active", &mut hits);
+            page.set_flags(State::Active.flags(), false);
+        }
+        for theme in &themes {
+            let previous = apply_theme(&mut page, theme);
+            page.restyle();
+            layouts += 1;
+            if contrast {
+                let blocks = lines::blocks(&page);
+                let all: Vec<&Block> = blocks
+                    .iter()
+                    .filter(|b| checked.contains(&b.node))
+                    .collect();
+                let model = geometry::Model::new(&page, size, &all);
+                for h in checks::contrast(&page, &model, &all, matches!(theme, Theme::Dark)) {
+                    if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
+                        hits.push((index, Some(theme.name().to_string()), h));
+                    }
+                }
+            }
+            revert_theme(&mut page, theme, previous);
+        }
+        for &stress in &options.stress {
+            let sheet = match stress {
+                Stress::TextSpacing => page.add_ua_sheet(TEXT_SPACING),
+                Stress::Text200 => scale_text(&mut page, &sizes, 2.0),
+            };
+            page.restyle();
+            layouts += 1;
+            let blocks = lines::blocks(&page);
+            let all: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| checked.contains(&b.node))
+                .collect();
+            let mut model = geometry::Model::new(&page, size, &all);
+            let mut found = Vec::new();
+            for block in &all {
+                if let Some(view) = model.view(block) {
+                    found.extend(block_hits(&page, block, &view, options));
+                }
+            }
+            model.keep_blocks(|_| true);
+            found.extend(geometry::hits(&page, &model, options));
+            if options.on(Rule::Overflow) {
+                found.extend(viewport_overflow(&page, size));
+            }
+            for h in found {
+                if h.rule.loses_content()
+                    && !loss.contains(&(h.rule, h.key.clone(), h.subject.clone()))
+                {
+                    hits.push((index, Some(stress.name().to_string()), h));
+                }
+            }
+            page.remove_ua_sheet(&sheet);
+        }
     }
-    if page
-        .css_sources()
-        .iter()
-        .any(|(css, _)| strip_comments(css).to_ascii_lowercase().contains(":lang("))
-    {
+    if css.contains(":lang(") {
         warnings.push(
             ":lang() with a list or a quoted range never matches (Chrome drops it too): its rules were ignored"
                 .into(),
@@ -288,6 +669,13 @@ pub fn check_page(
     }
     warnings.sort();
     warnings.dedup();
+    for (_, condition, hit) in &mut hits {
+        if condition.is_some()
+            && let Some(label) = labels.get(&hit.key)
+        {
+            hit.label.clone_from(label);
+        }
+    }
     let position: HashMap<String, usize> = page
         .entries()
         .into_iter()
@@ -304,17 +692,91 @@ pub fn check_page(
         findings,
         skipped: skipped.into_values().collect(),
         warnings,
+        layouts,
     })
 }
 
-/// `(rule, path, subject, severity)`
-type HitKey = (Rule, String, String, Severity);
+/// https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html, as user-agent
+/// `!important`, which wins over every author declaration.
+const TEXT_SPACING: &str = "* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }";
 
-fn group(hits: Vec<(usize, Hit)>) -> Vec<Finding> {
+const SCALE_ATTR: &str = "data-cssdiff-font";
+
+/// Every font size times `factor`, fixed pixel sizes included: each element
+/// is tagged with its base size, and a user-agent `!important` rule sets it.
+fn scale_text(
+    page: &mut Page,
+    sizes: &[(NodeId, Option<&'static str>, f32)],
+    factor: f32,
+) -> blitz_dom::UserAgentStylesheet {
+    let mut tags: HashMap<NodeId, String> = HashMap::new();
+    let mut rules = String::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for &(node, pseudo, px) in sizes {
+        let token = format!("{}{}", pseudo.unwrap_or("e"), (px * 100.0).round() as u32);
+        let tag = tags.entry(node).or_default();
+        tag.push(' ');
+        tag.push_str(&token);
+        if seen.insert(token.clone()) {
+            let selector = format!("[{SCALE_ATTR}~=\"{token}\"]");
+            let target = match pseudo {
+                Some(p) => format!("{selector}::{p}"),
+                None => selector,
+            };
+            writeln!(
+                rules,
+                "{target} {{ font-size: {}px !important; }}",
+                px * factor
+            )
+            .unwrap();
+        }
+    }
+    let mut mutator = page.doc.mutate();
+    let qual = blitz_dom::QualName::new(
+        None,
+        blitz_dom::Namespace::from(""),
+        blitz_dom::LocalName::from(SCALE_ATTR),
+    );
+    for (node, tag) in tags {
+        mutator.set_attribute(node, qual.clone(), tag.trim());
+    }
+    drop(mutator);
+    page.add_ua_sheet(&rules)
+}
+
+fn apply_theme(page: &mut Page, theme: &Theme) -> Option<String> {
+    match theme {
+        Theme::Dark => {
+            page.set_dark(true);
+            None
+        }
+        Theme::Attr { attr, value, .. } => {
+            let previous = page.root_attr(attr);
+            let new = match (&previous, attr.as_str()) {
+                (Some(classes), "class") => format!("{classes} {value}"),
+                _ => value.clone(),
+            };
+            page.set_root_attr(attr, Some(&new));
+            previous
+        }
+    }
+}
+
+fn revert_theme(page: &mut Page, theme: &Theme, previous: Option<String>) {
+    match theme {
+        Theme::Dark => page.set_dark(false),
+        Theme::Attr { attr, .. } => page.set_root_attr(attr, previous.as_deref()),
+    }
+}
+
+/// `(rule, path, subject, severity, condition)`
+type HitKey = (Rule, String, String, Severity, Option<String>);
+
+fn group(hits: Vec<(usize, Option<String>, Hit)>) -> Vec<Finding> {
     let mut order: Vec<HitKey> = Vec::new();
     let mut by_key: HashMap<HitKey, (String, Vec<usize>, Option<f32>)> = HashMap::new();
-    for (index, hit) in hits {
-        let key = (hit.rule, hit.key, hit.subject, hit.severity);
+    for (index, condition, hit) in hits {
+        let key = (hit.rule, hit.key, hit.subject, hit.severity, condition);
         let entry = by_key.entry(key.clone()).or_insert_with(|| {
             order.push(key);
             (hit.label, Vec::new(), hit.margin)
@@ -327,14 +789,21 @@ fn group(hits: Vec<(usize, Hit)>) -> Vec<Finding> {
         .into_iter()
         .map(|key| {
             let (label, indices, margin) = by_key.remove(&key).unwrap();
-            let (rule, path, subject, severity) = key;
+            let (rule, path, subject, severity, condition) = key;
+            let source = condition
+                .as_deref()
+                .and_then(|c| Stress::ALL.iter().find(|s| s.name() == c))
+                .map(|s| s.source())
+                .or(rule.source());
             Finding {
                 rule,
                 severity,
                 element: label,
                 path,
                 subject,
+                condition,
                 widths: ranges(&indices),
+                source,
                 margin: margin.map(|m| (m * 10.0).round() / 10.0),
             }
         })
@@ -904,6 +1373,7 @@ fn entry(page: &str, f: &Finding) -> BaselineEntry {
         path: f.path.clone(),
         rule: f.rule,
         subject: f.subject.clone(),
+        condition: f.condition.clone(),
     }
 }
 
@@ -931,14 +1401,14 @@ impl LayoutReport {
                 }
                 writeln!(
                     out,
-                    "    {:<9} {:<16} {:?}  {}{}",
-                    match f.severity {
-                        Severity::Error => "error",
-                        Severity::Warning => "warning",
-                        Severity::Uncertain => "uncertain",
-                    },
+                    "    {:<10} {:<16} {:?}{}  {}{}",
+                    f.severity.name(),
                     f.rule.name(),
                     f.subject,
+                    f.condition
+                        .as_deref()
+                        .map(|c| format!(" [{c}]"))
+                        .unwrap_or_default(),
                     f.widths
                         .iter()
                         .map(|[a, b]| if a == b {

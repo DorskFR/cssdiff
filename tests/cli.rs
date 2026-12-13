@@ -411,6 +411,29 @@ fn hover_rules_are_compared_with_hover() {
 }
 
 #[test]
+fn focus_visible_and_focus_within_rules_are_compared_with_focus() {
+    let html = page("<form class=f><button class=b>x</button></form>");
+    let before = ".b:focus-visible{outline-style:solid}.f:focus-within{opacity:.5}";
+    let after = ".b:focus-visible{outline-style:dashed}.f:focus-within{opacity:.7}";
+    let args = ["-p", "outline-style,opacity", "-v", "1000x800"];
+    assert!(changes(&compare(&html, before, after, &args)).is_empty());
+    let focus = compare(&html, before, after, &[&args[..], &["--focus"]].concat());
+    assert_eq!(
+        changes(&focus)
+            .into_iter()
+            .map(|c| (c.0, c.1))
+            .collect::<Vec<_>>(),
+        vec![
+            ("html > body > form.f".into(), "opacity".into()),
+            (
+                "html > body > form.f > button.b".into(),
+                "outline-style".into()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn focus_and_active_rules_are_compared_with_their_flags() {
     let html = page("<button class=b>x</button>");
     let before = ".b:focus{outline-style:solid}.b:active{opacity:.5}";

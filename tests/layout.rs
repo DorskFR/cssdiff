@@ -1510,3 +1510,425 @@ fn svg_text_is_not_reported_as_fontless() {
     assert_eq!(run.code, 0);
     assert!(!run.stderr.contains("no font"), "{}", run.stderr);
 }
+
+/// `(severity, rule, element, subject, condition)`
+fn conditioned(run: &Run) -> Vec<(String, String, String, String, String)> {
+    run.report["pages"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .flat_map(|p| p["findings"].as_array().unwrap().clone())
+        .map(|f| {
+            let s = |k: &str| f[k].as_str().unwrap_or("").to_string();
+            (
+                s("severity"),
+                s("rule"),
+                s("element"),
+                s("subject"),
+                s("condition"),
+            )
+        })
+        .collect()
+}
+
+fn one_page(css: &str, body: &str) -> Site {
+    Site::new(&[("index.html", &page(css, body))], &[TTF])
+}
+
+#[test]
+fn contrast_follows_wcag_thresholds() {
+    let site = one_page(
+        "p { margin: 0 0 8px } button { font: inherit }
+         #fail { color: #777 } #pass { color: #767676 }
+         #large { color: #949494; font-size: 24px } #bold { color: #949494; font-size: 19px; font-weight: 700 }
+         #small { color: #949494; font-size: 19px }
+         #half { background: rgba(0, 0, 0, 0.5) } #half p { color: #fff }
+         #faded { opacity: 0.5 } #faded p { color: #000 }",
+        "<p id=fail>Fails</p><p id=pass>Passes</p><p id=large>Large</p><p id=bold>Bold</p>
+         <p id=small>Small</p><div id=half><p>On half black</p></div><div id=faded><p>Faded</p></div>
+         <button disabled style='color:#ccc'>Disabled</button>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "contrast"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        conditioned(&run),
+        vec![
+            (
+                "error".into(),
+                "contrast".into(),
+                "html > body > p#fail".into(),
+                "4.48:1, needs 4.5:1 (#777777 on #ffffff)".into(),
+                "".into()
+            ),
+            (
+                "error".into(),
+                "contrast".into(),
+                "html > body > p#small[5]".into(),
+                "3.03:1, needs 4.5:1 (#949494 on #ffffff)".into(),
+                "".into()
+            ),
+            (
+                "error".into(),
+                "contrast".into(),
+                "html > body > div#half > p".into(),
+                "3.98:1, needs 4.5:1 (#ffffff on #808080)".into(),
+                "".into()
+            ),
+            (
+                "error".into(),
+                "contrast".into(),
+                "html > body > div#faded[2] > p".into(),
+                "3.98:1, needs 4.5:1 (#808080 on #ffffff)".into(),
+                "".into()
+            ),
+        ]
+    );
+    assert_eq!(
+        run.report["pages"][0]["findings"][0]["source"],
+        "https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html"
+    );
+}
+
+#[test]
+fn contrast_over_an_image_is_unverified_and_does_not_fail() {
+    let site = one_page(
+        "#hero { background: url(hero.png) #fff } #hero p { color: #aaa }
+         #layer { position: relative } #layer p { position: absolute; top: 0; color: #fff }",
+        "<div id=hero><p>Over an image</p></div><div id=layer><img width=50 height=20><p>Caption</p></div>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "contrast"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let found = conditioned(&run);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|f| f.0 == "unverified"), "{found:?}");
+    assert!(run.stderr.contains("2 unverified"), "{}", run.stderr);
+}
+
+#[test]
+fn contrast_is_checked_in_every_theme() {
+    let site = one_page(
+        "body { background: #fff; color: #111 }
+         @media (prefers-color-scheme: dark) { body { background: #000 } #d { color: #eee } }
+         [data-theme=night] { background: #002 } [data-theme=night] #n { color: #ddd }
+         .high #h { color: #ccc }
+         #s { background: #fff; color: #aaa }",
+        "<p id=d>Dark-aware</p><p id=n>Night-aware</p><p id=h>Class-aware</p><p id=s>Same in every theme</p>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v",
+            "600x800",
+            "--rule",
+            "contrast",
+            "--theme",
+            "dark,night:data-theme=night,contrast:class=high",
+        ],
+    );
+    let found: Vec<(String, String)> = conditioned(&run).into_iter().map(|f| (f.2, f.4)).collect();
+    assert_eq!(
+        found,
+        vec![
+            ("html > body > p#n[2]".into(), "dark".into()),
+            ("html > body > p#n[2]".into(), "night".into()),
+            ("html > body > p#h[3]".into(), "dark".into()),
+            ("html > body > p#h[3]".into(), "contrast".into()),
+            ("html > body > p#s[4]".into(), "".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_theme_the_css_ignores_is_skipped() {
+    let site = one_page("", "<p>Plain</p>");
+    let run = layout(site.path(), &["-v", "600x800", "--theme", "dark"]);
+    assert!(
+        run.report["pages"][0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "theme dark skipped: no stylesheet reacts to it"),
+        "{}",
+        run.report
+    );
+    assert!(run.stderr.contains("; 1 layouts in"), "{}", run.stderr);
+}
+
+#[test]
+fn contrast_is_rechecked_in_forced_states() {
+    let site = one_page(
+        "a { color: #0050c0 } a:hover { color: #9cf } a:focus { color: #aaa } a:active { color: #bbb }",
+        "<p><a href=/x>Link</a></p>",
+    );
+    let found = |states: &str| -> Vec<String> {
+        let run = layout(
+            site.path(),
+            &["-v", "600x800", "--rule", "contrast", "--state", states],
+        );
+        conditioned(&run).into_iter().map(|f| f.4).collect()
+    };
+    assert_eq!(found("hover,focus"), vec![":hover", ":focus"]);
+    assert_eq!(found("active"), vec![":active"]);
+    assert!(found("none").is_empty());
+}
+
+#[test]
+fn hover_only_content_is_reported_unless_focus_shows_it() {
+    let site = one_page(
+        ".card .actions { display: none } .card:hover .actions { display: block }
+         .menu .sub { visibility: hidden } .menu:hover .sub, .menu:focus-within .sub { visibility: visible }
+         .tip .t { opacity: 0 } .tip:hover .t, .tip:focus-visible .t { opacity: 1 }",
+        "<div class=card><p>Card</p><div class=actions><button>Delete</button></div></div>
+         <div class=menu><a href=/m>Menu</a><ul class=sub><li>Item</li></ul></div>
+         <div class=tip tabindex=0>Tip<span class=t>Hint</span></div>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "hover-only"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        conditioned(&run),
+        vec![(
+            "warning".into(),
+            "hover-only".into(),
+            "html > body > div.card > div.actions".into(),
+            "shown on :hover, not on :focus or :focus-within".into(),
+            "".into()
+        )]
+    );
+}
+
+#[test]
+fn sticky_bars_covering_the_viewport_are_reported() {
+    let site = one_page(
+        "header { position: sticky; top: 0; height: 120px; background: #eee }
+         footer { position: fixed; bottom: 0; left: 0; right: 0; height: 60px; background: #ddd }
+         .fab { position: fixed; bottom: 0; right: 0; width: 56px; height: 300px }
+         .closed { position: fixed; top: 0; left: 0; right: 0; height: 400px; transform: translateY(-100%) }",
+        "<header>Head</header><p>Body</p><footer>Banner</footer><div class=fab></div><nav class=closed></nav>",
+    );
+    let run = layout(
+        site.path(),
+        &["-v", "390x844,844x390", "--rule", "sticky-space"],
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        findings(&run)
+            .into_iter()
+            .map(|f| (f.0, f.2, f.4))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "warning".into(),
+                "html > body > header".into(),
+                vec![[844, 844]]
+            ),
+            (
+                "unverified".into(),
+                "html > body > nav.closed".into(),
+                vec![[390, 390]]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn mobile_profile_evaluates_media_queries_as_a_phone() {
+    let site = one_page(
+        "@media (hover: hover) and (pointer: fine) { .wide { display: block; width: 900px } }
+         @media (pointer: coarse) { button { min-height: 44px; min-width: 44px } }
+         input { font-size: 14px }",
+        "<span class=wide>Wide on desktop</span><p><button>A</button><button>B</button></p><input>",
+    );
+    let desktop = layout(site.path(), &["-v", "390x844"]);
+    let mobile = layout(site.path(), &["--device", "mobile"]);
+    let rules_of = |run: &Run| -> Vec<String> {
+        let mut r: Vec<String> = conditioned(run).into_iter().map(|f| f.1).collect();
+        r.dedup();
+        r
+    };
+    assert!(
+        rules_of(&desktop).contains(&"overflow".to_string()),
+        "{}",
+        desktop.report
+    );
+    assert!(!rules_of(&desktop).contains(&"input-zoom".to_string()));
+    assert_eq!(rules_of(&mobile), vec!["input-zoom"], "{}", mobile.report);
+    assert_eq!(
+        mobile.report["viewports"],
+        serde_json::json!(["390x844", "844x390"])
+    );
+}
+
+#[test]
+fn mobile_profile_checks_44px_targets() {
+    let site = one_page(
+        "a { display: inline-block; width: 30px; height: 30px; }",
+        "<nav><a href=/a>A</a><a href=/b>B</a></nav>",
+    );
+    let run = layout(site.path(), &["--device", "mobile", "--rule", "tap-target"]);
+    assert_eq!(
+        conditioned(&run)
+            .into_iter()
+            .map(|f| (f.0, f.3))
+            .collect::<Vec<_>>(),
+        vec![
+            ("warning".into(), "smaller than 44px".into()),
+            ("warning".into(), "smaller than 44px".into())
+        ]
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let desktop = layout(site.path(), &["-v", "390x844", "--rule", "tap-target"]);
+    assert!(conditioned(&desktop).is_empty(), "{}", desktop.report);
+}
+
+#[test]
+fn zoom_blocking_viewports_are_errors() {
+    let blocked = |content: &str| -> Vec<String> {
+        let html = page("", "<p>x</p>").replace(
+            "<meta charset=\"utf-8\">",
+            &format!("<meta charset=\"utf-8\"><meta name=viewport content=\"{content}\">"),
+        );
+        let site = Site::new(&[("index.html", &html)], &[TTF]);
+        let run = layout(site.path(), &["-v", "390x844", "--rule", "zoom-blocked"]);
+        conditioned(&run).into_iter().map(|f| f.3).collect()
+    };
+    assert_eq!(
+        blocked("width=device-width, user-scalable=no, maximum-scale=1.0"),
+        vec!["user-scalable=no", "maximum-scale=1.0"]
+    );
+    assert!(blocked("width=device-width, maximum-scale=2").is_empty());
+}
+
+#[test]
+fn text_spacing_and_text_200_report_lost_content() {
+    let site = one_page(
+        ".row { height: 40px; overflow: hidden; width: 300px }
+         .row p { margin: 0; line-height: 20px }
+         .tag { height: 20px; overflow: hidden; width: 200px; font-size: 12px; line-height: 16px }
+         .already { height: 10px; overflow: hidden }",
+        "<div class=row><p>Two lines of text that wrap in this box of three hundred</p></div>
+         <p class=tag>Small tag text</p><p class=already>Clipped without stress</p>",
+    );
+    let run = layout(
+        site.path(),
+        &["-v", "390x844", "--stress", "text-spacing,text-200"],
+    );
+    let found: Vec<(String, String, String)> = conditioned(&run)
+        .into_iter()
+        .filter(|f| f.1 == "clipped")
+        .map(|f| (f.2, f.4, f.1))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (
+                "html > body > div.row > p".into(),
+                "text-spacing".into(),
+                "clipped".into()
+            ),
+            (
+                "html > body > div.row > p".into(),
+                "text-200".into(),
+                "clipped".into()
+            ),
+            (
+                "html > body > p.tag".into(),
+                "text-200".into(),
+                "clipped".into()
+            ),
+            (
+                "html > body > p.already[2]".into(),
+                "".into(),
+                "clipped".into()
+            ),
+        ]
+    );
+    let sources: Vec<&str> = run.report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["condition"] == "text-200")
+        .map(|f| f["source"].as_str().unwrap())
+        .collect();
+    assert!(
+        sources
+            .iter()
+            .all(|s| *s == "https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html")
+    );
+    assert!(run.stderr.contains("; 3 layouts in"), "{}", run.stderr);
+}
+
+#[test]
+fn trailing_spaces_hang_outside_the_box() {
+    let site = one_page(
+        ".row { height: 40px; overflow: hidden; width: 300px } .row p { margin: 0; line-height: 20px }",
+        "<div class=row><p>Two lines of text that wrap in this box of three hundred</p></div>",
+    );
+    let run = layout(site.path(), &["-v", "390x844", "--rule", "clipped"]);
+    assert!(conditioned(&run).is_empty(), "{}", run.report);
+}
+
+#[test]
+fn baselines_keep_the_condition() {
+    let site = one_page(
+        "a { color: #0050c0 } a:hover { color: #9cf }",
+        "<p><a href=/x>Link</a></p>",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let baseline = tmp.path().join("b.json");
+    let baseline = baseline.to_str().unwrap();
+    layout(
+        site.path(),
+        &[
+            "-v",
+            "600x800",
+            "--rule",
+            "contrast",
+            "--write-baseline",
+            baseline,
+        ],
+    );
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(baseline).unwrap()).unwrap();
+    assert_eq!(written["findings"][0]["condition"], ":hover");
+    let again = layout(
+        site.path(),
+        &[
+            "-v",
+            "600x800",
+            "--rule",
+            "contrast",
+            "--baseline",
+            baseline,
+        ],
+    );
+    assert_eq!(again.code, 0, "{}", again.report);
+    std::fs::write(
+        baseline,
+        r#"{"findings":[{"page":"index.html","path":"/x","rule":"contrast","subject":"s"}]}"#,
+    )
+    .unwrap();
+    let old = layout(
+        site.path(),
+        &[
+            "-v",
+            "600x800",
+            "--rule",
+            "contrast",
+            "--baseline",
+            baseline,
+        ],
+    );
+    assert_eq!(old.code, 1, "{}", old.stderr);
+}
+
+#[test]
+fn list_rules_names_each_rule_s_source() {
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(["layout", "--list-rules"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("contrast         error"), "{text}");
+    assert!(text.contains("https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html"));
+    assert!(text.contains("heuristic: no standard defines it"));
+    assert!(text.contains("--stress text-spacing"));
+}

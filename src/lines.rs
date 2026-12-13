@@ -40,6 +40,9 @@ pub struct Line {
     pub ink: Rect,
     #[serde(skip)]
     pub baseline: f32,
+    /// The node styling each run of text, and its ink.
+    #[serde(skip)]
+    pub pieces: Vec<(NodeId, Rect)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +124,7 @@ fn block(
         let indent = metrics.indent;
         let advance = metrics.advance - metrics.hanging_advance;
         let mut owners = Vec::new();
+        let mut pieces = Vec::new();
         let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
         let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
         for item in line.items() {
@@ -129,8 +133,18 @@ fn block(
                     let text = layout.text.get(run.run().text_range()).unwrap_or("");
                     if !text.trim().is_empty() {
                         let font = run.run().font_metrics();
-                        left = left.min(run.offset());
-                        right = right.max(run.offset() + run.advance());
+                        let (start, end) = (run.offset(), run.offset() + run.advance());
+                        pieces.push((
+                            run.style().brush.id,
+                            Rect {
+                                x: origin.0 + start,
+                                y: origin.1 + run.baseline() - font.ascent,
+                                width: end - start,
+                                height: font.ascent + font.descent,
+                            },
+                        ));
+                        left = left.min(start);
+                        right = right.max(end);
                         top = top.min(run.baseline() - font.ascent);
                         bottom = bottom.max(run.baseline() + font.descent);
                     }
@@ -159,6 +173,13 @@ fn block(
         if left > right {
             (left, right) = (metrics.offset, metrics.offset);
             (top, bottom) = (metrics.baseline, metrics.baseline);
+        } else if metrics.hanging_advance > 0.0 {
+            let hangs = right - metrics.hanging_advance;
+            right = hangs.max(left);
+            for piece in &mut pieces {
+                let end = piece.1.right().min(origin.0 + right);
+                piece.1.width = (end - piece.1.x).max(0.0);
+            }
         }
         let first_segment = first_segment(&layout.text, &line);
         lines.push(Line {
@@ -183,6 +204,7 @@ fn block(
                 height: bottom - top,
             },
             baseline: origin.1 + metrics.baseline,
+            pieces,
         });
         previous_full_advance = Some((metrics.advance, indent));
     }

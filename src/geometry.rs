@@ -68,34 +68,36 @@ impl Rect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Target,
     Media,
     Other,
 }
 
-struct Element {
-    node: NodeId,
-    key: String,
-    label: String,
-    tag: String,
-    rect: Rect,
-    kind: Kind,
+pub(crate) struct Element {
+    pub(crate) node: NodeId,
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) tag: String,
+    pub(crate) rect: Rect,
+    pub(crate) kind: Kind,
     /// Has a background, border or shadow: its edges are seen.
-    panel: bool,
-    visible: bool,
+    pub(crate) panel: bool,
+    pub(crate) visible: bool,
     /// Not `visibility: hidden` or transparent.
-    painted: bool,
+    pub(crate) painted: bool,
     /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
-    layered: bool,
-    in_table: bool,
-    inline: bool,
-    content_clip: Option<Rect>,
+    pub(crate) layered: bool,
+    pub(crate) in_table: bool,
+    pub(crate) inline: bool,
+    pub(crate) content_clip: Option<Rect>,
     /// Where `overflow: hidden | clip`, `clip` and `clip-path` cut the content,
     /// and the innermost box doing it.
-    hard_clip: Option<(Rect, usize)>,
-    parent: Option<usize>,
-    padding: [f32; 4],
+    pub(crate) hard_clip: Option<(Rect, usize)>,
+    pub(crate) parent: Option<usize>,
+    pub(crate) padding: [f32; 4],
+    /// `overflow` other than `visible`: a scroll container.
+    pub(crate) scrolls: bool,
 }
 
 impl Element {
@@ -121,8 +123,8 @@ fn related(a: &str, b: &str) -> bool {
 }
 
 pub(crate) struct Model<'a> {
-    elements: Vec<Element>,
-    index: HashMap<NodeId, usize>,
+    pub(crate) elements: Vec<Element>,
+    pub(crate) index: HashMap<NodeId, usize>,
     blocks: Vec<(&'a Block, usize)>,
 }
 
@@ -400,6 +402,7 @@ impl<'a> Model<'a> {
                     layout.padding.bottom,
                     layout.padding.left,
                 ],
+                scrolls: ox != Overflow::Visible || oy != Overflow::Visible,
                 tag,
             });
             self.index.insert(id, index);
@@ -680,6 +683,13 @@ fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -
     false
 }
 
+/// WCAG 2.5.8; larger sizes (2.5.5, platform guidelines) are advice.
+const WCAG_MINIMUM: f32 = 24.0;
+
+fn small_for(e: &Element, size: f32) -> bool {
+    e.rect.width < size || e.rect.height < size
+}
+
 fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
     let size = hits.options.tap_size;
     let targets: Vec<&Element> = model
@@ -687,7 +697,7 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
         .iter()
         .filter(|e| e.kind == Kind::Target && e.visible)
         .collect();
-    let small = |e: &Element| e.rect.width < size || e.rect.height < size;
+    let small = |e: &Element| small_for(e, size);
     for t in &targets {
         if !small(t) || in_sentence(page, model, t) {
             continue;
@@ -709,6 +719,12 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
                 Some(t.rect.width.min(t.rect.height) - size),
                 true,
             );
+            if !small_for(t, WCAG_MINIMUM)
+                && let Some(last) = hits.out.last_mut()
+                && last.severity == Severity::Error
+            {
+                last.severity = Severity::Warning;
+            }
         }
     }
 }

@@ -149,3 +149,41 @@ Same copy, every 4 px from 320 to 1440 (281 widths × 29 pages), one thread, CPU
 |---|---|
 | `layout`, text rules only | 11.6 s |
 | `layout`, every rule | 15.4 s |
+
+## Accessibility conditions
+
+### Contrast
+
+`bench/chrome-contrast.mjs` finds every element holding text that Chrome shows (not `display: none`, transparent, 1 px or smaller, off the page or clipped away), and composites its background from Chrome's computed colours with the same WCAG 2.2 formulas, per theme. Colours go through a canvas, so `oklch()`, `color-mix()` and system colours resolve as Chrome paints them. `bench/contrast-check.py` compares its failures with cssdiff's `contrast` findings.
+
+```sh
+(cd bench && npm ci)
+python3 -I bench/budget.py bench/work/budget tests/fixtures/fonts
+node bench/chrome-contrast.mjs bench/work/budget "" 1440x900 light,dark,night:data-theme=night bench/work/chrome-contrast.json
+cargo run --release -- layout --json --rule contrast --state none --theme dark,night:data-theme=night -v 1440x900 bench/work/budget > bench/work/contrast.json
+python3 -I bench/contrast-check.py bench/work/chrome-contrast.json bench/work/contrast.json
+```
+
+| Site | Theme | Chrome | cssdiff | Both |
+|---|---|---|---|---|
+| cctui documentation (29 pages) | light | 123 | 123 | 123 |
+| | dark | 0 | 0 | 0 |
+| generated (`bench/budget.py`, 30 pages) | light | 0 | 0 | 0 |
+| | dark (`prefers-color-scheme`) | 30 | 30 | 30 |
+| | night (`data-theme=night`) | 360 | 360 | 360 |
+
+The 123 on the documentation site are all `unverified`: text over gradients and pictures. The ratio formula is checked by unit tests against WCAG's own examples (`#777` on white is 4.48:1, `#767676` is 4.54:1).
+
+### Speed
+
+The cctui documentation copy (29 pages × 3 viewports, fonts from `--font-dir`), median of 7 runs, 10 threads:
+
+| | Wall time | CPU time | Layouts |
+|---|---|---|---|
+| 0.7.0, 16 rules | 0.09 s | 0.46 s | 87 |
+| 0.8.0, the same 16 rules | 0.09 s | 0.49 s | 87 |
+| 0.8.0, defaults (21 rules, `:hover` and `:focus` passes) | 0.15 s | 0.74 s | 261 |
+| 0.8.0, `--theme dark --stress text-spacing,text-200` | 0.43 s | 2.24 s | 522 |
+| 0.8.0, `--device mobile` with the same (2 viewports) | 0.30 s | 1.45 s | 348 |
+
+`bench/budget.sh` runs every condition on the generated site and fails over 10 s; CI runs it on every push.

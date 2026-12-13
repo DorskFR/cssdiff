@@ -1,4 +1,6 @@
+pub mod checks;
 pub mod diff;
+pub mod emulate;
 pub mod fonts;
 pub mod geometry;
 pub mod lang;
@@ -12,7 +14,7 @@ pub mod site;
 pub mod tokens;
 
 pub use diff::{Change, PageDiff, Side, Unmatched, diff_page};
-pub use page::{Size, State};
+pub use page::{Device, Size, State};
 pub use property::{Mode, Property};
 
 /// `f(0..count)` on up to `jobs` threads, results in index order.

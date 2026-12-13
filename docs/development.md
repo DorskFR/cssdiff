@@ -17,6 +17,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `src/lines.rs` | Every laid-out line: text, width, slack, break reason, owning elements |
 | `src/layout.rs` | `cssdiff layout` text rules, width ranges and baseline |
 | `src/geometry.rs` | `cssdiff layout` box rules: every element's box, visibility and clipping at one width |
+| `src/checks.rs` | `cssdiff layout` accessibility rules: contrast, sticky space, input zoom, zoom blocking, hover-only content |
+| `src/emulate.rs` | CSS rewrites for what Blitz cannot evaluate: touch media features, `:focus-visible`, `:focus-within` |
 | `src/tokens.rs` | `cssdiff tokens`: value census, near-duplicates, scale resolved through a probe page |
 | `src/net.rs` | Serves `file://` URLs from the site directory, strips `--base` |
 | `src/property.rs` | Compared properties: every physical longhand, logical ones dropped |
@@ -27,6 +29,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `examples/boxes.rs` | Dumps every element's border box at every width, for engine comparisons |
 | `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license) |
 | `bench/` | Validation against Chrome and timing ([benchmark.md](benchmark.md)) |
+| `bench/budget.sh` | Every `layout` condition on a generated 30-page site, failing over a time budget (CI) |
 
 ## Demo GIF
 
