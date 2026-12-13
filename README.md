@@ -133,6 +133,8 @@ fr.html
 | `sticky-space` | fixed and sticky bars across at least half the width that cover over `--sticky-max` (25) % of the viewport height together; `unverified` when only transformed bars (often closed drawers) cross the line | warning |
 | `zoom-blocked` | a `<meta name=viewport>` with `user-scalable=no` or `maximum-scale` under 2 | error |
 | `input-zoom` | with `--device mobile`: a text field, `select` or `textarea` under 16 px, which iOS Safari zooms into on focus | warning |
+| `focus-visible` | with `:focus` forced: a focusable element whose look does not change at all (WCAG F78); an outline under 3:1 against its background is a warning; a change cssdiff cannot judge (a shadow, an underline) is `unverified`. Chrome's own focus ring counts as visible | error |
+| `focus-obscured` | a fixed or sticky bar at the top or bottom edge taller than a focusable control, with no `scroll-padding` keeping scrolled-to controls out from under it (WCAG F110, C43); `unverified` when `scroll-padding` is set with `var()`, `calc()` or a percentage | warning |
 
 `cssdiff layout --list-rules` prints each rule with the document it implements (WCAG, CSS, JLReq, the W3C ACT rules, WebKit), or `heuristic` for the typographic and spacing rules no standard defines.
 
@@ -206,6 +208,42 @@ cssdiff layout --widths 320..1440 --baseline layout-baseline.json dist/
 ```
 
 Agreement with Chrome's line breaks: [docs/benchmark.md](docs/benchmark.md#line-breaks).
+
+## Check accessibility
+
+`cssdiff a11y` reports what a screen reader announces wrong, from the DOM and computed styles: what CSS hides (`display: none`, `visibility: hidden`) is left out, generated `::before` and `::after` content counts, as in a browser.
+
+```console
+$ cssdiff a11y -v 800x600 bench/a11y/
+names.html
+  html > body > main > button
+    error      no-name          "button with no accessible name"  800px
+  …
+  html > body > main > a[2]
+    error      no-name          "link with no accessible name"  800px
+  html > body > main > a[2] > img
+    error      img-alt          "no alt attribute"  800px
+  …
+1 page(s) × 1 viewport(s): 34 error(s), 0 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 1 layouts in 2ms
+```
+
+| Rule | Reports | Severity | Source |
+|---|---|---|---|
+| `no-name` | a link, button, form field, `role` widget, image, `iframe`, meter or dialog without an accessible name, computed per [accname 1.2](https://www.w3.org/TR/accname-1.2/) and [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) | error | WCAG 4.1.2 |
+| `img-alt` | an `<img>` with no `alt` attribute (`alt=""` marks a decorative image) | error | WCAG 1.1.1 |
+| `label-in-name` | a control named by `aria-label` or `aria-labelledby` whose name does not contain its visible label | error | WCAG F96 |
+| `aria-ref` | `aria-labelledby`, `aria-describedby`, `aria-controls`… or `<label for>` pointing at a missing id, a shared id, or (`for`) something other than a form control | error | WAI-ARIA 1.2 |
+| `aria-role` | an unknown role, a role without its required state (`checkbox` without `aria-checked`), or outside its required parent (`tab` outside `tablist`, `li` outside a list) | error | WAI-ARIA 1.2 |
+| `aria-hidden-focus` | focusable content inside `aria-hidden="true"` | error | [ARIA in HTML](https://www.w3.org/TR/html-aria/#docconformance) |
+| `nested-interactive` | interactive content inside a link or button | error | WHATWG HTML |
+| `page-lang` | `<html>` without `lang` | error | WCAG H57 |
+| `page-title` | no `<title>` | error | WCAG H25 |
+| `heading-order` | a heading more than one level below the previous one | warning | WCAG G141 |
+| `landmarks` | no `main` landmark, or several | warning | WCAG ARIA11 |
+| `tabindex` | a positive `tabindex` | warning | WCAG F44 |
+| `reading-order` | a flex or grid container whose `order`, `*-reverse` or grid placement shows its content in another order than the DOM, which screen readers and the Tab key follow. Not always wrong: check it reads in order | unverified | WCAG C27 |
+
+It takes `--rule`, `--ignore-rule`, `--list-rules`, `--device`, `--viewport`, `--baseline` and `--json` like `layout`, and runs in 0.07 s on the 29-page cctui documentation. Names agree with Chrome's accessibility tree: [docs/benchmark.md](docs/benchmark.md#accessible-names).
 
 ## Check design values
 

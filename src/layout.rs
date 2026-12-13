@@ -73,10 +73,40 @@ pub enum Rule {
     ZoomBlocked,
     /// Content shown by :hover that neither :focus nor :focus-within shows
     HoverOnly,
+    /// A focusable element whose look does not change on focus
+    FocusVisible,
+    /// A fixed or sticky bar that can cover a focused control entirely
+    FocusObscured,
+    /// A link, button, field or image with no accessible name
+    NoName,
+    /// An image without an alt attribute
+    ImgAlt,
+    /// An aria-label that does not contain the visible label
+    LabelInName,
+    /// aria-labelledby, aria-describedby, for… pointing at a missing or shared id
+    AriaRef,
+    /// An unknown role, a role missing its required state or its required parent
+    AriaRole,
+    /// Focusable content inside aria-hidden="true"
+    AriaHiddenFocus,
+    /// A link or button holding another interactive element
+    NestedInteractive,
+    /// Heading levels that skip (h1 then h3)
+    HeadingOrder,
+    /// A page without <html lang>
+    PageLang,
+    /// A page without <title>
+    PageTitle,
+    /// No main landmark, or several
+    Landmarks,
+    /// A positive tabindex
+    Tabindex,
+    /// CSS showing content in another order than the DOM
+    ReadingOrder,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 21] = [
+    pub const ALL: [Rule; 36] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
@@ -98,6 +128,21 @@ impl Rule {
         Rule::InputZoom,
         Rule::ZoomBlocked,
         Rule::HoverOnly,
+        Rule::FocusVisible,
+        Rule::FocusObscured,
+        Rule::NoName,
+        Rule::ImgAlt,
+        Rule::LabelInName,
+        Rule::AriaRef,
+        Rule::AriaRole,
+        Rule::AriaHiddenFocus,
+        Rule::NestedInteractive,
+        Rule::HeadingOrder,
+        Rule::PageLang,
+        Rule::PageTitle,
+        Rule::Landmarks,
+        Rule::Tabindex,
+        Rule::ReadingOrder,
     ];
 
     pub fn name(self) -> &'static str {
@@ -123,6 +168,21 @@ impl Rule {
             Rule::InputZoom => "input-zoom",
             Rule::ZoomBlocked => "zoom-blocked",
             Rule::HoverOnly => "hover-only",
+            Rule::FocusVisible => "focus-visible",
+            Rule::FocusObscured => "focus-obscured",
+            Rule::NoName => "no-name",
+            Rule::ImgAlt => "img-alt",
+            Rule::LabelInName => "label-in-name",
+            Rule::AriaRef => "aria-ref",
+            Rule::AriaRole => "aria-role",
+            Rule::AriaHiddenFocus => "aria-hidden-focus",
+            Rule::NestedInteractive => "nested-interactive",
+            Rule::HeadingOrder => "heading-order",
+            Rule::PageLang => "page-lang",
+            Rule::PageTitle => "page-title",
+            Rule::Landmarks => "landmarks",
+            Rule::Tabindex => "tabindex",
+            Rule::ReadingOrder => "reading-order",
         }
     }
 
@@ -145,6 +205,23 @@ impl Rule {
             Rule::InputZoom => INPUT_ZOOM_SOURCE,
             Rule::ZoomBlocked => "https://www.w3.org/WAI/standards-guidelines/act/rules/b4f0c3/",
             Rule::HoverOnly => "https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html",
+            Rule::FocusVisible => "https://www.w3.org/WAI/WCAG22/Techniques/failures/F78",
+            Rule::FocusObscured => "https://www.w3.org/WAI/WCAG22/Techniques/failures/F110",
+            Rule::NoName => "https://www.w3.org/WAI/WCAG22/Understanding/name-role-value.html",
+            Rule::ImgAlt => "https://www.w3.org/WAI/WCAG22/Understanding/non-text-content.html",
+            Rule::LabelInName => "https://www.w3.org/WAI/WCAG22/Techniques/failures/F96",
+            Rule::AriaRef => "https://www.w3.org/TR/wai-aria-1.2/#valuetype_idref_list",
+            Rule::AriaRole => "https://www.w3.org/TR/wai-aria-1.2/#requiredState",
+            Rule::AriaHiddenFocus => "https://www.w3.org/TR/html-aria/#docconformance",
+            Rule::NestedInteractive => {
+                "https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element"
+            }
+            Rule::HeadingOrder => "https://www.w3.org/WAI/WCAG22/Techniques/general/G141",
+            Rule::PageLang => "https://www.w3.org/WAI/WCAG22/Techniques/html/H57",
+            Rule::PageTitle => "https://www.w3.org/WAI/WCAG22/Techniques/html/H25",
+            Rule::Landmarks => "https://www.w3.org/WAI/WCAG22/Techniques/aria/ARIA11",
+            Rule::Tabindex => "https://www.w3.org/WAI/WCAG22/Techniques/failures/F44",
+            Rule::ReadingOrder => "https://www.w3.org/WAI/WCAG22/Techniques/css/C27",
             Rule::LinkSplit
             | Rule::ControlWrap
             | Rule::Orphan
@@ -157,6 +234,26 @@ impl Rule {
             | Rule::GroupSpacing
             | Rule::StickySpace => return None,
         })
+    }
+
+    /// Checked by `cssdiff a11y` rather than `cssdiff layout`.
+    pub fn is_a11y(self) -> bool {
+        matches!(
+            self,
+            Rule::NoName
+                | Rule::ImgAlt
+                | Rule::LabelInName
+                | Rule::AriaRef
+                | Rule::AriaRole
+                | Rule::AriaHiddenFocus
+                | Rule::NestedInteractive
+                | Rule::HeadingOrder
+                | Rule::PageLang
+                | Rule::PageTitle
+                | Rule::Landmarks
+                | Rule::Tabindex
+                | Rule::ReadingOrder
+        )
     }
 
     pub fn help(self) -> String {
@@ -194,7 +291,12 @@ impl Rule {
             | Rule::LineLength
             | Rule::StickySpace
             | Rule::InputZoom
-            | Rule::HoverOnly => Severity::Warning,
+            | Rule::HoverOnly
+            | Rule::FocusObscured
+            | Rule::HeadingOrder
+            | Rule::Landmarks
+            | Rule::Tabindex => Severity::Warning,
+            Rule::ReadingOrder => Severity::Unverified,
             _ => Severity::Error,
         }
     }
@@ -455,6 +557,7 @@ pub fn check_page(
     let hover = hover_only
         || (css.contains(":hover") && contrast && options.states.contains(&State::Hover));
     let focus = hover_only
+        || options.on(Rule::FocusVisible)
         || (css.contains(":focus") && contrast && options.states.contains(&State::Focus));
     let active = css.contains(":active") && contrast && options.states.contains(&State::Active);
 
@@ -469,6 +572,7 @@ pub fn check_page(
     };
     let mut layouts = 0;
     let mut labels: HashMap<String, String> = HashMap::new();
+    let mut padding: Option<[checks::Padding; 2]> = None;
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
         layouts += 1;
@@ -516,8 +620,15 @@ pub fn check_page(
                 base.push(h);
             }
         }
-        if options.on(Rule::StickySpace) {
-            base.extend(checks::sticky_space(&page, &model, size, options));
+        if options.on(Rule::StickySpace) || options.on(Rule::FocusObscured) {
+            let bars = checks::bars(&page, &model, size);
+            if options.on(Rule::StickySpace) {
+                base.extend(checks::sticky_space(&bars, &model, size, options));
+            }
+            if options.on(Rule::FocusObscured) {
+                let padding = *padding.get_or_insert_with(|| scroll_padding(&page));
+                base.extend(checks::focus_obscured(&page, &model, &bars, size, padding));
+            }
         }
         if options.on(Rule::InputZoom) && options.device == Device::Mobile {
             base.extend(checks::input_zoom(&page, &model));
@@ -526,6 +637,11 @@ pub fn check_page(
         let seen = checks::seen(&model);
         let sizes = if options.stress.contains(&Stress::Text200) {
             checks::font_sizes(&page)
+        } else {
+            Vec::new()
+        };
+        let unfocused = if options.on(Rule::FocusVisible) {
+            checks::unfocused(&page, &model)
         } else {
             Vec::new()
         };
@@ -585,6 +701,11 @@ pub fn check_page(
                 contrast && options.states.contains(&State::Focus),
                 ":focus",
                 &mut hits,
+            );
+            hits.extend(
+                checks::focus_visible(&page, &unfocused)
+                    .into_iter()
+                    .map(|h| (index, None, h)),
             );
             for h in hover_only.drain(..) {
                 if !focused.contains(&h.key) {
@@ -667,6 +788,26 @@ pub fn check_page(
             fontless.into_iter().collect::<Vec<_>>().join(" / ")
         ));
     }
+    Ok(finish(
+        &page,
+        name,
+        hits,
+        &labels,
+        skipped.into_values().collect(),
+        warnings,
+        layouts,
+    ))
+}
+
+pub(crate) fn finish(
+    page: &Page,
+    name: String,
+    mut hits: Vec<(usize, Option<String>, Hit)>,
+    labels: &HashMap<String, String>,
+    skipped: Vec<Skipped>,
+    mut warnings: Vec<String>,
+    layouts: usize,
+) -> PageLayout {
     warnings.sort();
     warnings.dedup();
     for (_, condition, hit) in &mut hits {
@@ -687,13 +828,13 @@ pub fn check_page(
         let element = f.path.split("/(anonymous)").next().unwrap_or(&f.path);
         position.get(element).copied().unwrap_or(usize::MAX)
     });
-    Ok(PageLayout {
+    PageLayout {
         page: name,
         findings,
-        skipped: skipped.into_values().collect(),
+        skipped,
         warnings,
         layouts,
-    })
+    }
 }
 
 /// https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html, as user-agent
@@ -1185,6 +1326,55 @@ fn last_word(text: &str) -> &str {
 
 pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
+    let rem = page
+        .doc
+        .try_root_element()
+        .and_then(|n| n.primary_styles())
+        .map_or(16.0, |s| s.clone_font_size().computed_size().px());
+    let root = page.doc.try_root_element().map(|n| n.id);
+    let mut out = [checks::Padding::None; 2];
+    for (css, inline) in page.css_sources() {
+        let rules: Vec<(String, String)> = match inline {
+            Some(node) if Some(node) == root => vec![(String::new(), css)],
+            Some(_) => continue,
+            None => style_rules(&css),
+        };
+        for (selector, body) in rules {
+            if !body.to_ascii_lowercase().contains("scroll-padding") {
+                continue;
+            }
+            let matches_root = selector.is_empty()
+                || page
+                    .doc
+                    .query_selector_all(&selector)
+                    .is_ok_and(|nodes| root.is_some_and(|r| nodes.contains(&r)));
+            if !matches_root {
+                continue;
+            }
+            for (property, value) in declarations(&body) {
+                let p = |v: &str| checks::Padding::parse(v, rem);
+                match property.as_str() {
+                    "scroll-padding" | "scroll-padding-block" => {
+                        let parts: Vec<&str> = value.split_whitespace().collect();
+                        let top = parts.first().copied().unwrap_or("");
+                        let bottom = match (property.as_str(), parts.len()) {
+                            ("scroll-padding", 3 | 4) => parts[2],
+                            ("scroll-padding-block", 2) => parts[1],
+                            _ => top,
+                        };
+                        out = [p(top), p(bottom)];
+                    }
+                    "scroll-padding-top" | "scroll-padding-block-start" => out[0] = p(&value),
+                    "scroll-padding-bottom" | "scroll-padding-block-end" => out[1] = p(&value),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Properties that change where lines break but that the layout engine does

@@ -187,3 +187,30 @@ The cctui documentation copy (29 pages × 3 viewports, fonts from `--font-dir`),
 | 0.8.0, `--device mobile` with the same (2 viewports) | 0.30 s | 1.45 s | 348 |
 
 `bench/budget.sh` runs every condition on the generated site and fails over 10 s; CI runs it on every push.
+
+### Accessible names
+
+`bench/chrome-names.mjs` reads Chrome's accessibility tree (`Accessibility.getFullAXTree`) and lists every element whose role needs a name and that Chrome names with nothing. `bench/names-check.py` compares it with `cssdiff a11y`'s `no-name` and `img-alt` findings. `bench/a11y/names.html` holds 60 naming cases: hidden content, generated content, labels, `aria-labelledby` to hidden or missing ids, `title`, `placeholder`, `<svg><title>`, image inputs, `aria-hidden` icons, `display: contents`.
+
+```sh
+node bench/chrome-names.mjs bench/a11y "" 800x600 bench/work/chrome-names.json
+cargo run --release -- a11y --json -v 800x600 bench/a11y > bench/work/a11y.json
+python3 -I bench/names-check.py bench/work/chrome-names.json bench/work/a11y.json
+```
+
+| Site | Unnamed in Chrome | cssdiff | Both |
+|---|---|---|---|
+| `bench/a11y/names.html` | 31 | 31 | 31 |
+| cctui documentation (29 pages) | 0 | 0 | 0 |
+| generated (`bench/budget.py`, 30 pages) | 0 | 0 | 0 |
+
+### Speed of the focus and accessibility checks
+
+The same documentation copy, median of 5 runs:
+
+| | Wall time | CPU time |
+|---|---|---|
+| `layout`, defaults (with `focus-visible` and `focus-obscured`) | 0.20 s | 0.95 s |
+| `layout -j 1` | 0.75 s | 0.74 s |
+| `a11y` | 0.07 s | 0.38 s |
+| `a11y -j 1` | 0.31 s | 0.30 s |

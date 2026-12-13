@@ -98,6 +98,56 @@ enum Command {
     ///
     /// Exits 1 when values are off the --scale, 0 otherwise, 2 on failure.
     Tokens(TokensArgs),
+    /// Report what assistive technology announces wrong: controls without an
+    /// accessible name, broken ARIA, page structure, CSS reordering.
+    ///
+    /// Exits 0 when no error is found, 1 on errors, 2 on failure.
+    A11y(A11yArgs),
+}
+
+#[derive(clap::Args)]
+struct A11yArgs {
+    /// HTML file, directory or `http://` server
+    #[arg(required_unless_present = "list_rules")]
+    site: Option<String>,
+    /// Routes to fetch from the server: `/path` values, or files listing one
+    /// route per line (repeatable or comma separated)
+    #[arg(short, long, value_delimiter = ',')]
+    routes: Vec<String>,
+    /// Seconds allowed per HTTP request
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+    /// URL path prefix the site is served under
+    #[arg(short, long, default_value = "")]
+    base: String,
+    /// The device the page is checked on
+    #[arg(long, value_enum, default_value_t = Device::Desktop)]
+    device: Device,
+    /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated) [default:
+    /// 375x812,768x1024,1440x900; with --device mobile: 390x844,844x390]
+    #[arg(short, long = "viewport", value_delimiter = ',')]
+    viewports: Vec<Size>,
+    /// Only apply these rules (repeatable or comma separated)
+    #[arg(long = "rule", value_enum, value_delimiter = ',')]
+    rules: Vec<Rule>,
+    /// Skip these rules (repeatable or comma separated)
+    #[arg(long = "ignore-rule", value_enum, value_delimiter = ',')]
+    ignore_rules: Vec<Rule>,
+    /// Print every rule, its severity and the document it implements, and exit
+    #[arg(long)]
+    list_rules: bool,
+    /// Ignore the findings recorded in this file; report the ones that are gone
+    #[arg(long, conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+    /// Record the current findings in this file and exit 0
+    #[arg(long)]
+    write_baseline: Option<PathBuf>,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+    /// Pages processed in parallel (default: number of CPUs)
+    #[arg(short, long)]
+    jobs: Option<usize>,
 }
 
 #[derive(clap::Args)]
@@ -306,6 +356,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Some(Command::Layout(args)) => run_layout(args),
         Some(Command::Tokens(args)) => run_tokens(args),
+        Some(Command::A11y(args)) => run_a11y(args),
         None => run(cli),
     };
     match result {
@@ -541,28 +592,27 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
     Ok(args.write_baseline.is_none() && off > 0)
 }
 
-fn list_rules() {
-    for rule in Rule::ALL {
+fn list_rules(a11y: bool) {
+    for rule in Rule::ALL.into_iter().filter(|r| r.is_a11y() == a11y) {
         println!(
             "{:<16} {:<8} {}\n{:<25} {}",
             rule.name(),
-            match rule.severity() {
-                Severity::Error => "error",
-                _ => "warning",
-            },
+            rule.severity().name(),
             rule.help(),
             "",
             rule.source().unwrap_or("heuristic: no standard defines it")
         );
     }
-    for stress in Stress::ALL {
-        println!("--stress {:<16} {}", stress.name(), stress.source());
+    if !a11y {
+        for stress in Stress::ALL {
+            println!("--stress {:<16} {}", stress.name(), stress.source());
+        }
     }
 }
 
 fn run_layout(args: LayoutArgs) -> Result<bool> {
     if args.list_rules {
-        list_rules();
+        list_rules(false);
         return Ok(false);
     }
     let start = Instant::now();
@@ -606,6 +656,7 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let mut options = layout::Options::new(
         Rule::ALL
             .into_iter()
+            .filter(|r| !r.is_a11y())
             .filter(|r| args.rules.is_empty() || args.rules.contains(r))
             .filter(|r| !args.ignore_rules.contains(r))
             .collect(),
@@ -633,46 +684,111 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let results = parallel(pages.len(), jobs(args.jobs), |i| {
         layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
     });
-    let mut checked = results.into_iter().collect::<Result<Vec<_>>>()?;
-    layout::resolve_widths(&mut checked, &viewports);
+    let checked = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let output = Output {
+        baseline: args.baseline.as_deref(),
+        write_baseline: args.write_baseline.as_deref(),
+        json: args.json,
+    };
+    output.report(checked, &viewports, start)
+}
 
-    if let Some(path) = &args.write_baseline {
-        Baseline::of(&checked).write(path)?;
-    }
-    let fixed = match &args.baseline {
-        Some(path) => Baseline::read(path)?.apply(&mut checked),
-        None => Vec::new(),
-    };
-    let report = LayoutReport {
-        viewports: viewports.iter().map(Size::to_string).collect(),
-        pages: checked,
-        fixed,
-    };
-    for page in &report.pages {
-        for w in &page.warnings {
-            eprintln!("warning: {}: {w}", page.page);
+struct Output<'a> {
+    baseline: Option<&'a Path>,
+    write_baseline: Option<&'a Path>,
+    json: bool,
+}
+
+impl Output<'_> {
+    fn report(
+        &self,
+        mut checked: Vec<layout::PageLayout>,
+        viewports: &[Size],
+        start: Instant,
+    ) -> Result<bool> {
+        layout::resolve_widths(&mut checked, viewports);
+        if let Some(path) = self.write_baseline {
+            Baseline::of(&checked).write(path)?;
         }
+        let fixed = match self.baseline {
+            Some(path) => Baseline::read(path)?.apply(&mut checked),
+            None => Vec::new(),
+        };
+        let report = LayoutReport {
+            viewports: viewports.iter().map(Size::to_string).collect(),
+            pages: checked,
+            fixed,
+        };
+        for page in &report.pages {
+            for w in &page.warnings {
+                eprintln!("warning: {}: {w}", page.page);
+            }
+        }
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report.to_text());
+        }
+        let errors = report.count(Severity::Error);
+        let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
+        let layouts: usize = report.pages.iter().map(|p| p.layouts).sum();
+        eprintln!(
+            "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
+            report.pages.len(),
+            viewports.len(),
+            errors,
+            report.count(Severity::Warning),
+            report.count(Severity::Uncertain),
+            report.count(Severity::Unverified),
+            skipped,
+            report.fixed.len(),
+            layouts,
+            start.elapsed()
+        );
+        Ok(self.write_baseline.is_none() && errors > 0)
     }
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{}", report.to_text());
+}
+
+fn run_a11y(args: A11yArgs) -> Result<bool> {
+    if args.list_rules {
+        list_rules(true);
+        return Ok(false);
     }
-    let errors = report.count(Severity::Error);
-    let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
-    let layouts: usize = report.pages.iter().map(|p| p.layouts).sum();
-    eprintln!(
-        "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
-        report.pages.len(),
-        viewports.len(),
-        errors,
-        report.count(Severity::Warning),
-        report.count(Severity::Uncertain),
-        report.count(Severity::Unverified),
-        skipped,
-        report.fixed.len(),
-        layouts,
-        start.elapsed()
+    let start = Instant::now();
+    let site = args.site.as_deref().expect("clap requires the site");
+    let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
+    let viewports = default_viewports(&args.viewports, args.device);
+    let mut options = layout::Options::new(
+        Rule::ALL
+            .into_iter()
+            .filter(|r| r.is_a11y())
+            .filter(|r| args.rules.is_empty() || args.rules.contains(r))
+            .filter(|r| !args.ignore_rules.contains(r))
+            .collect(),
     );
-    Ok(args.write_baseline.is_none() && errors > 0)
+    options.device = args.device;
+    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+        cssdiff::a11y::check_page(&source, &pages[i], &viewports, &options)
+    });
+    let checked = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let output = Output {
+        baseline: args.baseline.as_deref(),
+        write_baseline: args.write_baseline.as_deref(),
+        json: args.json,
+    };
+    output.report(checked, &viewports, start)
+}
+
+fn default_viewports(given: &[Size], device: Device) -> Vec<Size> {
+    if !given.is_empty() {
+        return given.to_vec();
+    }
+    let sizes: &[(u32, u32)] = match device {
+        Device::Mobile => &[(390, 844), (844, 390)],
+        Device::Desktop => &[(375, 812), (768, 1024), (1440, 900)],
+    };
+    sizes
+        .iter()
+        .map(|&(width, height)| Size { width, height })
+        .collect()
 }
