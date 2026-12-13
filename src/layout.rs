@@ -411,7 +411,7 @@ impl std::str::FromStr for Theme {
     }
 }
 
-/// A change that users make to a page, under which it must not lose content.
+/// A change that users or content make to a page, under which it must not lose content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, clap::ValueEnum)]
 pub enum Stress {
     /// WCAG 1.4.12 spacing: line height 1.5, letter spacing 0.12em, word
@@ -420,15 +420,50 @@ pub enum Stress {
     /// Every font size doubled, pixel sizes included (WCAG 1.4.4)
     #[value(name = "text-200")]
     Text200,
+    /// Short texts (titles, labels, buttons, cells) lengthened to 100 characters
+    Long,
+    /// Pseudo-localised: accented, bracketed and expanded as translations grow
+    Pseudo,
+    /// Japanese text with no spaces (needs a CJK font)
+    Cjk,
+    /// Every number grown to ten digits
+    Numbers,
+    /// Pictures without their source, as when artwork is missing
+    NoMedia,
+    /// Repeated content (lists, rows of cards, toolbars) emptied
+    None,
+    /// Repeated content cut to one item
+    One,
+    /// Repeated content grown to 20 items
+    Many,
 }
 
 impl Stress {
-    pub const ALL: [Stress; 2] = [Stress::TextSpacing, Stress::Text200];
+    pub const ALL: [Stress; 10] = [
+        Stress::TextSpacing,
+        Stress::Text200,
+        Stress::Long,
+        Stress::Pseudo,
+        Stress::Cjk,
+        Stress::Numbers,
+        Stress::NoMedia,
+        Stress::None,
+        Stress::One,
+        Stress::Many,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Stress::TextSpacing => "text-spacing",
             Stress::Text200 => "text-200",
+            Stress::Long => "long",
+            Stress::Pseudo => "pseudo",
+            Stress::Cjk => "cjk",
+            Stress::Numbers => "numbers",
+            Stress::NoMedia => "no-media",
+            Stress::None => "none",
+            Stress::One => "one",
+            Stress::Many => "many",
         }
     }
 
@@ -436,6 +471,34 @@ impl Stress {
         match self {
             Stress::TextSpacing => "https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html",
             Stress::Text200 => "https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html",
+            Stress::Pseudo => "https://www.w3.org/International/articles/article-text-size.en",
+            Stress::Cjk => "https://www.w3.org/TR/jlreq/",
+            Stress::Long
+            | Stress::Numbers
+            | Stress::NoMedia
+            | Stress::None
+            | Stress::One
+            | Stress::Many => "https://www.w3.org/WAI/WCAG22/Understanding/reflow.html",
+        }
+    }
+
+    /// Changes the document itself, so it runs on its own copy of the page.
+    fn rewrites_content(self) -> bool {
+        !matches!(self, Stress::TextSpacing | Stress::Text200)
+    }
+
+    fn apply(self, page: &mut Page) {
+        use crate::content;
+        match self {
+            Stress::Long => content::rewrite_text(page, content::long),
+            Stress::Pseudo => content::rewrite_text(page, content::pseudo),
+            Stress::Cjk => content::rewrite_text(page, content::cjk),
+            Stress::Numbers => content::rewrite_text(page, content::numbers),
+            Stress::NoMedia => content::remove_media(page),
+            Stress::None => content::set_count(page, content::Count::None),
+            Stress::One => content::set_count(page, content::Count::One),
+            Stress::Many => content::set_count(page, content::Count::Many),
+            Stress::TextSpacing | Stress::Text200 => {}
         }
     }
 }
@@ -573,6 +636,7 @@ pub fn check_page(
     let mut layouts = 0;
     let mut labels: HashMap<String, String> = HashMap::new();
     let mut padding: Option<[checks::Padding; 2]> = None;
+    let mut losses: Vec<BTreeSet<(Rule, String, String)>> = Vec::new();
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
         layouts += 1;
@@ -653,6 +717,7 @@ pub fn check_page(
             .collect();
         hits.extend(base.into_iter().map(|h| (index, None, h)));
         labels.extend(page.names().values().cloned());
+        losses.push(loss.clone());
 
         let pass =
             |page: &Page, check: bool, name: &str, hits: &mut Vec<(usize, Option<String>, Hit)>| {
@@ -740,10 +805,10 @@ pub fn check_page(
             }
             revert_theme(&mut page, theme, previous);
         }
-        for &stress in &options.stress {
+        for &stress in options.stress.iter().filter(|s| !s.rewrites_content()) {
             let sheet = match stress {
-                Stress::TextSpacing => page.add_ua_sheet(TEXT_SPACING),
                 Stress::Text200 => scale_text(&mut page, &sizes, 2.0),
+                _ => page.add_ua_sheet(TEXT_SPACING),
             };
             page.restyle();
             layouts += 1;
@@ -772,6 +837,29 @@ pub fn check_page(
                 }
             }
             page.remove_ua_sheet(&sheet);
+        }
+    }
+    for &stress in options.stress.iter().filter(|s| s.rewrites_content()) {
+        let mut copy = Page::load_as(source, relative, fonts, options.device)?;
+        stress.apply(&mut copy);
+        for (index, &size) in viewports.iter().enumerate() {
+            copy.resolve_at(size);
+            layouts += 1;
+            if stress == Stress::Cjk
+                && lines::blocks(&copy)
+                    .iter()
+                    .any(|b| b.has_no_font() || b.missing_glyphs)
+            {
+                warnings.push(
+                    "--stress cjk: the fonts loaded have no CJK glyphs, so its lines are not Chrome's; pass --font-dir with a CJK font"
+                        .into(),
+                );
+            }
+            for h in lost_content(&copy, size, options) {
+                if !losses[index].contains(&(h.rule, h.key.clone(), h.subject.clone())) {
+                    hits.push((index, Some(stress.name().to_string()), h));
+                }
+            }
         }
     }
     if css.contains(":lang(") {
@@ -908,6 +996,25 @@ fn revert_theme(page: &mut Page, theme: &Theme, previous: Option<String>) {
         Theme::Dark => page.set_dark(false),
         Theme::Attr { attr, .. } => page.set_root_attr(attr, previous.as_deref()),
     }
+}
+
+fn lost_content(page: &Page, size: Size, options: &Options) -> Vec<Hit> {
+    let blocks = lines::blocks(page);
+    let all: Vec<&Block> = blocks.iter().filter(|b| !b.has_no_font()).collect();
+    let mut model = geometry::Model::new(page, size, &all);
+    let mut found = Vec::new();
+    for block in &all {
+        if let Some(view) = model.view(block) {
+            found.extend(block_hits(page, block, &view, options));
+        }
+    }
+    model.keep_blocks(|_| true);
+    found.extend(geometry::hits(page, &model, options));
+    if options.on(Rule::Overflow) {
+        found.extend(viewport_overflow(page, size));
+    }
+    found.retain(|h| h.rule.loses_content());
+    found
 }
 
 /// `(rule, path, subject, severity, condition)`

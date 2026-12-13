@@ -204,6 +204,28 @@ python3 -I bench/names-check.py bench/work/chrome-names.json bench/work/a11y.jso
 | cctui documentation (29 pages) | 0 | 0 | 0 |
 | generated (`bench/budget.py`, 30 pages) | 0 | 0 | 0 |
 
+### Accessibility tree
+
+`chrome-names.mjs` with `all` dumps the name Chrome gives every node of its accessibility tree; `bench/tree-check.py` compares them with `cssdiff a11y --tree --json`.
+
+```sh
+node bench/chrome-names.mjs bench/a11y "" 800x600 bench/work/chrome-all.json all
+cargo run --release -- a11y --tree --json -v 800x600 bench/a11y > bench/work/tree.json
+python3 -I bench/tree-check.py bench/work/chrome-all.json bench/work/tree.json
+```
+
+| Site | Same name | Different |
+|---|---|---|
+| `bench/a11y/names.html` | 68 | 0 |
+| cctui documentation, 1440x900 | 3,554 | 188 |
+
+The 188 are where Chrome departs from the specifications cssdiff follows:
+
+- 163 table rows: WAI-ARIA 1.2 names a `row` from its content; Chrome leaves it unnamed.
+- 11 figures: HTML-AAM names a `figure` by its `figcaption`; Chrome does not.
+- 12 links holding a `<video aria-label>`: accname 1.2 adds the label to the link's name; Chrome skips it.
+- 2 headings with `text-transform: uppercase`: Chrome names them in capitals.
+
 ### Speed of the focus and accessibility checks
 
 The same documentation copy, median of 5 runs:
@@ -214,3 +236,6 @@ The same documentation copy, median of 5 runs:
 | `layout -j 1` | 0.75 s | 0.74 s |
 | `a11y` | 0.07 s | 0.38 s |
 | `a11y -j 1` | 0.31 s | 0.30 s |
+| `layout --stress long,pseudo,numbers,no-media,none,one,many` (870 layouts) | 0.88 s | 5.19 s |
+| `a11y --tree` | 0.07 s | 0.38 s |
+| `cssdiff --a11y` (both versions, 249 properties) | 0.38 s | 2.66 s |

@@ -77,6 +77,10 @@ struct Cli {
     /// Also compare where text wraps: line count and break positions
     #[arg(long)]
     lines: bool,
+    /// Also compare the accessibility tree: each element's role, accessible
+    /// name and states
+    #[arg(long)]
+    a11y: bool,
     /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
     /// fonts are missing (repeatable)
     #[arg(long = "font-dir")]
@@ -136,6 +140,10 @@ struct A11yArgs {
     /// Print every rule, its severity and the document it implements, and exit
     #[arg(long)]
     list_rules: bool,
+    /// Print the accessibility tree instead: role, accessible name and states
+    /// of every element a screen reader lists
+    #[arg(long, conflicts_with_all = ["baseline", "write_baseline"])]
+    tree: bool,
     /// Ignore the findings recorded in this file; report the ones that are gone
     #[arg(long, conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
@@ -443,6 +451,7 @@ fn run(cli: Cli) -> Result<bool> {
         mode: cli.mode,
         states: &states,
         lines: cli.lines,
+        a11y: cli.a11y,
     };
     let results = parallel(plan.pairs.len(), jobs(cli.jobs), |i| {
         let (b, a) = &plan.pairs[i];
@@ -758,6 +767,9 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
     let site = args.site.as_deref().expect("clap requires the site");
     let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
     let viewports = default_viewports(&args.viewports, args.device);
+    if args.tree {
+        return print_trees(&source, &pages, &viewports, &args);
+    }
     let mut options = layout::Options::new(
         Rule::ALL
             .into_iter()
@@ -777,6 +789,62 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
         json: args.json,
     };
     output.report(checked, &viewports, start)
+}
+
+#[derive(serde::Serialize)]
+struct PageTree {
+    page: String,
+    viewport: String,
+    nodes: Vec<cssdiff::a11y::AxNode>,
+}
+
+fn print_trees(
+    source: &cssdiff::page::Source,
+    pages: &[PathBuf],
+    viewports: &[Size],
+    args: &A11yArgs,
+) -> Result<bool> {
+    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+        let mut page = cssdiff::page::Page::load_as(source, &pages[i], None, args.device)?;
+        let mut out = Vec::new();
+        for &size in viewports {
+            page.resolve_at(size);
+            out.push(PageTree {
+                page: pages[i].display().to_string(),
+                viewport: size.to_string(),
+                nodes: cssdiff::a11y::tree(&page),
+            });
+        }
+        anyhow::Ok(out)
+    });
+    let trees: Vec<PageTree> = results
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&trees)?);
+        return Ok(false);
+    }
+    for t in &trees {
+        println!("{} ({})", t.page, t.viewport);
+        for n in &t.nodes {
+            let states = if n.states.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", n.states.join(", "))
+            };
+            println!(
+                "{}{} {:?}{}",
+                "  ".repeat(n.depth + 1),
+                n.role,
+                n.name,
+                states
+            );
+        }
+    }
+    Ok(false)
 }
 
 fn default_viewports(given: &[Size], device: Device) -> Vec<Size> {

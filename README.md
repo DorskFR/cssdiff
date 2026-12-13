@@ -194,9 +194,15 @@ settings/index.html
 | `--state hover,focus,active` | contrast with the state forced on every element; `hover,focus` by default, `none` to skip | WCAG 1.4.3 |
 | `--stress text-spacing` | lost content (`overflow`, `overlap`, `clipped`) with line height 1.5, letter spacing 0.12em, word spacing 0.16em and 2em after paragraphs, as user-agent `!important` | [WCAG 1.4.12](https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html) |
 | `--stress text-200` | lost content with every font size doubled, fixed pixel sizes included | [WCAG 1.4.4](https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html) |
+| `--stress long` | lost content with short texts (titles, labels, buttons, cells) lengthened to 100 characters | |
+| `--stress pseudo` | lost content with text pseudo-localised: accented, bracketed and grown by the translation ratios IBM measured (up to 10 characters: ×3, 11–20: ×2, … over 70: ×1.3) | [W3C i18n](https://www.w3.org/International/articles/article-text-size.en), [Android pseudolocales](https://developer.android.com/guide/topics/resources/pseudolocales) |
+| `--stress cjk` | lost content with Japanese text and no spaces, half as many characters; needs a CJK font (`--font-dir`), warns otherwise | |
+| `--stress numbers` | lost content with every number grown to `9,876,543,210` | |
+| `--stress no-media` | lost content with pictures missing their source (`src`, `srcset`, `poster`) | |
+| `--stress none`, `one`, `many` | lost content with repeated content (list items, table rows, adjacent siblings sharing a tag and class) emptied, cut to one, or grown to 20 | |
 | `--device mobile` | the page as a touch phone sees it: `pointer: coarse`, `hover: none`; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
 
-A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
+Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
 
 Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` two more, and each theme, extra state and stress one more. The 29-page cctui documentation site at three viewports takes 0.3 s with the defaults and 0.6 s with a dark theme and both stresses ([docs/benchmark.md](docs/benchmark.md#accessibility-conditions)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
 
@@ -242,6 +248,32 @@ names.html
 | `landmarks` | no `main` landmark, or several | warning | WCAG ARIA11 |
 | `tabindex` | a positive `tabindex` | warning | WCAG F44 |
 | `reading-order` | a flex or grid container whose `order`, `*-reverse` or grid placement shows its content in another order than the DOM, which screen readers and the Tab key follow. Not always wrong: check it reads in order | unverified | WCAG C27 |
+
+`--tree` prints the accessibility tree instead, as a screen reader lists it: each element with a role, its accessible name and its states, generic containers flattened away.
+
+```console
+$ cssdiff a11y --tree -v 800x600 bench/a11y/
+names.html (800x600)
+  main ""
+    button ""
+    …
+    iframe "Frame"
+    progressbar ""
+    meter ""
+    group ""
+      button "" (collapsed)
+```
+
+`cssdiff --a11y before/ after/` compares the trees of two versions with the computed styles, element by element: a role, name or state that changed is reported like a property, so a lost label or a heading turned into a `div` shows up next to a lost border colour.
+
+```console
+$ cssdiff --a11y -p color before/ after/
+index.html
+  html > body > main > button.icon
+    a11y name: Close → (none)  (all viewports)
+  html > body > main > input#c
+    a11y states: not checked → checked  (all viewports)
+```
 
 It takes `--rule`, `--ignore-rule`, `--list-rules`, `--device`, `--viewport`, `--baseline` and `--json` like `layout`, and runs in 0.07 s on the 29-page cctui documentation. Names agree with Chrome's accessibility tree: [docs/benchmark.md](docs/benchmark.md#accessible-names).
 

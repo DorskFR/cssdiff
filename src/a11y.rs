@@ -506,6 +506,10 @@ impl<'p> Tree<'p> {
             if c.is_element() && !labelledby && self.excluded(child) {
                 continue;
             }
+            if tag(c) == "br" {
+                push(" ", false);
+                continue;
+            }
             let block = c.is_element()
                 && self
                     .page
@@ -1085,4 +1089,131 @@ pub(crate) fn aria_hidden(page: &Page, id: NodeId) -> bool {
         current = node.parent;
     }
     false
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AxNode {
+    pub path: String,
+    pub element: String,
+    pub role: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    pub depth: usize,
+}
+
+impl Tree<'_> {
+    fn states(&self, node: &Node, role: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let a = |name: &str| attr(node, name);
+        if role == "heading" {
+            let level = a("aria-level")
+                .map(str::to_string)
+                .or_else(|| tag(node).strip_prefix('h').map(str::to_string));
+            if let Some(level) = level {
+                out.push(format!("level {level}"));
+            }
+        }
+        let checked = a("aria-checked").map(str::to_string).or_else(|| {
+            (tag(node) == "input").then(|| {
+                if a("checked").is_some() {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string()
+            })
+        });
+        if matches!(
+            role,
+            "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio"
+        ) && let Some(c) = checked
+        {
+            out.push(if c == "true" {
+                "checked".into()
+            } else {
+                "not checked".into()
+            });
+        }
+        if let Some(e) = a("aria-expanded") {
+            out.push(if e == "true" { "expanded" } else { "collapsed" }.into());
+        } else if tag(node) == "summary"
+            && let Some(details) = node.parent.and_then(|p| self.node(p))
+        {
+            out.push(
+                if attr(details, "open").is_some() {
+                    "expanded"
+                } else {
+                    "collapsed"
+                }
+                .into(),
+            );
+        }
+        for (attribute, state) in [
+            ("aria-selected", "selected"),
+            ("aria-pressed", "pressed"),
+            ("aria-required", "required"),
+            ("aria-invalid", "invalid"),
+        ] {
+            if a(attribute) == Some("true") {
+                out.push(state.into());
+            }
+        }
+        if let Some(c) = a("aria-current").filter(|c| *c != "false") {
+            out.push(format!("current {c}"));
+        }
+        let native_disabled = matches!(tag(node), "button" | "input" | "select" | "textarea")
+            && a("disabled").is_some();
+        if native_disabled || a("aria-disabled") == Some("true") {
+            out.push("disabled".into());
+        }
+        if matches!(tag(node), "input" | "select" | "textarea") && a("required").is_some() {
+            out.push("required".into());
+        }
+        out.dedup();
+        out
+    }
+}
+
+/// The accessibility tree in document order: elements with a role or a name,
+/// generic containers flattened away.
+pub fn tree(page: &Page) -> Vec<AxNode> {
+    let tree = Tree::new(page);
+    let names = page.names();
+    let mut out = Vec::new();
+    walk_tree(&tree, names, page.doc.root_node().id, 0, &mut out);
+    out
+}
+
+fn walk_tree(
+    tree: &Tree,
+    names: &HashMap<NodeId, (String, String)>,
+    id: NodeId,
+    depth: usize,
+    out: &mut Vec<AxNode>,
+) {
+    let Some(node) = tree.node(id) else { return };
+    let mut depth = depth;
+    if node.is_element() {
+        if tag(node) == "head" || tree.excluded(id) {
+            return;
+        }
+        let role = tree
+            .role(id)
+            .filter(|r| !matches!(r.as_str(), "none" | "presentation" | "generic"));
+        if let (Some(role), Some((path, element))) = (role, names.get(&id)) {
+            out.push(AxNode {
+                path: path.clone(),
+                element: element.clone(),
+                name: tree.name(id),
+                states: tree.states(node, &role),
+                role,
+                depth,
+            });
+            depth += 1;
+        }
+    }
+    for &child in node.children.iter() {
+        walk_tree(tree, names, child, depth, out);
+    }
 }

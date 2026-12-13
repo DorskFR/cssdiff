@@ -1,7 +1,9 @@
 // Elements whose role needs a name and that Chrome's accessibility tree names
 // with nothing, keyed by cssdiff's structural path: {page: {path: role}}.
 //
-// usage: node chrome-names.mjs <site-dir> <base> <width>x<height> <out.json>
+// With `all`, every node Chrome exposes instead: {page: {path: [role, name]}}.
+//
+// usage: node chrome-names.mjs <site-dir> <base> <width>x<height> <out.json> [all]
 import { createServer } from "node:http";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
@@ -9,7 +11,8 @@ import { extname, join, relative } from "node:path";
 import { homedir } from "node:os";
 import { chromium } from "playwright-core";
 
-const [site, base, sizeArg, out] = process.argv.slice(2);
+const [site, base, sizeArg, out, mode] = process.argv.slice(2);
+const all = mode === "all";
 const [width, height] = sizeArg.split("x").map(Number);
 const NAMED = new Set([
   "button", "checkbox", "combobox", "link", "listbox", "menuitem", "menuitemcheckbox",
@@ -77,14 +80,16 @@ for (const file of await htmlFiles(site)) {
   const unnamed = {};
   for (const n of nodes) {
     const role = n.role?.value;
-    if (n.ignored || !NAMED.has(role) || (n.name?.value ?? "").trim() || !n.backendDOMNodeId) continue;
+    const name = (n.name?.value ?? "").trim();
+    if (n.ignored || !n.backendDOMNodeId) continue;
+    if (!all && (!NAMED.has(role) || name)) continue;
     const { object } = await cdp.send("DOM.resolveNode", { backendNodeId: n.backendDOMNodeId });
     const { result: r } = await cdp.send("Runtime.callFunctionOn", {
       objectId: object.objectId,
       functionDeclaration: pathOf.toString(),
       returnByValue: true,
     });
-    if (r.value) unnamed[r.value] = role;
+    if (r.value) unnamed[r.value] = all ? [role, name] : role;
   }
   result[file] = unnamed;
 }

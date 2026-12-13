@@ -70,6 +70,7 @@ pub struct Options<'a> {
     pub states: &'a [State],
     /// Also compare where text wraps.
     pub lines: bool,
+    pub a11y: bool,
 }
 
 pub fn diff_page(
@@ -84,6 +85,7 @@ pub fn diff_page(
         mode,
         states,
         lines,
+        a11y,
     } = *options;
     let mut before = Page::load(sources.before, before_rel, sources.fonts)?;
     let mut after = Page::load(sources.after, after_rel, sources.fonts)?;
@@ -229,6 +231,60 @@ pub fn diff_page(
                     after: after_value,
                     viewport: viewport.clone(),
                 });
+            }
+        }
+        if a11y && !forced {
+            let order: HashMap<&str, usize> = before_entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.key.as_str(), i))
+                .collect();
+            let labels: HashMap<&str, &str> = after_entries
+                .iter()
+                .map(|e| (e.key.as_str(), e.label.as_str()))
+                .collect();
+            let tree = |page: &Page| -> HashMap<String, [String; 3]> {
+                crate::a11y::tree(page)
+                    .into_iter()
+                    .map(|n| (n.path, [n.role, n.name, n.states.join(", ")]))
+                    .collect()
+            };
+            let (bt, at) = (tree(&before), tree(&after));
+            let none = || {
+                [
+                    String::from("(not announced)"),
+                    String::new(),
+                    String::new(),
+                ]
+            };
+            let mut paths: Vec<&String> = bt.keys().chain(at.keys()).collect();
+            paths.sort();
+            paths.dedup();
+            for path in paths {
+                let (Some(&position), Some(&label)) =
+                    (order.get(path.as_str()), labels.get(path.as_str()))
+                else {
+                    continue;
+                };
+                let (b, a) = (
+                    bt.get(path).cloned().unwrap_or_else(none),
+                    at.get(path).cloned().unwrap_or_else(none),
+                );
+                for (i, property) in ["a11y role", "a11y name", "a11y states"].iter().enumerate() {
+                    if b[i] != a[i]
+                        && !(i > 0 && (b[0] == "(not announced)" || a[0] == "(not announced)"))
+                    {
+                        out.changes.push(Change {
+                            element: label.to_string(),
+                            path: path.clone(),
+                            order: position,
+                            property: property.to_string(),
+                            before: b[i].clone(),
+                            after: a[i].clone(),
+                            viewport: viewport.clone(),
+                        });
+                    }
+                }
             }
         }
         for a in &after_entries {

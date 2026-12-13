@@ -18,7 +18,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `src/layout.rs` | `cssdiff layout` text rules, width ranges and baseline |
 | `src/geometry.rs` | `cssdiff layout` box rules: every element's box, visibility and clipping at one width |
 | `src/checks.rs` | `cssdiff layout` accessibility rules: contrast, sticky space, focus visibility and obscuring, input zoom, zoom blocking, hover-only content |
-| `src/a11y.rs` | `cssdiff a11y`: roles, accessible names (accname 1.2, HTML-AAM), ARIA validity, page structure, reading order |
+| `src/a11y.rs` | `cssdiff a11y`: roles, accessible names (accname 1.2, HTML-AAM), states, the tree, ARIA validity, page structure, reading order |
+| `src/content.rs` | Content stresses: long, pseudo-localised, CJK and numeric text, missing media, 0/1/20 repeated items |
 | `src/emulate.rs` | CSS rewrites for what Blitz cannot evaluate: touch media features, `:focus-visible`, `:focus-within` |
 | `src/tokens.rs` | `cssdiff tokens`: value census, near-duplicates, scale resolved through a probe page |
 | `src/net.rs` | Serves `file://` URLs from the site directory, strips `--base` |
