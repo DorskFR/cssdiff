@@ -84,12 +84,15 @@ struct Element {
     /// Has a background, border or shadow: its edges are seen.
     panel: bool,
     visible: bool,
+    /// Not `visibility: hidden` or transparent.
+    painted: bool,
     /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
     layered: bool,
     in_table: bool,
     inline: bool,
     content_clip: Option<Rect>,
-    /// Where `overflow: hidden | clip` boxes cut the content, and the innermost of them.
+    /// Where `overflow: hidden | clip`, `clip` and `clip-path` cut the content,
+    /// and the innermost box doing it.
     hard_clip: Option<(Rect, usize)>,
     parent: Option<usize>,
     padding: [f32; 4],
@@ -117,10 +120,16 @@ fn related(a: &str, b: &str) -> bool {
     within(a, b) || within(b, a)
 }
 
-struct Model<'a> {
+pub(crate) struct Model<'a> {
     elements: Vec<Element>,
     index: HashMap<NodeId, usize>,
     blocks: Vec<(&'a Block, usize)>,
+}
+
+/// Where a block's text can be seen.
+pub(crate) struct View {
+    /// Right edge of the innermost `overflow: hidden | clip` box: text past it is cut.
+    pub cut: Option<f32>,
 }
 
 const TARGET_ROLES: [&str; 9] = [
@@ -142,6 +151,81 @@ fn is_target(page: &Page, id: NodeId, tag: &str) -> bool {
         "input" => attr(local_name!("type")).is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
         _ => attr(local_name!("role")).is_some_and(|r| TARGET_ROLES.contains(&r)),
     }
+}
+
+const FAR: f32 = 1.0e7;
+
+fn narrow(clip: Option<(Rect, usize)>, cut: Rect) -> Rect {
+    match clip {
+        Some((c, _)) => c.intersect(&cut).unwrap_or_default(),
+        None => cut,
+    }
+}
+
+/// What `clip` (on positioned boxes) and `clip-path` leave of the border box.
+/// Shapes other than `inset()` are taken as the whole box.
+fn clip_region(styles: &ComputedValues, rect: Rect) -> Option<Rect> {
+    let mut region: Option<Rect> = None;
+    let mut cut = |r: Rect| {
+        region = Some(match region {
+            Some(c) => c.intersect(&r).unwrap_or_default(),
+            None => r,
+        });
+    };
+    if matches!(
+        styles.clone_position(),
+        Position::Absolute | Position::Fixed
+    ) {
+        let clip = value(styles, LonghandId::Clip);
+        if let Some(args) = clip.strip_prefix("rect(").and_then(|r| r.strip_suffix(')')) {
+            let sides: Vec<Option<f32>> = args
+                .split([',', ' '])
+                .filter(|a| !a.is_empty())
+                .map(|a| a.strip_suffix("px").and_then(|n| n.parse().ok()))
+                .collect();
+            if let [top, right, bottom, left] = sides[..] {
+                let (x, y) = (rect.x + left.unwrap_or(0.0), rect.y + top.unwrap_or(0.0));
+                cut(Rect {
+                    x,
+                    y,
+                    width: (rect.x + right.unwrap_or(rect.width) - x).max(0.0),
+                    height: (rect.y + bottom.unwrap_or(rect.height) - y).max(0.0),
+                });
+            }
+        }
+    }
+    let path = value(styles, LonghandId::ClipPath);
+    if path != "none" {
+        cut(inset(&path, rect).unwrap_or(rect));
+    }
+    region
+}
+
+fn inset(path: &str, rect: Rect) -> Option<Rect> {
+    let args = path.strip_prefix("inset(")?.strip_suffix(')')?;
+    let args = args.split(" round ").next()?;
+    let lengths: Vec<&str> = args.split_whitespace().collect();
+    let resolve = |v: &str, base: f32| -> Option<f32> {
+        match v.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().ok().map(|p| p / 100.0 * base),
+            None => v.strip_suffix("px").unwrap_or(v).parse().ok(),
+        }
+    };
+    let [top, right, bottom, left] = match lengths[..] {
+        [a] => [a, a, a, a],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    };
+    let (top, bottom) = (resolve(top, rect.height)?, resolve(bottom, rect.height)?);
+    let (left, right) = (resolve(left, rect.width)?, resolve(right, rect.width)?);
+    Some(Rect {
+        x: rect.x + left,
+        y: rect.y + top,
+        width: (rect.width - left - right).max(0.0),
+        height: (rect.height - top - bottom).max(0.0),
+    })
 }
 
 fn has_panel(styles: &ComputedValues) -> bool {
@@ -175,7 +259,7 @@ struct Inherited {
 }
 
 impl<'a> Model<'a> {
-    fn new(page: &Page, size: Size, blocks: &'a [&'a Block]) -> Model<'a> {
+    pub(crate) fn new(page: &Page, size: Size, blocks: &[&'a Block]) -> Model<'a> {
         let names = page.names();
         let mut model = Model {
             elements: Vec::new(),
@@ -239,7 +323,12 @@ impl<'a> Model<'a> {
                     styles.clone_position(),
                     Position::Absolute | Position::Fixed
                 );
-            let shown = state.clip.map_or(Some(rect), |c| rect.intersect(&c));
+            let own_clip = clip_region(&styles, rect);
+            let clip = match (state.clip, own_clip) {
+                (Some(a), Some(b)) => Some(a.intersect(&b).unwrap_or_default()),
+                (a, b) => a.or(b),
+            };
+            let shown = clip.map_or(Some(rect), |c| rect.intersect(&c));
             let visible = styles.clone_visibility() == Visibility::Visible
                 && !transparent
                 && rect.width >= 1.0
@@ -259,7 +348,7 @@ impl<'a> Model<'a> {
                 Kind::Other
             };
             let index = self.elements.len();
-            let mut content_clip = state.clip;
+            let mut content_clip = clip;
             let mut hard_clip = state.hard_clip;
             let (ox, oy) = (styles.clone_overflow_x(), styles.clone_overflow_y());
             if (ox != Overflow::Visible || oy != Overflow::Visible)
@@ -277,12 +366,18 @@ impl<'a> Model<'a> {
                 });
                 let hard = |o| matches!(o, Overflow::Hidden | Overflow::Clip);
                 if hard(ox) || hard(oy) {
-                    let cut = match hard_clip {
-                        Some((c, _)) => c.intersect(&padding_box).unwrap_or_default(),
-                        None => padding_box,
-                    };
-                    hard_clip = Some((cut, index));
+                    let mut cut = padding_box;
+                    if !hard(ox) {
+                        (cut.x, cut.width) = (-FAR, 2.0 * FAR);
+                    }
+                    if !hard(oy) {
+                        (cut.y, cut.height) = (-FAR, 2.0 * FAR);
+                    }
+                    hard_clip = Some((narrow(hard_clip, cut), index));
                 }
+            }
+            if let Some(c) = own_clip {
+                hard_clip = Some((narrow(hard_clip, c), index));
             }
             self.elements.push(Element {
                 node: id,
@@ -292,6 +387,7 @@ impl<'a> Model<'a> {
                 kind,
                 panel: has_panel(&styles),
                 visible,
+                painted: styles.clone_visibility() == Visibility::Visible && !transparent,
                 layered,
                 in_table: state.in_table,
                 inline: node.inline_fragment_boxes().is_some(),
@@ -323,6 +419,48 @@ impl<'a> Model<'a> {
 
     fn element(&self, i: usize) -> &Element {
         &self.elements[i]
+    }
+
+    /// `None` when none of the block's text can be seen: it is invisible, cut
+    /// away by a clip, or pushed left of or above the page.
+    pub(crate) fn view(&self, block: &Block) -> Option<View> {
+        let &(_, i) = self.blocks.iter().find(|(b, _)| b.node == block.node)?;
+        let e = self.element(i);
+        if !e.painted {
+            return None;
+        }
+        // Scrolling reaches everything right of and below the page's origin.
+        let page = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: FAR,
+            height: FAR,
+        };
+        let area = match e.hard_clip {
+            Some((c, _)) => c.intersect(&page)?,
+            None => page,
+        };
+        let inked: Vec<Rect> = block
+            .lines
+            .iter()
+            .filter(|l| l.ink.width > 0.5)
+            .map(|l| l.ink)
+            .collect();
+        let seen = inked.is_empty()
+            || inked.iter().any(|ink| {
+                ink.intersect(&area)
+                    .is_some_and(|r| r.width > 1.0 && r.height > 1.0)
+            });
+        seen.then(|| View {
+            cut: e
+                .hard_clip
+                .map(|(c, _)| c.right())
+                .filter(|&r| r < FAR / 2.0),
+        })
+    }
+
+    pub(crate) fn keep_blocks(&mut self, keep: impl Fn(&Block) -> bool) {
+        self.blocks.retain(|(b, _)| keep(b));
     }
 
     /// Blocks drawn in the flow, with the element that holds them.
@@ -376,24 +514,23 @@ impl Hits<'_> {
     }
 }
 
-pub(crate) fn hits(page: &Page, size: Size, blocks: &[&Block], options: &Options) -> Vec<Hit> {
+pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
     if !options.rules.iter().any(|r| r.is_geometric()) {
         return Vec::new();
     }
-    let model = Model::new(page, size, blocks);
     let mut hits = Hits {
         options,
         out: Vec::new(),
     };
-    overlap(&model, &mut hits);
-    clipped(page, &model, &mut hits);
-    tap_targets(page, &model, &mut hits);
-    rows(&model, &mut hits);
-    near_align(page, &model, &mut hits);
-    uneven_gaps(page, &model, &mut hits);
-    asym_padding(&model, &mut hits);
-    group_spacing(&model, &mut hits);
-    line_length(page, &model, &mut hits);
+    overlap(model, &mut hits);
+    clipped(page, model, &mut hits);
+    tap_targets(page, model, &mut hits);
+    rows(model, &mut hits);
+    near_align(page, model, &mut hits);
+    uneven_gaps(page, model, &mut hits);
+    asym_padding(model, &mut hits);
+    group_spacing(model, &mut hits);
+    line_length(page, model, &mut hits);
     hits.out
 }
 

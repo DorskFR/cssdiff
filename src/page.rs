@@ -89,9 +89,9 @@ pub enum Source {
     },
 }
 
-/// Chrome's `box-sizing` for form controls, which Blitz leaves `content-box`.
-static FORM_CONTROLS: std::sync::LazyLock<UserAgentStylesheet> =
-    std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("form-controls.css")));
+/// Chrome's user-agent rules where Blitz's differ.
+static CHROME_UA: std::sync::LazyLock<UserAgentStylesheet> =
+    std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("chrome.css")));
 
 pub struct Page {
     pub doc: BaseDocument,
@@ -192,7 +192,7 @@ impl Page {
             base_url: Some(base_url),
             net_provider: Some(provider),
             font_ctx: fonts.cloned(),
-            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), FORM_CONTROLS.clone()],
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), CHROME_UA.clone()],
             ..Default::default()
         };
         let mut doc =
@@ -217,6 +217,7 @@ impl Page {
             ColorScheme::Light,
         ));
         self.doc.resolve(0.0);
+        self.names = std::sync::OnceLock::new();
         let mut fetched = self.fetched.lock().unwrap();
         self.warnings.append(&mut fetched.stylesheet_warnings);
         self.font_warnings.append(&mut fetched.font_warnings);
@@ -274,9 +275,11 @@ impl Page {
             });
         }
         self.doc.resolve(0.0);
+        self.names = std::sync::OnceLock::new();
     }
 
-    /// `(key, label)` of every entry: the tree does not change once loaded.
+    /// `(key, label)` of every entry. Pseudo-elements come and go with the
+    /// viewport, so restyling clears it.
     pub fn names(&self) -> &HashMap<NodeId, (String, String)> {
         self.names.get_or_init(|| {
             self.entries()

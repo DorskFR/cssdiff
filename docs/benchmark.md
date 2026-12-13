@@ -92,6 +92,7 @@ The 36 disagreements:
 |---|---|
 | Chrome's default Linux font hinting | Glyph advances are rounded to whole pixels: a 22.4 px heading line is 576 px in Chrome, 588.7 px with `--font-render-hinting=none`, 589.1 px in cssdiff, which positions glyphs fractionally. With default hinting, agreement is 94.6% |
 | Form controls' `box-sizing` | Blitz's user-agent stylesheet leaves buttons `content-box`, Chrome's makes them `border-box`. cssdiff adds Chrome's form-control `box-sizing` rules; before it did (v0.4.0), 193 button blocks disagreed and overall agreement was 97.6% |
+| `<picture>` | Blitz's user-agent stylesheet makes `<picture>` `display: contents`, so its `<img>` becomes a flex or grid item even when the `<picture>` is `position: absolute`; Chrome's leaves it inline. cssdiff restores Chrome's rule. Not on this corpus: in a flex hero, the heading broke into 4 lines instead of Chrome's 2 |
 | `:lang()` selectors | Blitz never matches them; cssdiff rewrites `:lang(x)` to a match on the inherited `lang`. Without it, `word-break: keep-all` set through `:lang(ko)` is lost and Korean agreement drops to 72.8% |
 
 ### Speed
