@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 
 use blitz_dom::{BaseDocument, Node, NodeId};
-use parley::{BreakReason, PositionedLayoutItem};
+use parley::{BreakReason, InlineBoxKind, PositionedLayoutItem};
 use serde::Serialize;
+
+use style::computed_values::text_wrap_mode::T as TextWrapMode;
+use style::properties::ComputedValues;
 
 use crate::geometry::Rect;
 use crate::page::Page;
@@ -48,6 +51,9 @@ pub struct Block {
     pub content_width: f32,
     pub text: String,
     pub lines: Vec<Line>,
+    /// Why the engine's breaks differ from Chrome's here.
+    #[serde(skip)]
+    pub unemulated: Option<&'static str>,
 }
 
 impl Block {
@@ -70,6 +76,9 @@ pub fn blocks(page: &Page) -> Vec<Block> {
             Some(children) => children.to_vec(),
             None => node.children.to_vec(),
         };
+        if node.element_data().is_some_and(|d| &*d.name.local == "svg") {
+            continue;
+        }
         stack.extend(children.iter().rev());
         if let Some(block) = block(doc, node, names) {
             out.push(block);
@@ -99,10 +108,17 @@ fn block(
         origin.1 + box_.border.top + box_.padding.top,
     );
 
+    let wraps = |s: &ComputedValues| s.clone_text_wrap_mode() == TextWrapMode::Wrap;
+    let styles = node.primary_styles();
+    let block_wraps = styles.as_ref().is_none_or(|s| wraps(s));
+    drop(styles);
+    let mut unemulated = None;
+
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
     for line in layout.layout.lines() {
         let metrics = line.metrics();
+        let indent = metrics.indent;
         let advance = metrics.advance - metrics.hanging_advance;
         let mut owners = Vec::new();
         let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -124,6 +140,19 @@ fn block(
                         }
                     }
                 }
+                // Parley takes an inline box's wrap mode from the text before
+                // it, so a `nowrap` inline around the box breaks next to it.
+                PositionedLayoutItem::InlineBox(b) if b.kind == InlineBoxKind::InFlow => {
+                    let parent = doc
+                        .get_node(NodeId::from_u64(b.id))
+                        .and_then(|n| n.parent)
+                        .filter(|&p| p != node.id)
+                        .and_then(|p| doc.get_node(p))
+                        .and_then(|p| p.primary_styles());
+                    if block_wraps && parent.is_some_and(|s| !wraps(&s)) {
+                        unemulated = Some("white-space: nowrap around an inline box");
+                    }
+                }
                 PositionedLayoutItem::InlineBox(_) => {}
             }
         }
@@ -135,9 +164,11 @@ fn block(
         lines.push(Line {
             text: layout.text.get(line.text_range()).unwrap_or("").to_string(),
             advance,
-            slack: content_width - advance,
+            slack: content_width - indent - advance,
             hanging: metrics.hanging_advance,
-            pull_margin: previous_full_advance.map(|full| content_width - full - first_segment),
+            pull_margin: previous_full_advance.map(|(full, previous_indent)| {
+                content_width - previous_indent - full - first_segment
+            }),
             break_reason: match line.break_reason() {
                 BreakReason::None => Break::None,
                 BreakReason::Regular => Break::Regular,
@@ -153,7 +184,7 @@ fn block(
             },
             baseline: origin.1 + metrics.baseline,
         });
-        previous_full_advance = Some(metrics.advance);
+        previous_full_advance = Some((metrics.advance, indent));
     }
     Some(Block {
         node: node.id,
@@ -162,6 +193,7 @@ fn block(
         content_width,
         text: layout.text.clone(),
         lines,
+        unemulated,
     })
 }
 

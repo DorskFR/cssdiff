@@ -1162,3 +1162,351 @@ fn long_lines_are_reported() {
         )]
     );
 }
+
+const KO: &str = "NotoSansKR-Subset.otf";
+const KOREAN: &str = "한국어 문장은 띄어쓰기를 기준으로 줄을 바꿔야 자연스럽게 읽힙니다";
+
+// Chrome breaks these paragraphs the same way: 기준으|로 and 읽힙니|다, and
+// with keep-all 읽힙니다 alone on the last line.
+#[test]
+fn korean_break_between_syllables_is_mid_word() {
+    let css = format!(
+        "@font-face {{ font-family: Ko; src: url('fonts/{KO}'); }} p {{ font-family: Ko; width: 230px; }}"
+    );
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                &css,
+                &format!(
+                    "<p id=a lang=ko>{KOREAN}</p><p id=b lang=ko style='word-break:keep-all'>{KOREAN}</p>"
+                ),
+            ),
+        )],
+        &[TTF, KO],
+    );
+    let run = layout(site.path(), &["-v", "400x800"]);
+    assert_eq!(
+        rules(&run),
+        vec![
+            ("error".into(), "mid-word".into(), "기준으로".into()),
+            ("error".into(), "mid-word".into(), "읽힙니다".into()),
+            ("warning".into(), "orphan".into(), "읽힙니다".into()),
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn text_clipped_away_is_not_checked() {
+    let word = "Supercalifragilisticexpialidocious";
+    assert_eq!(
+        check_rule(
+            "overflow",
+            &[
+                (
+                    "drawer.html",
+                    "",
+                    &format!(
+                        "<nav style='max-height:0;overflow:hidden'><p style='width:100px'>{word}</p></nav>"
+                    )
+                ),
+                (
+                    "visible.html",
+                    "",
+                    &format!(
+                        "<nav style='overflow:hidden'><p id=v style='width:100px'>{word} ok</p></nav>"
+                    )
+                ),
+            ],
+        ),
+        vec![found(
+            "visible.html",
+            "error",
+            "html > body > nav > p#v",
+            word
+        )]
+    );
+}
+
+#[test]
+fn text_hidden_by_clip_or_clip_path_is_not_checked() {
+    let sr = "position:absolute;width:1px;height:1px;white-space:nowrap";
+    assert_eq!(
+        check_rule(
+            "overflow",
+            &[
+                (
+                    "clip.html",
+                    "",
+                    &format!(
+                        "<p><span style='{sr};clip:rect(0,0,0,0)'>Screen reader text</span></p>"
+                    )
+                ),
+                (
+                    "clip-path.html",
+                    "",
+                    &format!(
+                        "<p><span style='{sr};clip-path:inset(50%)'>Screen reader text</span></p>"
+                    )
+                ),
+                (
+                    "unclipped.html",
+                    "",
+                    &format!("<p><span id=s style='{sr}'>Screen reader text</span></p>")
+                ),
+            ],
+        ),
+        vec![found(
+            "unclipped.html",
+            "error",
+            "html > body > p > span#s",
+            "Screen reader text"
+        )]
+    );
+}
+
+#[test]
+fn text_indent_moves_the_text() {
+    let link = "display:block;width:24px;height:24px";
+    assert_eq!(
+        check_rule(
+            "overflow",
+            &[
+                (
+                    "negative.html",
+                    "",
+                    &format!("<a href=# style='{link};text-indent:-9999px'>Follow us</a>")
+                ),
+                (
+                    "percentage.html",
+                    "",
+                    &format!(
+                        "<a href=# style='{link};overflow:hidden;white-space:nowrap;text-indent:100%'>Follow us</a>"
+                    )
+                ),
+                (
+                    "paragraph.html",
+                    "",
+                    "<p style='width:200px;text-indent:2em'>An indented paragraph that wraps onto lines.</p>"
+                ),
+                (
+                    "pushed.html",
+                    "",
+                    "<p id=p style='width:100px;white-space:nowrap;text-indent:60px'>Words here</p>"
+                ),
+            ],
+        ),
+        vec![found(
+            "pushed.html",
+            "error",
+            "html > body > p#p",
+            "Words here"
+        )]
+    );
+    let hidden = format!(
+        "<a href=# style='{link};overflow:hidden;white-space:nowrap;text-indent:100%'>Follow us</a>"
+    );
+    assert_eq!(
+        check_rule("clipped", &[("hidden.html", "", &hidden)]),
+        vec![]
+    );
+}
+
+#[test]
+fn text_cut_by_its_box_is_clipped_not_overflow() {
+    let title = "A title far too long for its box";
+    let run = |rule| {
+        check_rule(
+            rule,
+            &[
+                (
+                    "ellipsis.html",
+                    "",
+                    &format!(
+                        "<div style='width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>{title}</div>"
+                    ),
+                ),
+                (
+                    "cut.html",
+                    "",
+                    &format!(
+                        "<div id=c style='width:120px;overflow:hidden;white-space:nowrap'>{title}</div>"
+                    ),
+                ),
+            ],
+        )
+    };
+    assert_eq!(run("overflow"), vec![]);
+    assert_eq!(
+        run("clipped"),
+        vec![found(
+            "cut.html",
+            "error",
+            "html > body > div#c",
+            "cut off by html > body > div#c"
+        )]
+    );
+}
+
+#[test]
+fn pseudo_elements_keep_their_name_whatever_width_ran_before() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                "@media (max-width:600px){ p::before{content:'Supercalifragilisticexpialidocious';display:block;width:100px} }",
+                "<p>Short</p>",
+            ),
+        )],
+        &[TTF],
+    );
+    let narrow_only = layout(site.path(), &["-v", "400x800", "--rule", "overflow"]);
+    let wide_first = layout(
+        site.path(),
+        &["-v", "1280x800,400x800", "--rule", "overflow"],
+    );
+    let elements = |run: &Run| {
+        findings(run)
+            .into_iter()
+            .map(|(_, _, element, ..)| element)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(elements(&narrow_only), vec!["html > body > p::before"]);
+    assert_eq!(elements(&wide_first), elements(&narrow_only));
+}
+
+fn skipped(run: &Run) -> Vec<(String, String)> {
+    run.report["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["skipped"].as_array().unwrap().clone())
+        .map(|s| {
+            (
+                s["element"].as_str().unwrap().to_string(),
+                s["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn breaks_the_engine_gets_wrong_are_skipped() {
+    let icon = "<svg width=16 height=16></svg>";
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                ".c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden} input{field-sizing:content}",
+                &format!(
+                    "<p id=n>Read the <span style='white-space:nowrap'>{icon} changelog</span></p>\
+                     <p id=s>Text <span style='position:absolute;white-space:nowrap'>{icon} label</span></p>\
+                     <p id=f>Send <input value=1>, then confirm</p>\
+                     <div id=c class=c>A summary clamped to two lines</div>"
+                ),
+            ),
+        )],
+        &[TTF],
+    );
+    let run = layout(site.path(), &["-v", "400x800"]);
+    assert_eq!(
+        skipped(&run),
+        vec![
+            ("html > body > div#c.c".into(), "line-clamp".into()),
+            (
+                "html > body > p#n".into(),
+                "white-space: nowrap around an inline box".into()
+            ),
+            (
+                "html > body > p#f[3]".into(),
+                "field-sizing: content".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn control_wrap_is_about_the_control_s_own_text() {
+    let long = "A question long enough to wrap in this box";
+    assert_eq!(
+        check_rule(
+            "control-wrap",
+            &[
+                (
+                    "full-width.html",
+                    "button{font:inherit}",
+                    &format!(
+                        "<div style='width:200px'><button style='width:100%'>{long}</button></div>"
+                    )
+                ),
+                (
+                    "help-text.html",
+                    "",
+                    &format!(
+                        "<label style='display:block;width:200px'>Email<span style='display:block;width:150px'>{long}</span><input></label>"
+                    )
+                ),
+                (
+                    "icons.html",
+                    "button{font:inherit}",
+                    "<button style='width:20px'><svg width=16 height=16></svg> <svg width=16 height=16></svg></button>"
+                ),
+                (
+                    "narrow.html",
+                    "button{font:inherit}",
+                    &format!(
+                        "<div style='width:300px'><button id=b style='width:200px'>{long}</button></div>"
+                    )
+                ),
+            ],
+        ),
+        vec![found(
+            "narrow.html",
+            "error",
+            "html > body > div > button#b",
+            long
+        )]
+    );
+}
+
+// Chrome: an absolutely positioned <picture> is not a flex item, and
+// "A hero heading that | should fill the width" at 390px.
+#[test]
+fn picture_is_inline_like_in_chrome() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                "",
+                "<section style='display:flex;position:relative'><picture style='position:absolute;inset:0'><img style='width:100%;height:100%' alt=''></picture><div style='padding:16px'><p id=t style='margin:0;font-size:28px'>A hero heading that should fill the width</p></div></section>",
+            ),
+        )],
+        &[TTF],
+    );
+    assert_eq!(
+        lines_of(site.path(), "index.html", 390),
+        vec![
+            ("A hero heading that ".into(), Break::Regular),
+            ("should fill the width".into(), Break::None),
+        ]
+    );
+}
+
+#[test]
+fn svg_text_is_not_reported_as_fontless() {
+    let site = Site::new(
+        &[(
+            "index.html",
+            &page(
+                "",
+                "<p>Chart</p><svg width=200 height=50><text x=0 y=20>Label</text></svg>",
+            ),
+        )],
+        &[TTF],
+    );
+    let run = layout(site.path(), &["-v", "400x800"]);
+    assert_eq!(run.code, 0);
+    assert!(!run.stderr.contains("no font"), "{}", run.stderr);
+}

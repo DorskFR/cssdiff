@@ -8,9 +8,10 @@ use parley::FontContext;
 use serde::{Deserialize, Serialize};
 use style::properties::{LonghandId, PropertyDeclarationId};
 
+use crate::geometry::{self, View};
+use crate::lang;
 use crate::lines::{self, Block, Break};
 use crate::page::{Page, Size, Source};
-use crate::{geometry, lang};
 
 #[derive(
     Debug,
@@ -230,13 +231,21 @@ pub fn check_page(
         page.resolve_at(size);
         let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
         let blocks = lines::blocks(&page);
-        let mut checked: Vec<&Block> = Vec::new();
+        let all: Vec<&Block> = blocks.iter().collect();
+        let mut model = geometry::Model::new(&page, size, &all);
+        let mut checked: Vec<NodeId> = Vec::new();
         for block in &blocks {
             if block.has_no_font() {
                 fontless.insert(font_family(&page, block.node));
                 continue;
             }
-            if let Some(reason) = inherited(&page, block.node, unemulated) {
+            let Some(view) = model.view(block) else {
+                continue;
+            };
+            if let Some(reason) = block
+                .unemulated
+                .or_else(|| inherited(&page, block.node, unemulated))
+            {
                 skipped.entry(block.key.clone()).or_insert(Skipped {
                     element: block.label.clone(),
                     path: block.key.clone(),
@@ -244,12 +253,13 @@ pub fn check_page(
                 });
                 continue;
             }
-            for hit in block_hits(&page, block, options) {
+            for hit in block_hits(&page, block, &view, options) {
                 hits.push((index, hit));
             }
-            checked.push(block);
+            checked.push(block.node);
         }
-        for hit in geometry::hits(&page, size, &checked, options) {
+        model.keep_blocks(|b| checked.contains(&b.node));
+        for hit in geometry::hits(&page, &model, options) {
             hits.push((index, hit));
         }
         if options.rules.contains(&Rule::Overflow) {
@@ -357,7 +367,7 @@ pub fn resolve_widths(pages: &mut [PageLayout], viewports: &[Size]) {
     }
 }
 
-fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
+fn block_hits(page: &Page, block: &Block, view: &View, options: &Options) -> Vec<Hit> {
     let mut out = Vec::new();
     let lines = &block.lines;
     let doc = &page.doc;
@@ -389,10 +399,11 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
         if line.text.trim().is_empty() {
             continue;
         }
-        if line.slack < -0.5 {
+        let cut = view.cut.is_some_and(|right| line.ink.right() > right + 0.5);
+        if line.slack < -0.5 && !cut {
             hit(Rule::Overflow, normalize(&line.text), Some(line.slack));
         }
-        if line.break_reason == Break::Emergency
+        if splits_word(line, lines.get(i + 1))
             && let Some(next) = lines.get(i + 1)
         {
             let word = word_at(&block.text, offset).to_string();
@@ -417,7 +428,10 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
         }
     }
 
-    if lines.len() >= 2 && chosen(lines.len() - 1) {
+    if lines.len() >= 2
+        && chosen(lines.len() - 1)
+        && !splits_word(&lines[lines.len() - 2], lines.last())
+    {
         let last = &lines[lines.len() - 1];
         let word = last.text.trim();
         if word.chars().any(char::is_alphanumeric)
@@ -457,7 +471,8 @@ fn block_hits(page: &Page, block: &Block, options: &Options) -> Vec<Hit> {
         }
     }
 
-    if lines.len() >= 2 && is_control(page, block.node) {
+    let text_lines = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+    if text_lines >= 2 && is_control(page, block.node) && !fills_its_line(page, block.node) {
         let full: f32 = lines.iter().map(|l| l.advance + l.hanging).sum::<f32>()
             - lines.last().map_or(0.0, |l| l.hanging);
         hit(
@@ -534,28 +549,68 @@ fn is_tag(page: &Page, node: NodeId, tag: &str) -> bool {
         .is_some_and(|d| &*d.name.local == tag)
 }
 
+/// The block is the control's own text, not a block nested inside it.
 fn is_control(page: &Page, node: NodeId) -> bool {
-    let mut current = Some(node);
-    for _ in 0..4 {
-        let Some(node) = current.and_then(|id| page.doc.get_node(id)) else {
-            return false;
-        };
-        if let Some(data) = node.element_data()
-            && node.is_element()
-        {
-            if matches!(&*data.name.local, "button" | "summary" | "label") {
-                return true;
-            }
-            if node
-                .attr(blitz_dom::local_name!("role"))
-                .is_some_and(|r| r == "button" || r == "tab")
-            {
-                return true;
-            }
-        }
-        current = node.layout_parent.get().or(node.parent);
+    let Some(mut node) = page.doc.get_node(node) else {
+        return false;
+    };
+    if node.is_anonymous()
+        && let Some(parent) = node
+            .layout_parent
+            .get()
+            .or(node.parent)
+            .and_then(|id| page.doc.get_node(id))
+    {
+        node = parent;
     }
-    false
+    node.is_element()
+        && (node
+            .element_data()
+            .is_some_and(|d| matches!(&*d.name.local, "button" | "summary" | "label"))
+            || node
+                .attr(blitz_dom::local_name!("role"))
+                .is_some_and(|r| r == "button" || r == "tab"))
+}
+
+/// A control as wide as its container, like an accordion header: its text
+/// can only wrap.
+fn fills_its_line(page: &Page, node: NodeId) -> bool {
+    let doc = &page.doc;
+    let Some(mut node) = doc.get_node(node) else {
+        return false;
+    };
+    if node.is_anonymous()
+        && let Some(parent) = node.layout_parent.get().and_then(|id| doc.get_node(id))
+    {
+        node = parent;
+    }
+    let Some(parent) = node
+        .layout_parent
+        .get()
+        .or(node.parent)
+        .and_then(|id| doc.get_node(id))
+    else {
+        return false;
+    };
+    let p = parent.final_layout();
+    let room = p.size.width - p.padding.left - p.padding.right - p.border.left - p.border.right;
+    node.final_layout().size.width >= room - 0.5
+}
+
+/// A break inside a word: forced for want of room, or between two Hangul
+/// syllables (Korean without `word-break: keep-all`).
+fn splits_word(line: &lines::Line, next: Option<&lines::Line>) -> bool {
+    let Some(next) = next else {
+        return false;
+    };
+    line.break_reason == Break::Emergency
+        || (line.break_reason == Break::Regular
+            && line.text.chars().next_back().is_some_and(is_hangul)
+            && next.text.chars().next().is_some_and(is_hangul))
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{ac00}'..='\u{d7a3}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}')
 }
 
 fn is_closing_punct(c: char) -> bool {
@@ -663,10 +718,36 @@ pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text-wrap: balance|pretty` and `hyphens: auto` change where lines break
-/// but are not implemented by the layout engine. Stylo drops them when
-/// parsing, so they are found in the stylesheet sources.
+/// Properties that change where lines break but that the layout engine does
+/// not implement. Stylo drops them when parsing, so they are found in the
+/// stylesheet sources.
 fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
+    let mut out = marked_nodes(page);
+    let controls: Vec<NodeId> = out
+        .iter()
+        .filter(|(_, r)| **r == FIELD_SIZING)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in controls {
+        let mut current = page
+            .doc
+            .get_node(id)
+            .and_then(|n| n.layout_parent.get().or(n.parent));
+        while let Some(node) = current.and_then(|id| page.doc.get_node(id)) {
+            if node
+                .element_data()
+                .is_some_and(|d| d.inline_layout_data.is_some())
+            {
+                out.entry(node.id).or_insert(FIELD_SIZING);
+                break;
+            }
+            current = node.layout_parent.get().or(node.parent);
+        }
+    }
+    out
+}
+
+fn marked_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
     let mut out = HashMap::new();
     for (css, inline) in page.css_sources() {
         if let Some(node) = inline {
@@ -689,7 +770,10 @@ fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
     out
 }
 
-/// Both properties inherit.
+const FIELD_SIZING: &str = "field-sizing: content";
+
+/// The properties found by `unemulated_nodes` inherit, or (`field-sizing`)
+/// change the lines of the text around the control.
 fn inherited(
     page: &Page,
     node: NodeId,
@@ -714,6 +798,8 @@ fn unsupported((property, value): (String, String)) -> Option<&'static str> {
         }
         "text-wrap" | "text-wrap-style" if value.contains("balance") => Some("text-wrap: balance"),
         "text-wrap" | "text-wrap-style" if value.contains("pretty") => Some("text-wrap: pretty"),
+        "field-sizing" if value.contains("content") => Some(FIELD_SIZING),
+        "line-clamp" | "-webkit-line-clamp" if value != "none" => Some("line-clamp"),
         _ => None,
     }
 }

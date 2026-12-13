@@ -112,9 +112,9 @@ fr.html
 
 | Rule | Reports | Severity |
 |---|---|---|
-| `mid-word` | a word split across two lines | error |
-| `overflow` | a line wider than its box, or a box past the viewport's right edge | error |
-| `control-wrap` | a `button`, `summary`, `label`, `[role=button]` or `[role=tab]` whose text wraps | error |
+| `mid-word` | a word split across two lines, including a Korean word broken between two syllables (`word-break: keep-all` prevents it) | error |
+| `overflow` | a line wider than its box, or a box past the viewport's right edge; a line cut by an `overflow: hidden` box is left to `clipped` | error |
+| `control-wrap` | a `button`, `summary`, `label`, `[role=button]` or `[role=tab]` whose own text wraps; blocks nested inside it and controls as wide as their container are exempt | error |
 | `line-start-punct` | a line starting with closing punctuation (`! ? : ; » 。 」`…) | error |
 | `link-split` | a link whose text spans two lines | warning |
 | `orphan` | a last line holding one word of at most `--orphan-chars` (10) characters | warning |
@@ -150,7 +150,9 @@ Box rules skip table contents, whose boxes the layout engine places differently 
 
 Each finding lists the widths where it happens and its margin: how far the text overflowed, how far the pushed word was from fitting, by how much boxes overlap or differ. A finding that depends on text metrics and is within `--tolerance` (2 px) of not happening is `uncertain`: another engine's font rounding can decide either way. Only errors fail the run (exit `1`).
 
-Blocks styled with `text-wrap: balance`, `text-wrap: pretty` or `hyphens: auto` are listed as `skipped`: the layout engine does not implement them.
+Text nobody can see is not checked: cut away by an `overflow: hidden` box (a closed drawer), by `clip` or `clip-path` (visually hidden text), or moved left of the page by `text-indent`.
+
+Blocks whose line breaks the layout engine gets wrong are listed as `skipped`: `text-wrap: balance`, `text-wrap: pretty`, `hyphens: auto`, `line-clamp`, inputs with `field-sizing: content`, and a `white-space: nowrap` inline holding an icon or other inline box.
 
 To adopt it on a site with existing findings, record them and fail only on new ones:
 
@@ -245,7 +247,8 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - `:focus-visible` and `:focus-within` never match.
 - Values follow Firefox's engine; a feature Stylo lacks is invisible on both sides.
 - Layout never uses system fonts: text without a loaded `@font-face` font or `--font-dir` has no width, so `--mode used` sizes that depend on it differ from a browser.
-- `text-wrap: balance|pretty` and `hyphens: auto` are not implemented: `layout` skips those blocks.
+- `text-wrap: balance|pretty`, `hyphens: auto`, `line-clamp` and `field-sizing: content` are not implemented, and a `white-space: nowrap` inline breaks next to an inline box it holds: `layout` skips those blocks.
+- SVG `<text>` is not laid out: `layout` does not check it.
 - Chrome can start a line with `:` or `!` that follows a normal space; the layout engine never breaks there, so `line-start-punct` cannot see it. `fr-space` reports those spaces in French text.
 - `:lang()` matches like Chrome's for a single range (`:lang(ko)`). Lists and quoted ranges never match, as in Chrome, and `layout` warns about them.
 - Box positions follow the layout engine: table cells and rows, inline `<svg>` sized only by `viewBox`, and `select` elements left `inline-block` are placed or sized differently from Chrome. Box rules skip table contents.
