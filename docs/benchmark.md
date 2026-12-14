@@ -482,18 +482,18 @@ MEASURE=5 bench/budget.sh                                    # medians of 5 and 
 
 On the CI runners, `MEASURE=5` runs from the `measure-budget` label on a pull request or `gh workflow run ci.yml`. A limit is 1.5× the median of 5 on the CI runner, so a 2× slowdown of any command fails.
 
-Limits (seconds). The `x86_64` columns are provisional, from the local run above, until the CI medians replace them:
+Limits (seconds), 1.5× the CI medians of 0.12.0 (`measure-budget` run on the release pull request):
 
 | command | x86_64 gnu | aarch64 gnu | x86_64 musl | aarch64 musl | darwin arm64 |
 |---|---|---|---|---|---|
-| `layout` | 0.15 | | 0.80 | | |
-| `layout-conditions` (`--theme dark,night --state hover,focus,active --stress text-spacing,text-200`) | 0.40 | | 2.15 | | |
-| `layout-mobile` (the same with `--device mobile`) | 0.30 | | 1.45 | | |
-| `layout-content` (`--stress long,pseudo,numbers,no-media,none,one,many`) | 0.55 | | 3.50 | | |
-| `a11y` | 0.10 | | 0.30 | | |
-| `a11y-tree` | 0.10 | | 0.35 | | |
-| `diff` (`cssdiff --a11y --focus --hover`) | 0.55 | | 3.90 | | |
-| `sweep` (`-w 320..1440:8`, 141 widths) | 5.50 | | 32.15 | | |
-| `sweep-dark-hover-focus` (the same with `--theme dark --state hover,focus`) | 9.20 | | 53.25 | | |
+| `layout` | 0.20 | 0.20 | 0.45 | 0.85 | 0.25 |
+| `layout-conditions` (`--theme dark,night --state hover,focus,active --stress text-spacing,text-200`) | 0.60 | 0.70 | 1.35 | 2.50 | 0.65 |
+| `layout-mobile` (the same with `--device mobile`) | 0.40 | 0.45 | 1.05 | 1.85 | 0.50 |
+| `layout-content` (`--stress long,pseudo,numbers,no-media,none,one,many`) | 1.05 | 1.05 | 2.20 | 3.80 | 1.25 |
+| `a11y` | 0.10 | 0.10 | 0.25 | 0.45 | 0.15 |
+| `a11y-tree` | 0.10 | 0.10 | 0.30 | 0.45 | 0.15 |
+| `diff` (`cssdiff --a11y --focus --hover`) | 0.95 | 1.00 | 2.25 | 4.80 | 1.10 |
+| `sweep` (`-w 320..1440:8`, 141 widths) | 5.50 | 6.70 | 14.75 | 26.80 | 6.20 |
+| `sweep-dark-hover-focus` (the same with `--theme dark --state hover,focus`) | 9.40 | 11.20 | 24.60 | 49.15 | 11.35 |
 
 With limits taken from 0.10.0 the same way, the 0.11.0 glibc binary fails the sweep (4.05 s over 2.30 s) and the themed sweep (5.45 s over 3.00 s), the cost of judging focus one control at a time.

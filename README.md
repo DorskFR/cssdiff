@@ -31,7 +31,7 @@ chmod +x cssdiff
 | [Release](https://github.com/DorskFR/cssdiff/releases) binary | For |
 |---|---|
 | `cssdiff-x86_64-linux-gnu`, `cssdiff-aarch64-linux-gnu` | Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8, Amazon Linux 2023 and later). Pick this one. |
-| `cssdiff-x86_64-linux-musl`, `cssdiff-aarch64-linux-musl` | Alpine and other systems without glibc. Static, but 5 to 8 times slower on 10 threads: musl's allocator does not scale across threads. |
+| `cssdiff-x86_64-linux-musl`, `cssdiff-aarch64-linux-musl` | Alpine and other systems without glibc. Static, but slower: musl's allocator does not scale across threads (the 141-width sweep is 2.7 times slower on a CI runner, 5 to 8 times on 10 threads). |
 | `cssdiff-darwin-arm64` | macOS on Apple silicon |
 
 `cssdiff-linux-amd64` and `cssdiff-linux-arm64`, the names before 0.12.0, are still published as copies of the musl builds. `SHA256SUMS` lists every binary. Container image: `ghcr.io/dorskfr/cssdiff` (glibc, distroless). Timings per binary: [benchmark.md](docs/benchmark.md#release-binaries).
