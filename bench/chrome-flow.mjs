@@ -6,10 +6,12 @@
 //     text with or without an ellipsis (scrolled text is reachable, not cut).
 //   hits: each target's hit area, sampled with elementFromPoint, every other
 //     target taking no pointer events: scrolled and clipped parts take none.
-//   controls: each <button>'s and composite control's box, the composite it is
-//     a member of, the top of its first own text line and, up
-//     its ancestors, whether each box is positioned, its parent's only in-flow
-//     child, and laid out side by side by its parent (row flex, grid, inline-level).
+//   controls: each <button>'s and composite control's box (a composite without
+//     a background, border or shadow is the box around its buttons, inputs and
+//     selects), the composite it is a member of, the top of its first own text
+//     line and, up its ancestors, whether each box is positioned, its parent's
+//     only in-flow child, and laid out side by side by its parent (row flex,
+//     grid, inline-level).
 // Keys are cssdiff's structural paths (/html[1]/body[1]/...).
 //
 // Composites: cssdiff's default roles, plus <composite-selector> when given.
@@ -174,10 +176,29 @@ function probe([selector, composite]) {
       steps.push({ key: key(e), parent: key(p), positioned: positioned(e), wrapper: inFlowChildren(p) === 1, side: sideBySide(p, e) });
     return steps;
   };
+  const panel = (e) => {
+    const s = getComputedStyle(e);
+    const side = ["Top", "Right", "Bottom", "Left"];
+    return (
+      !/^rgba\(.*, 0\)$|^transparent$/.test(s.backgroundColor) ||
+      s.backgroundImage !== "none" ||
+      s.boxShadow !== "none" ||
+      side.some((d) => !["none", "hidden"].includes(s[`border${d}Style`]) && parseFloat(s[`border${d}Width`]) > 0)
+    );
+  };
+  const memberBox = (g) => {
+    const rs = [...g.querySelectorAll("button, input, select")]
+      .filter((m) => m.parentElement.closest(composite) === g)
+      .map((m) => m.getBoundingClientRect())
+      .filter((r) => r.width >= 1);
+    if (!rs.length) return null;
+    const [l, t] = [Math.min(...rs.map((r) => r.left)), Math.min(...rs.map((r) => r.top))];
+    return { left: l, top: t, width: Math.max(...rs.map((r) => r.right)) - l, height: Math.max(...rs.map((r) => r.bottom)) - t };
+  };
   const controls = {};
   for (const b of document.querySelectorAll(`button, ${composite}`)) {
-    const r = b.getBoundingClientRect();
-    if (r.width < 1) continue;
+    const r = b.matches(composite) && !panel(b) ? memberBox(b) : b.getBoundingClientRect();
+    if (!r || r.width < 1) continue;
     const first = ownText(b).map(({ r }) => r).sort((x, y) => x.top - y.top)[0];
     const group = b.parentElement?.closest(composite);
     controls[key(b)] = {

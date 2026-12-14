@@ -121,7 +121,7 @@ Text that `contrast` reports `unverified` (over an image, a gradient, positioned
 |---|---|---|
 | `selector` | required | Controls made of members, on top of `[role=radiogroup], [role=listbox], [role=toolbar], [role=tablist], [role=group]` |
 
-`row-mismatch` compares a composite control as one box with the controls beside it, and its members only with each other: a segmented control's 28 px segments are not compared with the 36 px button next to the control.
+`row-mismatch` compares a composite control as one box with the controls beside it, and its members only with each other: a segmented control's 28 px segments are not compared with the 36 px button next to the control. Without a background, border or shadow the composite's box is the box around its controls.
 
 ## Findings
 

@@ -181,6 +181,19 @@ fn a_composite_control_is_one_box_towards_its_neighbours() {
 }
 
 #[test]
+fn a_composite_without_a_box_of_its_own_is_the_box_of_its_controls() {
+    let row = "html > body > main > div.row[4]";
+    assert_eq!(
+        errors("composite-strip.html", "row-mismatch"),
+        [error(
+            "row-mismatch",
+            &format!("{row} > button#next.primary"),
+            &format!("height differs from {row} > div.set")
+        )]
+    );
+}
+
+#[test]
 fn a_selector_from_the_config_makes_a_composite() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");

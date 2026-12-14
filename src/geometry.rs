@@ -994,30 +994,49 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
         }
         None
     };
-    let controls: Vec<(usize, &Element, Option<usize>)> = model
+    let visible = |(_, e): &(usize, &Element)| e.visible && !e.in_table;
+    let mut members: HashMap<usize, Rect> = HashMap::new();
+    for (i, e) in model.elements.iter().enumerate().filter(visible) {
+        if let Some(g) = group(i).filter(|_| e.is_button_like()) {
+            members
+                .entry(g)
+                .and_modify(|r| *r = r.union(&e.rect))
+                .or_insert(e.rect);
+        }
+    }
+    let controls: Vec<(usize, &Element, Rect, Option<usize>)> = model
         .elements
         .iter()
         .enumerate()
-        .filter(|(i, e)| e.visible && !e.in_table && (e.is_button_like() || composites.contains(i)))
-        .map(|(i, e)| (i, e, group(i)))
+        .filter(visible)
+        .filter_map(|(i, e)| {
+            let rect = if !composites.contains(&i) {
+                e.is_button_like().then_some(e.rect)
+            } else if e.panel {
+                Some(e.rect)
+            } else {
+                members.get(&i).copied()
+            }?;
+            Some((i, e, rect, group(i)))
+        })
         .collect();
-    for &(ai, a, ag) in &controls {
+    for &(ai, a, ar, ag) in &controls {
         let neighbour = controls
             .iter()
-            .filter(|(bi, b, bg)| {
-                let gap = b.rect.x - a.rect.right();
-                let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
+            .filter(|(bi, b, br, bg)| {
+                let gap = br.x - ar.right();
+                let shared = ar.bottom().min(br.bottom()) - ar.y.max(br.y);
                 (-0.5..=32.0).contains(&gap)
-                    && shared >= 0.5 * a.rect.height.min(b.rect.height)
+                    && shared >= 0.5 * ar.height.min(br.height)
                     && ag == *bg
                     && !related(&a.key, &b.key)
                     && one_line(page, model, &children, ai, *bi)
             })
-            .min_by(|x, y| x.1.rect.x.total_cmp(&y.1.rect.x));
-        let Some(&(bi, b, _)) = neighbour else {
+            .min_by(|x, y| x.2.x.total_cmp(&y.2.x));
+        let Some(&(bi, b, br, _)) = neighbour else {
             continue;
         };
-        let height = (a.rect.height - b.rect.height).abs();
+        let height = (ar.height - br.height).abs();
         if height >= 1.0 {
             hits.push(
                 Rule::RowMismatch,

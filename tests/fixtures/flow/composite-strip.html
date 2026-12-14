@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button, input { font: inherit; color: inherit; }
+.row { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.grow { flex: 1; min-width: 0; }
+.scroll { overflow-x: auto; }
+.set { display: flex; gap: 4px; }
+.set button { flex: none; height: 32px; padding: 0 10px; border: 1px solid #888; border-radius: 6px; background: #eee; }
+.primary { height: 40px; padding: 0 16px; border: 0; border-radius: 6px; background: #135; color: #fff; }
+.ghost { width: 40px; height: 40px; border: 0; background: none; }
+.pill { height: 40px; width: 200px; padding: 0 16px; border: 1px solid #888; border-radius: 20px; }
+</style></head><body><main>
+<div class="row"><div class="grow"><div class="set" role="radiogroup" aria-label="Kind"><button role="radio" aria-checked="true">All</button><button role="radio" aria-checked="false">Music</button></div></div><button class="primary">Search</button></div>
+<div class="row"><div class="grow scroll"><div class="set" role="radiogroup" aria-label="Source"><button role="radio" aria-checked="true">All</button><button role="radio" aria-checked="false">Downloads and imports</button><button role="radio" aria-checked="false">Archive of vinyl rips</button><button role="radio" aria-checked="false">Collection of pressings</button><button role="radio" aria-checked="false">Everything else</button></div></div><button class="ghost" aria-label="More">…</button></div>
+<div class="row"><div class="grow"><div class="set" role="radiogroup" aria-label="Status"><button role="radio" aria-checked="true">All</button><button role="radio" aria-checked="false">Failed</button></div></div><input class="pill" type="search" aria-label="Search"></div>
+<div class="row"><div class="set" role="radiogroup" aria-label="Size"><button role="radio" aria-checked="true">Small</button><button role="radio" aria-checked="false">Large</button></div><button id="next" class="primary">Apply</button></div>
+</main></body></html>
