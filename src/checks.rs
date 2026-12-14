@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use blitz_dom::{NodeId, local_name};
 use style::computed_values::position::T as Position;
-use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::properties::{
+    ComputedValues, LonghandId, PropertyDeclarationId, PropertyId, style_structs,
+};
 use style::values::computed::Image;
 
 use crate::geometry::Model;
@@ -824,10 +826,6 @@ const PAINTED: [LonghandId; 17] = [
     LonghandId::Transform,
 ];
 
-fn painted(styles: &ComputedValues) -> Vec<String> {
-    PAINTED.iter().map(|p| value(styles, *p)).collect()
-}
-
 fn same(a: &Option<ServoArc<ComputedValues>>, b: &Option<ServoArc<ComputedValues>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
@@ -836,21 +834,208 @@ fn same(a: &Option<ServoArc<ComputedValues>>, b: &Option<ServoArc<ComputedValues
     }
 }
 
-/// The style structs holding every `PAINTED` property are equal.
-fn looks_same(a: &ComputedValues, b: &ComputedValues) -> bool {
-    fn eq<T: PartialEq>(a: &T, b: &T) -> bool {
-        std::ptr::eq(a, b) || a == b
+/// `(struct, field)` of every field that differs in the style structs a focus
+/// style can repaint. The patterns name every field, so a Stylo upgrade that
+/// adds one does not build until it is listed.
+fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    macro_rules! diff {
+        ($get:ident, $name:literal, $S:ident { $($f:ident),* $(,)? }) => {{
+            let (x, y) = (a.$get(), b.$get());
+            if !std::ptr::eq(x, y) && x != y {
+                let style_structs::$S { $($f),* } = x;
+                $(if *$f != y.$f {
+                    out.push(($name, stringify!($f)));
+                })*
+            }
+        }};
     }
-    eq(a.get_outline(), b.get_outline())
-        && eq(a.get_background(), b.get_background())
-        && eq(a.get_border(), b.get_border())
-        && eq(a.get_effects(), b.get_effects())
-        && eq(a.get_inherited_text(), b.get_inherited_text())
-        && eq(a.get_text(), b.get_text())
-        && eq(a.get_box(), b.get_box())
+    diff!(
+        get_outline,
+        "the outline style struct",
+        Outline {
+            outline_color,
+            outline_offset,
+            outline_style,
+            outline_width,
+        }
+    );
+    diff!(
+        get_background,
+        "the background style struct",
+        Background {
+            background_color,
+            background_image,
+            background_position_x,
+            background_position_y,
+            background_repeat,
+            background_size,
+            background_attachment,
+            background_clip,
+            background_origin,
+            background_blend_mode,
+        }
+    );
+    diff!(
+        get_border,
+        "the border style struct",
+        Border {
+            border_image_outset,
+            border_image_repeat,
+            border_image_slice,
+            border_image_source,
+            border_image_width,
+            border_top_color,
+            border_right_color,
+            border_bottom_color,
+            border_left_color,
+            border_top_style,
+            border_right_style,
+            border_bottom_style,
+            border_left_style,
+            border_top_width,
+            border_right_width,
+            border_bottom_width,
+            border_left_width,
+            border_top_left_radius,
+            border_top_right_radius,
+            border_bottom_right_radius,
+            border_bottom_left_radius,
+            corner_top_left_shape,
+            corner_top_right_shape,
+            corner_bottom_right_shape,
+            corner_bottom_left_shape,
+            box_decoration_break,
+        }
+    );
+    diff!(
+        get_effects,
+        "the effects style struct",
+        Effects {
+            backdrop_filter,
+            box_shadow,
+            clip,
+            filter,
+            opacity,
+            mix_blend_mode,
+        }
+    );
+    diff!(
+        get_inherited_text,
+        "the inherited text style struct",
+        InheritedText {
+            color,
+            letter_spacing,
+            overflow_wrap,
+            text_align,
+            text_align_last,
+            text_indent,
+            text_justify,
+            text_shadow,
+            text_transform,
+            word_break,
+            word_spacing,
+            forced_color_adjust,
+            line_break,
+            tab_size,
+            text_underline_offset,
+            text_underline_position,
+            text_rendering,
+            _webkit_text_security,
+            text_wrap_mode,
+            white_space_collapse,
+        }
+    );
+    diff!(
+        get_text,
+        "the text style struct",
+        Text {
+            text_overflow,
+            text_decoration_line,
+            text_decoration_color,
+            text_decoration_inset,
+            text_decoration_thickness,
+            unicode_bidi,
+            text_decoration_style,
+        }
+    );
+    diff!(
+        get_box,
+        "the box style struct",
+        Box {
+            _moz_default_appearance,
+            alignment_baseline,
+            appearance,
+            baseline_shift,
+            baseline_source,
+            clear,
+            contain,
+            container_name,
+            container_type,
+            display,
+            float,
+            offset_path,
+            overflow_x,
+            overflow_y,
+            overscroll_behavior_x,
+            overscroll_behavior_y,
+            perspective,
+            perspective_origin,
+            position,
+            rotate,
+            scale,
+            touch_action,
+            transform,
+            transform_origin,
+            transform_style,
+            translate,
+            will_change,
+            zoom,
+            _servo_top_layer,
+            scroll_behavior,
+            isolation,
+            backface_visibility,
+            original_display,
+        }
+    );
+    out
 }
 
-/// The painted properties of one element (or its `::before`/`::after`) that differ.
+fn longhand(field: &str) -> Option<LonghandId> {
+    PropertyId::parse_enabled_for_all_content(&field.replace('_', "-"))
+        .ok()?
+        .longhand_id()
+}
+
+/// The longhands of `a` and `b` that differ, `PAINTED` ones compared as
+/// resolved values. A difference no longhand explains is named by its struct.
+fn longhands_differing(b: &ComputedValues, a: &ComputedValues) -> Vec<&'static str> {
+    let fields = differing(b, a);
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<&'static str> = PAINTED
+        .iter()
+        .filter(|p| value(b, **p) != value(a, **p))
+        .map(|p| p.name())
+        .collect();
+    for &(_, field) in &fields {
+        if let Some(id) = longhand(field)
+            && !PAINTED.contains(&id)
+            && value(b, id) != value(a, id)
+        {
+            names.push(id.name());
+        }
+    }
+    if names.is_empty() {
+        let mut structs: Vec<&'static str> = fields.iter().map(|f| f.0).collect();
+        structs.dedup();
+        names.extend(structs);
+    }
+    names
+}
+
+/// The longhands of one element (or its `::before`/`::after`) that differ.
 fn repainted(before: &Styles, after: &Styles) -> Vec<&'static str> {
     let mut out = Vec::new();
     for (slot, (b, a)) in before.iter().zip(after).enumerate() {
@@ -858,19 +1043,7 @@ fn repainted(before: &Styles, after: &Styles) -> Vec<&'static str> {
             continue;
         }
         match (b, a) {
-            (Some(b), Some(a)) => {
-                if looks_same(b, a) {
-                    continue;
-                }
-                let (b, a) = (painted(b), painted(a));
-                out.extend(
-                    PAINTED
-                        .iter()
-                        .zip(b.iter().zip(&a))
-                        .filter(|(_, (x, y))| x != y)
-                        .map(|(p, _)| p.name()),
-                );
-            }
+            (Some(b), Some(a)) => out.extend(longhands_differing(b, a)),
             _ => out.push(["display", "::before", "::after"][slot]),
         }
     }
@@ -881,7 +1054,6 @@ pub(crate) struct Focusable {
     node: NodeId,
     key: String,
     label: String,
-    fill: Pixel,
 }
 
 fn fill(page: &Page, node: NodeId) -> Pixel {
@@ -902,7 +1074,6 @@ pub(crate) fn focusables(page: &Page, model: &Model) -> Vec<Focusable> {
             node: e.node,
             key: e.key.clone(),
             label: e.label.clone(),
-            fill: fill(page, e.node),
         })
         .collect()
 }
@@ -944,10 +1115,11 @@ pub(crate) fn focus_each(
 ) -> Focused {
     page.focus_only(None);
     let before = page.styles();
+    let fills: Vec<Pixel> = targets.iter().map(|t| fill(page, t.node)).collect();
     let reachable: std::collections::HashMap<NodeId, &Text> =
         text.iter().map(|e| (e.node, e)).collect();
     let mut out = Focused::default();
-    for t in targets {
+    for (t, &unfocused) in targets.iter().zip(&fills) {
         page.focus_only(Some(t.node));
         let mut changed: Vec<(NodeId, Vec<&'static str>)> = Vec::new();
         for (id, old) in &before {
@@ -963,7 +1135,7 @@ pub(crate) fn focus_each(
             }
         }
         let shown: Vec<Hit> = if visible {
-            judge(page, t, &changed).into_iter().collect()
+            judge(page, t, unfocused, &changed).into_iter().collect()
         } else {
             Vec::new()
         };
@@ -992,7 +1164,12 @@ pub(crate) fn focus_each(
 /// An error when nothing painted changes (WCAG F78); a pass for an outline
 /// (on the control or an element repainted with it) or a 3:1 background
 /// change; otherwise unverified.
-fn judge(page: &Page, t: &Focusable, changed: &[(NodeId, Vec<&'static str>)]) -> Option<Hit> {
+fn judge(
+    page: &Page,
+    t: &Focusable,
+    unfocused: Pixel,
+    changed: &[(NodeId, Vec<&'static str>)],
+) -> Option<Hit> {
     let mut shown: Vec<&(NodeId, Vec<&'static str>)> = changed
         .iter()
         .filter(|(id, _)| !root_or_body(page, *id))
@@ -1056,8 +1233,8 @@ fn judge(page: &Page, t: &Focusable, changed: &[(NodeId, Vec<&'static str>)]) ->
     }
     let filled = fill(page, t.node);
     if filled.unknown <= 0.01
-        && t.fill.unknown <= 0.01
-        && contrast_ratio(filled.known(), t.fill.known()) >= 3.0
+        && unfocused.unknown <= 0.01
+        && contrast_ratio(filled.known(), unfocused.known()) >= 3.0
     {
         return None;
     }

@@ -24,11 +24,17 @@ cssdiff tokens --scale site dist              # spacing, type and colour values 
 ## Install
 
 ```sh
-curl -fsSL -o cssdiff https://github.com/DorskFR/cssdiff/releases/latest/download/cssdiff-linux-amd64
+curl -fsSL -o cssdiff https://github.com/DorskFR/cssdiff/releases/latest/download/cssdiff-x86_64-linux-gnu
 chmod +x cssdiff
 ```
 
-Binaries for `linux-amd64`, `linux-arm64` and `darwin-arm64` are on the [releases page](https://github.com/DorskFR/cssdiff/releases). Container image: `ghcr.io/dorskfr/cssdiff`.
+| [Release](https://github.com/DorskFR/cssdiff/releases) binary | For |
+|---|---|
+| `cssdiff-x86_64-linux-gnu`, `cssdiff-aarch64-linux-gnu` | Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8, Amazon Linux 2023 and later). Pick this one. |
+| `cssdiff-x86_64-linux-musl`, `cssdiff-aarch64-linux-musl` | Alpine and other systems without glibc. Static, but 5 to 8 times slower on 10 threads: musl's allocator does not scale across threads. |
+| `cssdiff-darwin-arm64` | macOS on Apple silicon |
+
+`cssdiff-linux-amd64` and `cssdiff-linux-arm64`, the names before 0.12.0, are still published as copies of the musl builds. `SHA256SUMS` lists every binary. Container image: `ghcr.io/dorskfr/cssdiff` (glibc, distroless). Timings per binary: [benchmark.md](docs/benchmark.md#release-binaries).
 
 ## Quick start
 
@@ -189,8 +195,8 @@ settings/index.html
 
 | Option | Checks | Source |
 |---|---|---|
-| `--theme dark` | contrast with `prefers-color-scheme: dark` | WCAG 1.4.3 |
-| `--theme NAME:ATTR=VALUE` | contrast with an attribute set on `<html>`, for themes a script switches: `dark:data-theme=dark`, `hc:class=high-contrast` (classes are added) | WCAG 1.4.3 |
+| `--theme dark` | `contrast` (with the forced states), `focus-visible` and `focus-obscured` with `prefers-color-scheme: dark` | WCAG 1.4.3, 2.4.7, 2.4.11 |
+| `--theme NAME:ATTR=VALUE` | the same rules with an attribute set on `<html>`, for themes a script switches: `dark:data-theme=dark`, `hc:class=high-contrast` (classes are added) | WCAG 1.4.3, 2.4.7, 2.4.11 |
 | `--state hover,focus,active` | contrast with `:hover` or `:active` forced on every element, and with each focusable element focused alone; `hover,focus` by default, `none` to skip. With `--theme`, rechecked in every theme too (`dark :hover`) | WCAG 1.4.3 |
 | `--stress text-spacing` | lost content (`overflow`, `overlap`, `clipped`) with line height 1.5, letter spacing 0.12em, word spacing 0.16em and 2em after paragraphs, as user-agent `!important` | [WCAG 1.4.12](https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html) |
 | `--stress text-200` | lost content with every font size doubled, fixed pixel sizes included | [WCAG 1.4.4](https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html) |
@@ -202,7 +208,7 @@ settings/index.html
 | `--stress none`, `one`, `many` | lost content with repeated content (list items, table rows, adjacent siblings sharing a tag and class) emptied, cut to one, or grown to 20 | |
 | `--device mobile` | the page as a touch phone sees it: `pointer: coarse`, `hover: none`; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
 
-Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served, and a state under a theme only those that differ from the theme alone. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
+Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures, and a theme only focus findings, that differ from the page as served, and a state under a theme only those that differ from the theme alone. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
 
 Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` one or two more, each theme and stress one more, and `:hover` and `:active` one more per theme. Focus is judged with style passes only, one per focusable element, which the count leaves out. The 29-page cctui documentation site at three viewports takes 0.4 s with the defaults and 1.1 s with a dark theme and both text stresses ([docs/benchmark.md](docs/benchmark.md#speed-in-0110)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
 
@@ -275,7 +281,20 @@ index.html
     a11y states: not checked → checked  (all viewports)
 ```
 
-It takes `--rule`, `--ignore-rule`, `--list-rules`, `--device`, `--viewport`, `--baseline` and `--json` like `layout`, and runs in 0.07 s on the 29-page cctui documentation. Names agree with Chrome's accessibility tree: [docs/benchmark.md](docs/benchmark.md#accessible-names).
+It takes `--rule`, `--ignore-rule`, `--fail-on`, `--list-rules`, `--device`, `--viewport`, `--baseline` and `--json` like `layout`, and runs in 0.07 s on the 29-page cctui documentation. Names agree with Chrome's accessibility tree: [docs/benchmark.md](docs/benchmark.md#accessible-names).
+
+## Choosing blocking rules
+
+`--fail-on` picks the rules whose errors fail the run (exit `1`) in `layout` and `a11y`. Errors of the other rules are still printed, and the summary counts them as non-blocking: `2 error(s) (1 non-blocking)`. A finding ignored by `--baseline` is neither.
+
+`--list-rules` shows how often each rule agrees with Chrome (the `CHROME` column, measured in [docs/benchmark.md](docs/benchmark.md)), or `-` when it was not benchmarked. The rules that report errors and were benchmarked make a starting set:
+
+```sh
+cssdiff layout --fail-on mid-word,control-wrap,line-start-punct,fr-space,row-mismatch,contrast dist/
+cssdiff a11y --fail-on no-name,img-alt dist/
+```
+
+Add the other rules once their findings on your own pages have proven right. Warnings never fail the run, `--fail-on` or not.
 
 ## Check design values
 
@@ -340,6 +359,7 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | `layout --tap-size` | `24` | Smallest target width and height, px |
 | `layout --align-tolerance` | `4` | Largest edge offset `near-align` reports, px |
 | `layout --max-line-chars` | `80` | Longest average paragraph line, characters |
+| `layout`, `a11y --fail-on` | every rule | Rules whose errors fail the run; the others' are reported only |
 | `tokens -c, --category` | all | Categories listed |
 | `tokens --scale` | none | JSON scale file, or `site` |
 | `tokens --top` | `12` | Values listed per category (`0`: all) |

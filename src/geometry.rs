@@ -232,7 +232,7 @@ fn inset(path: &str, rect: Rect) -> Option<Rect> {
     })
 }
 
-fn has_panel(styles: &ComputedValues) -> bool {
+pub(crate) fn has_panel(styles: &ComputedValues) -> bool {
     let background = styles.get_background();
     let border = styles.get_border();
     styles.resolve_color(&background.background_color).alpha > 0.0
