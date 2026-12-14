@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 40px; font: 14px/1 "Site"; color: #111; background: #fff; }
+.row { display: flex; align-items: center; gap: 4px; margin-bottom: 40px; }
+button { font: inherit; position: relative; padding: 0; border: 1px solid #555; background: #eee; color: #111; }
+.icon { width: 24px; height: 24px; }
+.tiny { width: 18px; height: 18px; }
+.wide { width: 160px; height: 44px; }
+@media (pointer: coarse) { .slab::after { content: ""; position: absolute; inset: calc((100% - 44px) / 2); } }
+</style></head><body>
+<div class="row"><button class="icon slab" aria-label="Back">&lt;</button><button class="wide">Continue</button></div>
+<div class="row"><button class="tiny slab" aria-label="Close">x</button><button class="wide">Dismiss</button></div>
+</body></html>

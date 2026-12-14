@@ -794,11 +794,15 @@ pub fn check_page(
         let all: Vec<&Block> = blocks.iter().collect();
         let mut model = geometry::Model::new(&page, size, &all);
         let mut checked: HashSet<String> = HashSet::new();
+        let mut painted: HashSet<String> = HashSet::new();
         let mut unseen: HashSet<String> = HashSet::new();
         let mut base: Vec<Hit> = Vec::new();
         for block in &blocks {
             if block.has_no_font() {
                 fontless.insert(font_family(&page, block.node));
+                if inherited(&page, block.node, unemulated).is_none() {
+                    painted.insert(block.key.clone());
+                }
                 continue;
             }
             let Some(view) = model.view(block) else {
@@ -816,20 +820,28 @@ pub fn check_page(
             base.extend(block_hits(&page, block, &view, options));
             checked.insert(block.key.clone());
         }
-        model.keep_blocks(|b| checked.contains(&b.key));
-        let text: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
+        let fontless_text = !painted.is_empty();
+        painted.extend(checked.iter().cloned());
+        let text: Vec<&Block> = blocks.iter().filter(|b| painted.contains(&b.key)).collect();
         let text_and_unseen: Vec<&Block> = blocks
             .iter()
-            .filter(|b| checked.contains(&b.key) || unseen.contains(&b.key))
+            .filter(|b| painted.contains(&b.key) || unseen.contains(&b.key))
             .collect();
+        let colour_model =
+            fontless_text.then(|| geometry::Model::new(&page, size, &text_and_unseen));
+        model.keep_blocks(|b| checked.contains(&b.key));
         base.extend(geometry::hits(&page, &model, options));
         if options.on(Rule::Overflow) {
             base.extend(viewport_overflow(&page, size));
         }
         let mut contrast_base: BTreeSet<(String, String)> = BTreeSet::new();
         if contrast {
-            let (found, outcomes) =
-                checks::contrast_checked(&page, &model, &text_and_unseen, false);
+            let (found, outcomes) = checks::contrast_checked(
+                &page,
+                colour_model.as_ref().unwrap_or(&model),
+                &text_and_unseen,
+                false,
+            );
             tally.record(None, size, outcomes);
             for h in found {
                 contrast_base.insert((h.key.clone(), h.subject.clone()));
@@ -858,7 +870,7 @@ pub fn check_page(
         };
         let states = contrast && !options.states.is_empty();
         let text = if states {
-            checks::text_elements(&page, &model, &text)
+            checks::text_elements(&page, colour_model.as_ref().unwrap_or(&model), &text)
         } else {
             Vec::new()
         };
@@ -868,6 +880,7 @@ pub fn check_page(
             Vec::new()
         };
         drop(model);
+        drop(colour_model);
         let loss: BTreeSet<(Rule, String, String)> = base
             .iter()
             .filter(|h| h.rule.loses_content())
@@ -889,7 +902,7 @@ pub fn check_page(
                     name: &str,
                     hits: &mut Vec<(usize, Option<String>, Hit)>| {
             let blocks = lines::blocks(page);
-            let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
+            let all: Vec<&Block> = blocks.iter().filter(|b| painted.contains(&b.key)).collect();
             let model = geometry::Model::new(page, size, &all);
             if check {
                 for h in checks::contrast(page, &model, &all, dark) {
@@ -1005,13 +1018,13 @@ pub fn check_page(
             let mut focus_hits: Vec<Hit> = Vec::new();
             if contrast || obscured {
                 let blocks = lines::blocks(&page);
-                let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
+                let all: Vec<&Block> = blocks.iter().filter(|b| painted.contains(&b.key)).collect();
                 let model = geometry::Model::new(&page, size, &all);
                 if contrast {
                     let dark = matches!(theme, Theme::Dark);
                     let with_unseen: Vec<&Block> = blocks
                         .iter()
-                        .filter(|b| checked.contains(&b.key) || unseen.contains(&b.key))
+                        .filter(|b| painted.contains(&b.key) || unseen.contains(&b.key))
                         .collect();
                     let (found, outcomes) =
                         checks::contrast_checked(&page, &model, &with_unseen, dark);
@@ -1109,7 +1122,7 @@ pub fn check_page(
     warnings.extend(page.font_warnings.drain(..).map(|w| format!("font: {w}")));
     if !fontless.is_empty() {
         warnings.push(format!(
-            "text with no font was not checked (font-family: {}); load the site's fonts with @font-face or pass --font-dir",
+            "text with no font was only checked for contrast (font-family: {}); load the site's fonts with @font-face or pass --font-dir",
             fontless.into_iter().collect::<Vec<_>>().join(" / ")
         ));
     }

@@ -130,7 +130,7 @@ fr.html
 | `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
 | `overlap` | text, controls, pictures or panels (boxes with a background, border or shadow) drawn over one another; `position: absolute` and `fixed` boxes are left out | error |
 | `clipped` | text cut off by an `overflow: hidden` or `clip` box, unless the box has `text-overflow: ellipsis`, `clip` or `clip-path`, or is 2 px or smaller (visually hidden text) | error |
-| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
+| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Its size is its hit area: the border box and its `::before`/`::after` boxes that take pointer events (a transparent hit slab), cut by `overflow: hidden` ancestors. Two targets whose hit areas overlap fail as `hit area overlaps`: a touch there is ambiguous. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
 | `row-mismatch` | controls side by side (at most 32 px apart) with different heights or text baselines | error |
 | `near-align` | text or panels stacked in a column whose left or right edges are 0.5 to `--align-tolerance` (4) px apart | warning |
 | `uneven-gap` | three or more adjacent siblings with the same tag and class where one spacing differs from the others | warning |
@@ -147,7 +147,7 @@ fr.html
 | `action-rows` | with `--config`: a group with more rows made only of controls than its `max` | error |
 | `repeated-action` | with `--config`: controls with the same accessible name and target repeated in one group, per-item copies (one Play per track) exempt | error |
 | `inset` | with `--config`: padding, border and margin stacked from a scope down to its content above a `max` or under a `min` | error |
-| `single-line` | with `--config`: text declared single-line that wraps, is clipped, spills out of its box or runs into an icon; an ellipsis only where the role allows truncation | error |
+| `single-line` | with `--config`: text declared single-line that wraps onto a second row (a label and its count chip side by side are one row), is clipped, spills out of its box or runs into an icon; an ellipsis only where the role allows truncation | error |
 | `unique-text` | with `--config`: the same text shown twice by elements declared unique, like a header title repeating the `h1` | error |
 | `container-query` | an element styled by an `@container` rule cssdiff cannot evaluate (`style()` or `scroll-state()` queries, `cq*` or `ex`/`ch` units, `calc()`, a list of conditions), by queries that did not settle after 16 layouts, or a content-sized container holding bare text; the `reason` says which | unverified |
 
@@ -215,7 +215,7 @@ settings/index.html
 | `--stress numbers` | lost content with every number grown to `9,876,543,210` | |
 | `--stress no-media` | lost content with pictures missing their source (`src`, `srcset`, `poster`) | |
 | `--stress none`, `one`, `many` | lost content with repeated content (list items, table rows, adjacent siblings sharing a tag and class) emptied, cut to one, or grown to 20 | |
-| `--device mobile` | the page as a touch phone sees it: `pointer: coarse`, `hover: none`; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
+| `--device mobile` | the page as a touch phone sees it: `(pointer: coarse)`, `(any-pointer: coarse)`, `(hover: none)` and `(any-hover: none)` match, their `fine` and `hover` forms do not, so coarse-pointer hit slabs apply; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
 
 Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures, and a theme only focus findings, that differ from the page as served, and a state under a theme only those that differ from the theme alone. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
 
@@ -245,7 +245,7 @@ In JSON, these findings also carry the `role` (the entry's `name`), the `selecto
 
 ### Contrast coverage
 
-`--json` reports how much text `contrast` measured, per page, theme and viewport class (`compact`, `medium`, `expanded`): text checked, verified (passed or failed), skipped (hidden, off-screen, disabled or transparent text, which WCAG 1.4.3 does not cover), and unverified by reason (`background-image`, `gradient`, `positioned-overlap`, `text-shadow`, `blend`, `unresolved`). `--require-contrast-coverage PCT` fails the run when less than `PCT` percent of the text was verified on any of them, and prints the coverage. Text reviewed by hand, like a title over a photo with a scrim, is listed in the config's `contrast-exceptions` with a reason and counts as verified by exception: [docs/config.md](docs/config.md#contrast-coverage).
+`--json` reports how much text `contrast` measured, per page, theme and viewport class (`compact`, `medium`, `expanded`): text checked, labels of buttons, button inputs, `summary` and `[role=button]` included, verified (passed or failed), skipped (hidden, off-screen, disabled or transparent text, which WCAG 1.4.3 does not cover), and unverified by reason (`background-image`, `gradient`, `positioned-overlap`, `text-shadow`, `blend`, `unresolved`). `--require-contrast-coverage PCT` fails the run when less than `PCT` percent of the text was verified on any of them, and prints the coverage. Text reviewed by hand, like a title over a photo with a scrim, is listed in the config's `contrast-exceptions` with a reason and counts as verified by exception: [docs/config.md](docs/config.md#contrast-coverage).
 
 ### Baselines
 
@@ -382,7 +382,7 @@ Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`,
 
 ## Fonts
 
-Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and not checked. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
+Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and only checked for contrast, which needs no glyphs: a `<button>` keeps the browser's `system-ui` unless the site sets `font: inherit`. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
 
 ```sh
 cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/

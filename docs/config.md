@@ -78,7 +78,7 @@ The inset of an element is the sum of the padding, border and margin of every bo
 
 The text of a matching element, nested spans included, fails when it:
 
-- wraps: `"wraps onto 3 lines"`;
+- wraps: `"wraps onto 3 lines"`, counting visual rows: text of separate boxes side by side, like a label and its count chip, is one row when their glyphs overlap vertically by half the shorter;
 - is cut by an `overflow: hidden | clip` box, itself or an ancestor: `"clipped by …"`; with an ellipsis or a clip and without `truncate`: `"truncated by …"`;
 - spills out of its own box, as `white-space: nowrap` text in a shrunk flex item does: `"spills out of its box"`;
 - covers an icon inside the element's parent: `"overlaps …"`.

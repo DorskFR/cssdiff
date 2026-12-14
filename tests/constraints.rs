@@ -387,3 +387,64 @@ fn single_line_text_must_not_run_into_its_icon() {
         run.report
     );
 }
+
+fn rows_fixture(name: &str) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("fonts")).unwrap();
+    std::fs::copy(
+        fixtures().join("fonts/DejaVuSans-Latin.ttf"),
+        dir.path().join("fonts/DejaVuSans-Latin.ttf"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixtures().join("rows").join(name),
+        dir.path().join("index.html"),
+    )
+    .unwrap();
+    let config = fixtures().join("rows/single-line.json");
+    let page = dir.path().join("index.html");
+    cssdiff(&[
+        "layout",
+        "--json",
+        "--rule",
+        "single-line",
+        "--config",
+        config.to_str().unwrap(),
+        "-v",
+        "390x844",
+        page.to_str().unwrap(),
+    ])
+}
+
+#[test]
+fn a_label_and_its_count_side_by_side_are_one_line() {
+    let run = rows_fixture("chips.html");
+    assert_eq!(of_rule(&run, "single-line"), [], "{}", run.report);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+}
+
+#[test]
+fn a_label_wrapping_beside_its_count_still_fails() {
+    let run = rows_fixture("chips-wrap.html");
+    let wraps: Vec<(String, String)> = of_rule(&run, "single-line")
+        .into_iter()
+        .filter(|f| f.1.starts_with("wraps"))
+        .map(|f| (f.0, f.1))
+        .collect();
+    assert_eq!(
+        wraps,
+        [
+            (
+                "html > body > div.segments > button".to_string(),
+                "wraps onto 3 lines".to_string()
+            ),
+            (
+                "html > body > p > button".to_string(),
+                "wraps onto 3 lines".to_string()
+            ),
+        ],
+        "{}",
+        run.report
+    );
+    assert_eq!(run.code, 1);
+}

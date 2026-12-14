@@ -233,39 +233,86 @@ pub(crate) fn text_elements(page: &Page, model: &Model, blocks: &[&Block]) -> Ve
         .collect()
 }
 
+/// The text nodes of a block laid out with no font, which has no glyph runs to
+/// tell who draws what: the block's own element when it has none (a button input).
+fn unshaped_text(page: &Page, block: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![block];
+    while let Some(id) = stack.pop() {
+        let Some(node) = page.doc.get_node(id) else {
+            continue;
+        };
+        if node.is_text_node() {
+            if !node.text_content().trim().is_empty() {
+                out.push(id);
+            }
+            continue;
+        }
+        if id != block
+            && node.element_data().is_some_and(|d| {
+                d.inline_layout_data.is_some()
+                    || node
+                        .primary_styles()
+                        .is_none_or(|s| s.get_box().display.is_none())
+            })
+        {
+            continue;
+        }
+        stack.extend(node.children.iter().rev());
+    }
+    if out.is_empty() {
+        out.push(block);
+    }
+    out
+}
+
 /// Each element holding text, and whether contrast skips it: hidden or disabled.
 fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, bool)> {
     let mut at: HashMap<usize, usize> = HashMap::new();
     let mut out: Vec<(Text, bool)> = Vec::new();
     for block in blocks {
         let shown = model.view(block).is_some();
-        for line in &block.lines {
-            for &(brush, _) in &line.pieces {
-                let blank = page.doc.get_node(brush).is_some_and(|n| {
-                    let text = n.text_content();
-                    !text.is_empty() && text.trim().is_empty()
-                });
-                if blank {
-                    continue;
-                }
-                let Some(i) = element_of(page, model, brush) else {
-                    continue;
-                };
-                let e = &model.elements[i];
-                let skipped = !shown || !e.reachable || disabled(page, e.node);
-                match at.get(&i) {
-                    Some(&j) => out[j].1 &= skipped,
-                    None => {
-                        at.insert(i, out.len());
-                        out.push((
-                            Text {
-                                node: e.node,
-                                key: e.key.clone(),
-                                label: e.label.clone(),
-                            },
-                            skipped,
-                        ));
-                    }
+        let fontless = block.has_no_font();
+        let holder = element_of(page, model, block.node).map(|i| &model.elements[i]);
+        let brushes: Vec<NodeId> = if fontless {
+            unshaped_text(page, block.node)
+        } else {
+            block
+                .lines
+                .iter()
+                .flat_map(|l| l.pieces.iter().map(|&(brush, _)| brush))
+                .collect()
+        };
+        for brush in brushes {
+            let blank = page.doc.get_node(brush).is_some_and(|n| {
+                let text = n.text_content();
+                !text.is_empty() && text.trim().is_empty()
+            });
+            if blank {
+                continue;
+            }
+            let Some(i) = element_of(page, model, brush) else {
+                continue;
+            };
+            let e = &model.elements[i];
+            let reachable = if fontless {
+                e.painted && holder.is_some_and(|h| h.reachable)
+            } else {
+                e.reachable
+            };
+            let skipped = !shown || !reachable || disabled(page, e.node);
+            match at.get(&i) {
+                Some(&j) => out[j].1 &= skipped,
+                None => {
+                    at.insert(i, out.len());
+                    out.push((
+                        Text {
+                            node: e.node,
+                            key: e.key.clone(),
+                            label: e.label.clone(),
+                        },
+                        skipped,
+                    ));
                 }
             }
         }
@@ -447,7 +494,7 @@ fn contrast_hit(e: &Text, m: &Measure) -> Option<Hit> {
 /// benchmarks: `(path, ratio, needed, unknown)`.
 pub fn contrast_ratios(page: &Page, size: Size, dark: bool) -> Vec<(String, f32, f32, bool)> {
     let blocks = crate::lines::blocks(page);
-    let all: Vec<&Block> = blocks.iter().filter(|b| !b.has_no_font()).collect();
+    let all: Vec<&Block> = blocks.iter().collect();
     let model = Model::new(page, size, &all);
     let canvas = canvas(page, dark);
     text_elements(page, &model, &all)

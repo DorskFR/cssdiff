@@ -226,3 +226,68 @@ fn hidden_disabled_and_transparent_text_is_counted_as_skipped() {
         text.stdout
     );
 }
+
+fn fixture(name: &str) -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("fonts")).unwrap();
+    std::fs::copy(
+        root.join("fonts/DejaVuSans-Latin.ttf"),
+        dir.path().join("fonts/DejaVuSans-Latin.ttf"),
+    )
+    .unwrap();
+    std::fs::copy(
+        root.join("contrast").join(name),
+        dir.path().join("index.html"),
+    )
+    .unwrap();
+    dir
+}
+
+fn contrast_of(dir: &Path) -> (Vec<String>, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(["layout", "--json", "--rule", "contrast", "-v", "390x844"])
+        .args(["--require-contrast-coverage", "0"])
+        .arg(dir.join("index.html"))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let failed = report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["element"].as_str().unwrap().to_string())
+        .collect();
+    (failed, report["pages"][0]["coverage"][0].clone())
+}
+
+#[test]
+fn control_labels_in_the_controls_own_font_are_checked() {
+    let dir = fixture("buttons-bad.html");
+    let (failed, coverage) = contrast_of(dir.path());
+    assert_eq!(
+        failed,
+        [
+            "html > body > p > button.faint",
+            "html > body > p[2] > button.faint > span",
+            "html > body > p[3] > input.faint",
+            "html > body > p[3] > input.faint[2]",
+            "html > body > p[3] > input.faint[3]",
+            "html > body > details > summary.faint",
+            "html > body > p[4] > span.btn.faint",
+            "html > body > p[4] > a.btn.faint",
+        ]
+    );
+    assert_eq!(coverage["checked"], 8, "{coverage}");
+    assert_eq!(coverage["failed"], 8, "{coverage}");
+}
+
+#[test]
+fn disabled_controls_are_skipped_and_enabled_ones_pass() {
+    let dir = fixture("buttons-good.html");
+    let (failed, coverage) = contrast_of(dir.path());
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(coverage["checked"], 4, "{coverage}");
+    assert_eq!(coverage["passed"], 4, "{coverage}");
+    assert_eq!(coverage["skipped"], 3, "{coverage}");
+}

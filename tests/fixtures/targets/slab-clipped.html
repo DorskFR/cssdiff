@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 40px; font: 14px/1 "Site"; color: #111; background: #fff; }
+.row { display: flex; align-items: center; gap: 4px; margin-bottom: 40px; }
+button { font: inherit; position: relative; padding: 0; border: 1px solid #555; background: #eee; color: #111; }
+.icon { width: 24px; height: 24px; }
+.tiny { width: 18px; height: 18px; }
+.wide { width: 160px; height: 44px; }
+body { padding: 40px 0; }
+.strip { overflow: hidden; padding: 5px 0; margin-bottom: 40px; }
+.strip .row { margin: 0; }
+@media (pointer: coarse) { .slab::after { content: ""; position: absolute; inset-block: calc((100% - 44px) / 2); inset-inline-start: calc(100% - 44px); inset-inline-end: 0; } }
+</style></head><body>
+<div class="strip"><div class="row"><button class="icon slab" aria-label="Back">&lt;</button><button class="wide">Continue</button></div></div>
+</body></html>

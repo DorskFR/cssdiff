@@ -398,6 +398,27 @@ fn holds(page: &Page, ancestor: NodeId, mut node: NodeId) -> bool {
     }
 }
 
+/// Visual rows: lines of different blocks share one when their ink overlaps
+/// vertically by at least half the shorter; lines of one block never do.
+fn rows(mut lines: Vec<(usize, Rect)>) -> usize {
+    lines.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut rows: Vec<(Rect, Vec<usize>)> = Vec::new();
+    for (block, ink) in lines {
+        let row = rows.iter_mut().find(|(extent, blocks)| {
+            let shared = extent.bottom().min(ink.bottom()) - extent.y.max(ink.y);
+            !blocks.contains(&block) && shared >= 0.5 * extent.height.min(ink.height)
+        });
+        match row {
+            Some((extent, blocks)) => {
+                *extent = extent.union(&ink);
+                blocks.push(block);
+            }
+            None => rows.push((ink, vec![block])),
+        }
+    }
+    rows.len()
+}
+
 fn single_line(
     page: &Page,
     model: &Model,
@@ -410,9 +431,9 @@ fn single_line(
     if !e.visible {
         return;
     }
-    let mut lines = 0;
     let mut inks: Vec<Rect> = Vec::new();
-    for (block, _) in model.blocks() {
+    let mut lines: Vec<(usize, Rect)> = Vec::new();
+    for (b, (block, _)) in model.blocks().iter().enumerate() {
         if !related(&block.key, &e.key) {
             continue;
         }
@@ -423,8 +444,8 @@ fn single_line(
                 .filter(|(brush, ink)| ink.width > 0.5 && holds(page, e.node, *brush))
                 .map(|&(_, ink)| ink)
                 .collect();
-            if !own.is_empty() {
-                lines += 1;
+            if let Some(extent) = own.iter().copied().reduce(|a, b| a.union(&b)) {
+                lines.push((b, extent));
                 inks.extend(own);
             }
         }
@@ -432,6 +453,7 @@ fn single_line(
     if inks.is_empty() {
         return;
     }
+    let lines = rows(lines);
     let selector = single.selector.as_str();
     let target = &single.target;
     if lines > 1 {
