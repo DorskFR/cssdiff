@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use blitz_dom::{CopyStyleGetters, NodeId, local_name};
 use style::computed_values::mix_blend_mode::T as MixBlendMode;
@@ -227,12 +227,18 @@ pub(crate) struct Text {
 }
 
 pub(crate) fn text_elements(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<Text> {
-    let mut done: HashSet<usize> = HashSet::new();
-    let mut out = Vec::new();
+    text_candidates(page, model, blocks)
+        .into_iter()
+        .filter_map(|(text, skipped)| (!skipped).then_some(text))
+        .collect()
+}
+
+/// Each element holding text, and whether contrast skips it: hidden or disabled.
+fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, bool)> {
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    let mut out: Vec<(Text, bool)> = Vec::new();
     for block in blocks {
-        if model.view(block).is_none() {
-            continue;
-        }
+        let shown = model.view(block).is_some();
         for line in &block.lines {
             for &(brush, _) in &line.pieces {
                 let blank = page.doc.get_node(brush).is_some_and(|n| {
@@ -245,16 +251,21 @@ pub(crate) fn text_elements(page: &Page, model: &Model, blocks: &[&Block]) -> Ve
                 let Some(i) = element_of(page, model, brush) else {
                     continue;
                 };
-                if !done.insert(i) {
-                    continue;
-                }
                 let e = &model.elements[i];
-                if e.reachable && !disabled(page, e.node) {
-                    out.push(Text {
-                        node: e.node,
-                        key: e.key.clone(),
-                        label: e.label.clone(),
-                    });
+                let skipped = !shown || !e.reachable || disabled(page, e.node);
+                match at.get(&i) {
+                    Some(&j) => out[j].1 &= skipped,
+                    None => {
+                        at.insert(i, out.len());
+                        out.push((
+                            Text {
+                                node: e.node,
+                                key: e.key.clone(),
+                                label: e.label.clone(),
+                            },
+                            skipped,
+                        ));
+                    }
                 }
             }
         }
@@ -331,6 +342,8 @@ fn unknown_reason(layers: &[Layer]) -> Reason {
 /// What contrast found for one text element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
+    /// Hidden, disabled or transparent text, which WCAG 1.4.3 does not cover.
+    Skipped,
     Passed,
     Failed,
     Unverified(Reason),
@@ -468,8 +481,14 @@ pub(crate) fn contrast_checked(
     let canvas = canvas(page, dark);
     let mut hits = Vec::new();
     let mut outcomes = Vec::new();
-    for e in text_elements(page, model, blocks) {
-        let Some(m) = measure(page, e.node, canvas) else {
+    for (e, skipped) in text_candidates(page, model, blocks) {
+        let measured = if skipped {
+            None
+        } else {
+            measure(page, e.node, canvas)
+        };
+        let Some(m) = measured else {
+            outcomes.push((e.key.clone(), Outcome::Skipped));
             continue;
         };
         outcomes.push((e.key.clone(), outcome(&m)));

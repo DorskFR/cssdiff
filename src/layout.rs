@@ -90,6 +90,8 @@ pub enum Rule {
     SingleLine,
     /// The same text shown twice by elements --config declares unique, like a page title
     UniqueText,
+    /// An element styled by an @container rule that could not be evaluated or did not settle
+    ContainerQuery,
     /// A link, button, field or image with no accessible name
     NoName,
     /// An image without an alt attribute
@@ -119,7 +121,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 41] = [
+    pub const ALL: [Rule; 42] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
@@ -148,6 +150,7 @@ impl Rule {
         Rule::Inset,
         Rule::SingleLine,
         Rule::UniqueText,
+        Rule::ContainerQuery,
         Rule::NoName,
         Rule::ImgAlt,
         Rule::LabelInName,
@@ -206,6 +209,7 @@ impl Rule {
             Rule::Landmarks => "landmarks",
             Rule::Tabindex => "tabindex",
             Rule::ReadingOrder => "reading-order",
+            Rule::ContainerQuery => "container-query",
         }
     }
 
@@ -245,6 +249,7 @@ impl Rule {
             Rule::Landmarks => "https://www.w3.org/WAI/WCAG22/Techniques/aria/ARIA11",
             Rule::Tabindex => "https://www.w3.org/WAI/WCAG22/Techniques/failures/F44",
             Rule::ReadingOrder => "https://www.w3.org/WAI/WCAG22/Techniques/css/C27",
+            Rule::ContainerQuery => "https://www.w3.org/TR/css-conditional-5/#container-queries",
             Rule::LinkSplit
             | Rule::ControlWrap
             | Rule::Orphan
@@ -320,6 +325,7 @@ impl Rule {
                 | Rule::LineStartPunct
                 | Rule::Orphan
                 | Rule::FrSpace
+                | Rule::ContainerQuery
         )
     }
 
@@ -339,7 +345,7 @@ impl Rule {
             | Rule::HeadingOrder
             | Rule::Landmarks
             | Rule::Tabindex => Severity::Warning,
-            Rule::ReadingOrder => Severity::Unverified,
+            Rule::ReadingOrder | Rule::ContainerQuery => Severity::Unverified,
             _ => Severity::Error,
         }
     }
@@ -660,6 +666,8 @@ pub struct Coverage {
     pub passed: usize,
     pub failed: usize,
     pub unverified: usize,
+    /// Hidden, disabled or transparent text, not counted in `checked`.
+    pub skipped: usize,
     pub reasons: BTreeMap<&'static str, usize>,
     pub exceptions: Vec<Exception>,
 }
@@ -778,11 +786,15 @@ pub fn check_page(
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
         layouts += 1;
+        if options.on(Rule::ContainerQuery) {
+            hits.extend(container_hits(&page).into_iter().map(|h| (index, None, h)));
+        }
         let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
         let blocks = lines::blocks(&page);
         let all: Vec<&Block> = blocks.iter().collect();
         let mut model = geometry::Model::new(&page, size, &all);
         let mut checked: HashSet<String> = HashSet::new();
+        let mut unseen: HashSet<String> = HashSet::new();
         let mut base: Vec<Hit> = Vec::new();
         for block in &blocks {
             if block.has_no_font() {
@@ -790,6 +802,7 @@ pub fn check_page(
                 continue;
             }
             let Some(view) = model.view(block) else {
+                unseen.insert(block.key.clone());
                 continue;
             };
             if let Some(reason) = inherited(&page, block.node, unemulated) {
@@ -805,13 +818,18 @@ pub fn check_page(
         }
         model.keep_blocks(|b| checked.contains(&b.key));
         let text: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
+        let text_and_unseen: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| checked.contains(&b.key) || unseen.contains(&b.key))
+            .collect();
         base.extend(geometry::hits(&page, &model, options));
         if options.on(Rule::Overflow) {
             base.extend(viewport_overflow(&page, size));
         }
         let mut contrast_base: BTreeSet<(String, String)> = BTreeSet::new();
         if contrast {
-            let (found, outcomes) = checks::contrast_checked(&page, &model, &text, false);
+            let (found, outcomes) =
+                checks::contrast_checked(&page, &model, &text_and_unseen, false);
             tally.record(None, size, outcomes);
             for h in found {
                 contrast_base.insert((h.key.clone(), h.subject.clone()));
@@ -991,7 +1009,12 @@ pub fn check_page(
                 let model = geometry::Model::new(&page, size, &all);
                 if contrast {
                     let dark = matches!(theme, Theme::Dark);
-                    let (found, outcomes) = checks::contrast_checked(&page, &model, &all, dark);
+                    let with_unseen: Vec<&Block> = blocks
+                        .iter()
+                        .filter(|b| checked.contains(&b.key) || unseen.contains(&b.key))
+                        .collect();
+                    let (found, outcomes) =
+                        checks::contrast_checked(&page, &model, &with_unseen, dark);
                     tally.record(Some(theme.name()), size, outcomes);
                     for h in found {
                         seen.insert((h.key.clone(), h.subject.clone()));
@@ -1113,6 +1136,28 @@ pub fn check_page(
     Ok(out)
 }
 
+fn container_hits(page: &Page) -> Vec<Hit> {
+    let names = page.names();
+    page.container_issues()
+        .iter()
+        .filter_map(|issue| {
+            let (key, label) = names.get(&issue.node)?;
+            Some(Hit {
+                rule: Rule::ContainerQuery,
+                severity: Severity::Unverified,
+                key: key.clone(),
+                label: label.clone(),
+                subject: issue.subject.clone(),
+                margin: None,
+                detail: Detail {
+                    reason: Some(issue.reason),
+                    ..Detail::default()
+                },
+            })
+        })
+        .collect()
+}
+
 /// Contrast outcomes per theme and viewport class, the worst at any width
 /// of the class for each element.
 #[derive(Default)]
@@ -1136,9 +1181,10 @@ impl Tally {
     ) {
         use checks::Outcome;
         let rank = |o: &Outcome| match o {
-            Outcome::Passed => 0,
-            Outcome::Failed => 1,
-            Outcome::Unverified(_) => 2,
+            Outcome::Skipped => 0,
+            Outcome::Passed => 1,
+            Outcome::Failed => 2,
+            Outcome::Unverified(_) => 3,
         };
         let row = self
             .0
@@ -1160,16 +1206,18 @@ impl Tally {
                 let mut c = Coverage {
                     theme,
                     viewport_class,
-                    checked: row.len(),
+                    checked: 0,
                     verified: 0,
                     passed: 0,
                     failed: 0,
                     unverified: 0,
+                    skipped: 0,
                     reasons: checks::Reason::ALL.iter().map(|r| (r.name(), 0)).collect(),
                     exceptions: Vec::new(),
                 };
                 for (path, outcome) in row {
                     match outcome {
+                        Outcome::Skipped => c.skipped += 1,
                         Outcome::Passed => c.passed += 1,
                         Outcome::Failed => c.failed += 1,
                         Outcome::Unverified(reason) => {
@@ -1187,6 +1235,7 @@ impl Tally {
                     }
                 }
                 c.verified = c.passed + c.failed + c.exceptions.len();
+                c.checked = c.verified + c.unverified;
                 c
             })
             .collect()

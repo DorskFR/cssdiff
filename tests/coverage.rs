@@ -198,3 +198,31 @@ fn text_report_is_unchanged_without_the_option() {
     assert!(!run.stdout.contains("coverage"), "{}", run.stdout);
     assert_eq!(run.code, 0);
 }
+
+#[test]
+fn hidden_disabled_and_transparent_text_is_counted_as_skipped() {
+    let dir = site(0);
+    std::fs::write(
+        dir.path().join("p0.html"),
+        PAGE.replace(
+            r#"<p class="solid">Solid</p>"#,
+            r#"<p class="solid">Solid</p><p style="visibility: hidden">Invisible</p>
+<p aria-disabled="true">Disabled</p><p style="color: transparent">Clear</p>
+<p style="position: absolute; left: -999px">Off screen</p>"#,
+        ),
+    )
+    .unwrap();
+    let run = layout(dir.path(), &["--json", "--require-contrast-coverage", "0"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    for c in run.report["pages"][0]["coverage"].as_array().unwrap() {
+        assert_eq!(c["checked"], 4, "{c}");
+        assert_eq!(c["skipped"], 4, "{c}");
+    }
+    let text = layout(dir.path(), &["--require-contrast-coverage", "0"]);
+    assert!(
+        text.stdout
+            .contains("coverage: p0.html compact: 1 of 4 verified (25.0%), unverified: background-image 1, gradient 1, positioned-overlap 1, 4 skipped"),
+        "{}",
+        text.stdout
+    );
+}

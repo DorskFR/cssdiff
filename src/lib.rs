@@ -3,6 +3,7 @@ pub mod baseline;
 pub mod checks;
 pub mod config;
 pub mod constraints;
+pub mod container;
 pub mod content;
 pub mod diff;
 pub mod emulate;

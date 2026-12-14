@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
-use crate::{emulate, lang};
+use crate::{container, emulate, lang};
 
 /// What a page's providers fetched.
 #[derive(Default)]
@@ -32,7 +32,10 @@ pub fn rewrite_css(css: &str, touch: bool) -> std::borrow::Cow<'_, str> {
             Cow::Borrowed(_) => css,
         }
     }
-    let css = then(lang::rewrite_css(css), emulate::focus);
+    let css = then(
+        then(lang::rewrite_css(css), emulate::focus),
+        container::rewrite,
+    );
     if touch {
         then(css, emulate::touch)
     } else {

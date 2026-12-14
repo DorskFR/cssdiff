@@ -129,13 +129,14 @@ They are errors, take `--rule`, `--ignore-rule` and `--fail-on`, and are recorde
     "passed": 0,
     "failed": 1,
     "unverified": 3,
+    "skipped": 2,
     "reasons": { "background-image": 1, "blend": 0, "gradient": 1, "positioned-overlap": 1, "text-shadow": 0, "unresolved": 0 },
     "exceptions": []
   }
 ]
 ```
 
-`theme` is `null` for the page as served. An element counts once per row: unverified if it was at any width of the class, else failed if it failed at any. `verified` is `passed + failed + exceptions`. Each `unverified` contrast finding carries the same `reason`:
+`theme` is `null` for the page as served. An element counts once per row: unverified if it was at any width of the class, else failed if it failed at any. `verified` is `passed + failed + exceptions`, and `checked` is `verified + unverified`. `skipped` counts text WCAG 1.4.3 does not cover, left out of `checked`: hidden (`visibility: hidden`, off-screen, clipped away), disabled (`disabled` controls, `aria-disabled="true"`) or transparent. Each `unverified` contrast finding carries the same `reason`:
 
 | Reason | The text is drawn over |
 |---|---|
@@ -146,7 +147,7 @@ They are errors, take `--rule`, `--ignore-rule` and `--fail-on`, and are recorde
 | `blend` | a `mix-blend-mode`, `filter` or `backdrop-filter` on it or an ancestor |
 | `unresolved` | something else cssdiff cannot compose |
 
-`--require-contrast-coverage PCT` fails the run (exit `1`) when `verified` is under `PCT` percent of `checked` on any row, and prints one coverage line per row:
+`--require-contrast-coverage PCT` fails the run (exit `1`) when `verified` is under `PCT` percent of `checked` on any row, and prints one coverage line per row, ending with the skipped count when there is one:
 
 ```console
 $ cssdiff layout --theme dark --require-contrast-coverage 100 dist/

@@ -149,6 +149,7 @@ fr.html
 | `inset` | with `--config`: padding, border and margin stacked from a scope down to its content above a `max` or under a `min` | error |
 | `single-line` | with `--config`: text declared single-line that wraps, is clipped, spills out of its box or runs into an icon; an ellipsis only where the role allows truncation | error |
 | `unique-text` | with `--config`: the same text shown twice by elements declared unique, like a header title repeating the `h1` | error |
+| `container-query` | an element styled by an `@container` rule cssdiff cannot evaluate (`style()` or `scroll-state()` queries, `cq*` or `ex`/`ch` units, `calc()`, a list of conditions), by queries that did not settle after 16 layouts, or a content-sized container holding bare text; the `reason` says which | unverified |
 
 `cssdiff layout --list-rules` prints each rule with the document it implements (WCAG, CSS, JLReq, the W3C ACT rules, WebKit), or `heuristic` for the typographic and spacing rules no standard defines.
 
@@ -244,7 +245,7 @@ In JSON, these findings also carry the `role` (the entry's `name`), the `selecto
 
 ### Contrast coverage
 
-`--json` reports how much text `contrast` measured, per page, theme and viewport class (`compact`, `medium`, `expanded`): text checked, verified (passed or failed), and unverified by reason (`background-image`, `gradient`, `positioned-overlap`, `text-shadow`, `blend`, `unresolved`). `--require-contrast-coverage PCT` fails the run when less than `PCT` percent of the text was verified on any of them, and prints the coverage. Text reviewed by hand, like a title over a photo with a scrim, is listed in the config's `contrast-exceptions` with a reason and counts as verified by exception: [docs/config.md](docs/config.md#contrast-coverage).
+`--json` reports how much text `contrast` measured, per page, theme and viewport class (`compact`, `medium`, `expanded`): text checked, verified (passed or failed), skipped (hidden, off-screen, disabled or transparent text, which WCAG 1.4.3 does not cover), and unverified by reason (`background-image`, `gradient`, `positioned-overlap`, `text-shadow`, `blend`, `unresolved`). `--require-contrast-coverage PCT` fails the run when less than `PCT` percent of the text was verified on any of them, and prints the coverage. Text reviewed by hand, like a title over a photo with a scrim, is listed in the config's `contrast-exceptions` with a reason and counts as verified by exception: [docs/config.md](docs/config.md#contrast-coverage).
 
 ### Baselines
 
@@ -418,6 +419,8 @@ The full list is in `cssdiff --help`.
 
 Each page is decoded by its BOM, then its `<meta charset>`, else as UTF-8, the same on disk and over HTTP, and parsed into Blitz's headless DOM. `<link>` and `@import` load from disk. Stylo computes the cascade per viewport: specificity, `!important`, `@layer`, `@media`, `@supports`, custom properties, inheritance, `::before` and `::after`. Elements pair by structural path (`/html[1]/body[1]/main[1]`), not class names, so renamed classes with unchanged styles produce no diff.
 
+Container queries (`@container`, named or not, `width`, `height`, `inline-size`, `block-size`, `aspect-ratio`, `orientation`, ranges, `and`/`or`/`not`, `px`/`em`/`rem`/viewport units) are evaluated against each container's laid-out content box, then the page is laid out again until no query changes, as in Chrome: nested containers settle one level per layout. Containers get layout containment, and one whose size would come from its content (a flex or grid item, a float, `inline-block`, every `container-type: size`) is sized as if empty, as size containment sizes it. Both `layout` and the diff see the result.
+
 On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout computed-style changes Chrome's `getComputedStyle()` found, and none it did not, in 0.42 s per comparison against 71 s per version for Chrome: [docs/benchmark.md](docs/benchmark.md).
 
 ## Limitations
@@ -432,6 +435,7 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - `text-wrap: balance|pretty`, `hyphens: auto`, `line-clamp` and `field-sizing: content` are not implemented, and a `white-space: nowrap` inline breaks next to an inline box it holds: `layout` skips those blocks.
 - SVG `<text>` is not laid out: `layout` does not check it.
 - Chrome can start a line with `:` or `!` that follows a normal space; the layout engine never breaks there, so `line-start-punct` cannot see it. `fr-space` reports those spaces in French text.
+- Container queries the engine cannot evaluate (style and scroll-state queries, container-relative and font-metric units) never apply: `layout` reports the elements they style as `unverified` (`container-query`) and warns. A size-contained container's computed `width`, `box-sizing` and `flex` read as the pinned size it is laid out at, and `contain` reads `layout`.
 - `:lang()` matches like Chrome's for a single range (`:lang(ko)`). Lists and quoted ranges never match, as in Chrome, and `layout` warns about them.
 - Box positions follow the layout engine: table cells and rows, inline `<svg>` sized only by `viewBox`, and `select` elements left `inline-block` are placed or sized differently from Chrome. Box rules skip table contents.
 - An inline element's box (`span`, `a` in text) is as tall as its line in cssdiff, and as its font's ascent and descent in Chrome.

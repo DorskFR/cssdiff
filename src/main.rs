@@ -1056,7 +1056,7 @@ fn coverage_text(report: &LayoutReport) -> String {
                 .collect();
             writeln!(
                 out,
-                "coverage: {}{} {}: {} of {} verified ({:.1}%){}{}",
+                "coverage: {}{} {}: {} of {} verified ({:.1}%){}{}{}",
                 page.page,
                 c.theme
                     .as_deref()
@@ -1075,6 +1075,11 @@ fn coverage_text(report: &LayoutReport) -> String {
                     String::new()
                 } else {
                     format!(", {} by exception", c.exceptions.len())
+                },
+                if c.skipped == 0 {
+                    String::new()
+                } else {
+                    format!(", {} skipped", c.skipped)
                 }
             )
             .unwrap();
