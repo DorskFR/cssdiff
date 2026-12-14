@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use blitz_dom::{NodeId, local_name};
+use blitz_dom::{CopyStyleGetters, NodeId, local_name};
 use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
@@ -177,7 +177,7 @@ fn clip_region(styles: &ComputedValues, rect: Rect) -> Option<Rect> {
         });
     };
     if matches!(
-        styles.clone_position(),
+        *styles.get_box().get_position(),
         Position::Absolute | Position::Fixed
     ) {
         let clip = value(styles, LonghandId::Clip);
@@ -324,7 +324,7 @@ impl<'a> Model<'a> {
             let transparent = state.transparent || styles.get_effects().opacity == 0.0;
             let layered = state.layered
                 || matches!(
-                    styles.clone_position(),
+                    *styles.get_box().get_position(),
                     Position::Absolute | Position::Fixed
                 );
             let own_clip = clip_region(&styles, rect);

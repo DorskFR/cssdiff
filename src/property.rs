@@ -20,6 +20,7 @@ pub struct Property {
 /// resolve to the physical longhand they map to, so they only duplicate it.
 /// Gecko-internal properties (`-moz-*`, `-x-*`) are left out too.
 pub fn all() -> Vec<Property> {
+    prefs();
     // Blitz enables Stylo prefs (grid, columns, writing-mode…) when it creates
     // a document; properties behind them are unknown until then.
     drop(blitz_dom::BaseDocument::new(
@@ -35,4 +36,14 @@ pub fn all() -> Vec<Property> {
             (!PropertyDeclarationId::Longhand(id).is_logical()).then_some(Property { name, id })
         })
         .collect()
+}
+
+/// Stylo prefs Blitz leaves off for CSS Chrome supports: `:has()`, and
+/// properties Blitz parses without laying out. Set before any stylesheet is parsed.
+pub(crate) fn prefs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    });
 }

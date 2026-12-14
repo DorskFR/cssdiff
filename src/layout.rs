@@ -689,10 +689,7 @@ pub fn check_page(
             let Some(view) = model.view(block) else {
                 continue;
             };
-            if let Some(reason) = block
-                .unemulated
-                .or_else(|| inherited(&page, block.node, unemulated))
-            {
+            if let Some(reason) = inherited(&page, block.node, unemulated) {
                 skipped.entry(block.key.clone()).or_insert(Skipped {
                     element: block.label.clone(),
                     path: block.key.clone(),
@@ -1631,7 +1628,7 @@ fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
         .doc
         .try_root_element()
         .and_then(|n| n.primary_styles())
-        .map_or(16.0, |s| s.clone_font_size().computed_size().px());
+        .map_or(16.0, |s| s.slow_clone_font_size().computed_size().px());
     let root = page.doc.try_root_element().map(|n| n.id);
     let mut out = [checks::Padding::None; 2];
     for (css, inline) in page.css_sources() {
@@ -1807,7 +1804,7 @@ fn declarations(body: &str) -> impl Iterator<Item = (String, String)> + '_ {
     })
 }
 
-fn style_rules(css: &str) -> Vec<(String, String)> {
+pub(crate) fn style_rules(css: &str) -> Vec<(String, String)> {
     let css = strip_comments(css);
     let mut out = Vec::new();
     let mut open: Vec<(String, usize)> = Vec::new();

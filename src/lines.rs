@@ -1,15 +1,9 @@
 use std::collections::HashMap;
 
 use blitz_dom::node::TextBrush;
-use blitz_dom::{BaseDocument, Node, NodeId};
-use parley::{
-    Alignment, AlignmentOptions, BreakReason, InlineBoxKind, PositionedLayoutItem, YieldData,
-};
+use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
+use parley::{BreakReason, PositionedLayoutItem};
 use serde::Serialize;
-
-use style::computed_values::text_wrap_mode::T as TextWrapMode;
-use style::properties::ComputedValues;
-use style::values::specified::text::{TextAlignKeyword, TextAlignLast};
 
 use crate::geometry::Rect;
 use crate::page::Page;
@@ -58,9 +52,6 @@ pub struct Block {
     pub content_width: f32,
     pub text: String,
     pub lines: Vec<Line>,
-    /// Why the engine's breaks differ from Chrome's here.
-    #[serde(skip)]
-    pub unemulated: Option<&'static str>,
     /// Some characters have no glyph in the fonts loaded.
     #[serde(skip)]
     pub missing_glyphs: bool,
@@ -105,11 +96,13 @@ fn block(
     let layout = node.element_data()?.inline_layout_data.as_ref()?;
     let (key, label) = name(doc, node, names)?;
     let box_ = node.final_layout();
-    let content_width = box_.size.width
-        - box_.padding.left
-        - box_.padding.right
-        - box_.border.left
-        - box_.border.right;
+    let exact = node.unrounded_layout();
+    let rounded = box_.content_box_width();
+    // The unrounded box is in its placer's writing mode: trusted only when it agrees.
+    let content_width = match exact.content_box_width() {
+        w if (w - rounded).abs() <= 1.0 => w,
+        _ => rounded,
+    };
     let origin = doc
         .get_client_bounding_rect(node.id)
         .map_or((0.0, 0.0), |r| (r.x as f32, r.y as f32));
@@ -118,35 +111,10 @@ fn block(
         origin.1 + box_.border.top + box_.padding.top,
     );
 
-    let wraps = |s: &ComputedValues| s.clone_text_wrap_mode() == TextWrapMode::Wrap;
-    let styles = node.primary_styles();
-    let block_wraps = styles.as_ref().is_none_or(|s| wraps(s));
-    drop(styles);
-    let mut unemulated = None;
     let mut missing_glyphs = false;
-    let rebroken = if block_wraps {
-        rebreak_nowrap_boxes(doc, node, &layout.layout)
-    } else {
-        Rebreak::Unneeded
-    };
-    let parley_layout = match &rebroken {
-        Rebreak::Unneeded => &layout.layout,
-        Rebreak::Done(fixed) if fixed.len() == layout.layout.len() => fixed,
-        Rebreak::Done(fixed) => {
-            unemulated = Some(
-                "white-space: nowrap around an inline box, one line more than the layout engine's",
-            );
-            fixed
-        }
-        Rebreak::Failed => {
-            unemulated = Some("white-space: nowrap around an inline box");
-            &layout.layout
-        }
-    };
-
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
-    for line in parley_layout.lines() {
+    for line in layout.layout.lines() {
         let metrics = line.metrics();
         let indent = metrics.indent;
         let advance = metrics.advance - metrics.hanging_advance;
@@ -198,7 +166,7 @@ fn block(
         }
         let first_segment = first_segment(&layout.text, &line);
         lines.push(Line {
-            text: layout.text.get(line.text_range()).unwrap_or("").to_string(),
+            text: without_boxes(layout, line.text_range()),
             advance,
             slack: content_width - indent - advance,
             hanging: metrics.hanging_advance,
@@ -228,220 +196,19 @@ fn block(
         key,
         label,
         content_width,
-        text: layout.text.clone(),
+        text: without_boxes(layout, 0..layout.text.len()),
         lines,
-        unemulated,
         missing_glyphs,
     })
 }
 
-type TextLayout = parley::Layout<TextBrush>;
-
-enum Rebreak {
-    Unneeded,
-    Done(Box<TextLayout>),
-    Failed,
-}
-
-/// Parley gives an inline box the wrap mode of the text before it, so it
-/// breaks inside a `nowrap` run holding a box, or lets the run overflow
-/// instead of moving it to the next line. Breaks the lines again with the
-/// widths Blitz used, ending each such line before the run.
-fn rebreak_nowrap_boxes(doc: &BaseDocument, block: &Node, layout: &TextLayout) -> Rebreak {
-    let mut roots: HashMap<NodeId, Option<NodeId>> = HashMap::new();
-    let mut root_of = |id: NodeId| {
-        *roots
-            .entry(id)
-            .or_insert_with(|| nowrap_root(doc, id, block.id))
-    };
-    let parent = |id: u64| doc.get_node(NodeId::from_u64(id)).and_then(|n| n.parent);
-    let boxed: Vec<NodeId> = layout
-        .inline_boxes()
-        .filter(|b| b.kind == InlineBoxKind::InFlow)
-        .filter_map(|b| root_of(parent(b.id)?))
-        .collect();
-    if boxed.is_empty() {
-        return Rebreak::Unneeded;
-    }
-    if layout
-        .inline_boxes()
-        .any(|b| b.kind == InlineBoxKind::CustomOutOfFlow)
-    {
-        return Rebreak::Failed;
-    }
-    let mut item_root = |item: &PositionedLayoutItem<'_, TextBrush>| match item {
-        PositionedLayoutItem::GlyphRun(run) => (root_of(run.style().brush.id), run.advance()),
-        PositionedLayoutItem::InlineBox(b) => (parent(b.id).and_then(&mut root_of), b.width),
-    };
-    let mut misbroken = |layout: &TextLayout| -> Option<(usize, f32)> {
-        let lines: Vec<Vec<(Option<NodeId>, f32)>> = layout
-            .lines()
-            .map(|line| {
-                line.items()
-                    .filter(|i| {
-                        !matches!(i, PositionedLayoutItem::InlineBox(b) if b.kind != InlineBoxKind::InFlow)
-                    })
-                    .map(|i| item_root(&i))
-                    .collect()
-            })
-            .collect();
-        for (i, (line, items)) in layout.lines().zip(&lines).enumerate() {
-            let m = line.metrics();
-            let room = m.inline_max_coord - m.inline_min_coord - m.indent;
-            let mut hanging = m.hanging_advance + 0.01;
-            let mut ink = items.as_slice();
-            while let Some((item, rest)) = ink.split_last()
-                && item.1 <= hanging
-            {
-                hanging -= item.1;
-                ink = rest;
-            }
-            let last = ink.last().and_then(|item| item.0);
-            let Some(root) = last.filter(|r| boxed.contains(r)) else {
-                continue;
-            };
-            let split = lines
-                .get(i + 1)
-                .and_then(|next| next.first())
-                .map(|item| item.0)
-                == Some(last);
-            let overflows = m.advance - m.hanging_advance > room + 0.01;
-            let before: f32 = items
-                .iter()
-                .take_while(|item| item.0 != Some(root))
-                .map(|item| item.1)
-                .sum();
-            if split || (overflows && before > 0.0) {
-                return Some((i, before));
-            }
-        }
-        None
-    };
-
-    let widths: Vec<(f32, f32)> = layout
-        .lines()
-        .map(|l| (l.metrics().inline_min_coord, l.metrics().inline_max_coord))
-        .collect();
-    let Some(&(_, width)) = widths.first().map(|(min, max)| (*min, max - min)).as_ref() else {
-        return Rebreak::Unneeded;
-    };
-    if widths
-        .iter()
-        .any(|(min, max)| *min != 0.0 || (max - min - width).abs() > 0.01)
-    {
-        return Rebreak::Failed;
-    }
-    let top = layout
-        .lines()
-        .next()
-        .map_or(0.0, |l| l.metrics().block_min_coord);
-    let align = alignment(block);
-    let mut limits: Vec<Option<f32>> = Vec::new();
-    let replay = rebreak(layout, width, top, &limits, align);
-    let ranges = |l: &TextLayout| l.lines().map(|l| l.text_range()).collect::<Vec<_>>();
-    if ranges(&replay) != ranges(layout) {
-        return Rebreak::Failed;
-    }
-    let mut current: Option<TextLayout> = None;
-    for _ in 0..=layout.len() {
-        let Some((line, before)) = misbroken(current.as_ref().unwrap_or(layout)) else {
-            return current.map_or(Rebreak::Unneeded, |l| Rebreak::Done(Box::new(l)));
-        };
-        if before <= 0.0 || limits.get(line).copied().flatten().is_some() {
-            return Rebreak::Failed;
-        }
-        if limits.len() <= line {
-            limits.resize(line + 1, None);
-        }
-        let indent = current
-            .as_ref()
-            .unwrap_or(layout)
-            .get(line)
-            .map_or(0.0, |l| l.metrics().indent);
-        limits[line] = Some(indent + before + 0.01);
-        current = Some(rebreak(layout, width, top, &limits, align));
-    }
-    Rebreak::Failed
-}
-
-fn rebreak(
-    layout: &TextLayout,
-    width: f32,
-    top: f32,
-    limits: &[Option<f32>],
-    (align, last_line): (Alignment, Option<Alignment>),
-) -> TextLayout {
-    let limit = |i: usize| limits.get(i).copied().flatten().unwrap_or(width);
-    let mut out = layout.clone();
-    let mut breaker = out.break_lines();
-    let state = breaker.state_mut();
-    state.set_layout_max_advance(width);
-    state.set_line_max_advance(limit(0));
-    state.set_line_x(0.0);
-    state.set_line_y(top as f64);
-    let mut line = 0;
-    while let Some(event) = breaker.break_next() {
-        if let YieldData::LineBreak(_) = event {
-            line += 1;
-            let state = breaker.state_mut();
-            state.set_line_x(0.0);
-            state.set_line_max_advance(limit(line));
-        }
-    }
-    breaker.finish();
-    out.align(
-        align,
-        AlignmentOptions {
-            align_when_overflowing: false,
-            last_line_alignment: last_line,
-        },
-    );
-    out
-}
-
-fn alignment(block: &Node) -> (Alignment, Option<Alignment>) {
-    let Some(styles) = block.primary_styles() else {
-        return (Alignment::Start, None);
-    };
-    let align = match styles.clone_text_align() {
-        TextAlignKeyword::Start => Alignment::Start,
-        TextAlignKeyword::End => Alignment::End,
-        TextAlignKeyword::Left | TextAlignKeyword::MozLeft => Alignment::Left,
-        TextAlignKeyword::Right | TextAlignKeyword::MozRight => Alignment::Right,
-        TextAlignKeyword::Center | TextAlignKeyword::MozCenter => Alignment::Center,
-        TextAlignKeyword::Justify => Alignment::Justify,
-    };
-    let last = match styles.clone_text_align_last() {
-        TextAlignLast::Auto => None,
-        TextAlignLast::Start => Some(Alignment::Start),
-        TextAlignLast::End => Some(Alignment::End),
-        TextAlignLast::Left => Some(Alignment::Left),
-        TextAlignLast::Right => Some(Alignment::Right),
-        TextAlignLast::Center => Some(Alignment::Center),
-        TextAlignLast::Justify => Some(Alignment::Justify),
-    };
-    (align, last)
-}
-
-/// The outermost `nowrap` inline holding `id` without a wrapping inline in
-/// between, below `block`.
-fn nowrap_root(doc: &BaseDocument, id: NodeId, block: NodeId) -> Option<NodeId> {
-    let mut root = None;
-    let mut current = id;
-    while current != block {
-        let node = doc.get_node(current)?;
-        if node.is_element() {
-            if node
-                .primary_styles()
-                .is_some_and(|s| s.clone_text_wrap_mode() == TextWrapMode::Wrap)
-            {
-                break;
-            }
-            root = Some(current);
-        }
-        current = node.parent?;
-    }
-    root
+/// The text of `range`, without the characters standing in for inline boxes.
+fn without_boxes(layout: &blitz_dom::node::TextLayout, range: std::ops::Range<usize>) -> String {
+    let text = layout.text.get(range.clone()).unwrap_or("");
+    text.char_indices()
+        .filter(|&(i, _)| !layout.is_inline_box_char(range.start + i))
+        .map(|(_, c)| c)
+        .collect()
 }
 
 fn name(
