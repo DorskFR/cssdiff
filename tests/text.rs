@@ -160,11 +160,7 @@ fn nowrap_runs_holding_an_icon_are_measured() {
     let run = layout(site.path(), &["-w", "280..420:2"]);
     assert_eq!(
         report(&run, "skipped", &["element", "reason"]),
-        [[
-            "html > body > p#end[3]",
-            "white-space: nowrap around an inline box, one line more than the layout engine's"
-        ]
-        .map(String::from)]
+        Vec::<Vec<String>>::new()
     );
 }
 
@@ -279,7 +275,11 @@ fn unemulated_field_sizing_names_the_element() {
          <p id=x>Name <input value=Ada> here</p>",
     )
     .unwrap();
-    let run = layout(dir.path(), &["-v", "400x800"]);
+    let fonts = fixtures().join("fonts");
+    let run = layout(
+        dir.path(),
+        &["-v", "400x800", "--font-dir", fonts.to_str().unwrap()],
+    );
     assert_eq!(
         report(&run, "skipped", &["element", "reason"]),
         [

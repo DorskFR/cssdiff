@@ -95,6 +95,7 @@ pub fn routes(values: &[String]) -> Result<Vec<String>> {
             if !v.starts_with('/') {
                 bail!("route {v:?} must start with / (or name an existing routes file)");
             }
+            check_route(v)?;
             out.push(v.clone());
             continue;
         }
@@ -108,12 +109,21 @@ pub fn routes(values: &[String]) -> Result<Vec<String>> {
             if !line.starts_with('/') {
                 bail!("route {line:?} in {v} must start with /");
             }
+            check_route(line).map_err(|e| anyhow::anyhow!("{e} in {v}"))?;
             out.push(line.to_string());
         }
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert(r.clone()));
     Ok(out)
+}
+
+fn check_route(route: &str) -> Result<()> {
+    let path = route.split(['?', '#']).next().unwrap_or_default();
+    if route.starts_with("//") || route.starts_with("/\\") || path.contains("://") {
+        bail!("route {route:?} must be a path on the server, without a host or scheme");
+    }
+    Ok(())
 }
 
 fn html_files(root: &Path) -> Result<Vec<PathBuf>> {

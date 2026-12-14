@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use blitz_dom::{Node, NodeId};
+use blitz_dom::{CopyStyleGetters, Node, NodeId};
 use style::computed_values::visibility::T as Visibility;
 
 use crate::geometry::Model;

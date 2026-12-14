@@ -70,21 +70,21 @@ Comparing two versions in Chrome takes two dumps, about 140 s against cssdiff's 
 
 | Page | Blocks | Same breaks | Blocks ≥ 2 px from a break | Same breaks there |
 |---|---|---|---|---|
-| English | 2115 | 2111 (99.8%) | 1958 | 1958 (100.0%) |
-| French | 2115 | 2097 (99.1%) | 1917 | 1912 (99.7%) |
-| Japanese | 2115 | 2105 (99.5%) | 1888 | 1887 (99.9%) |
-| Korean | 2115 | 2111 (99.8%) | 1998 | 1998 (100.0%) |
-| **All** | **8460** | **8424 (99.6%)** | 7761 | 7755 (99.9%) |
+| English | 2115 | 2111 (99.8%) | 1950 | 1950 (100.0%) |
+| French | 2115 | 2100 (99.3%) | 1926 | 1921 (99.7%) |
+| Japanese | 2115 | 2104 (99.5%) | 1876 | 1876 (100.0%) |
+| Korean | 2115 | 2111 (99.8%) | 1996 | 1996 (100.0%) |
+| **All** | **8460** | **8426 (99.6%)** | 7748 | 7743 (99.9%) |
 
 "≥ 2 px from a break" leaves out blocks where a line was full or a pushed word missed fitting by less than 2 px, the `--tolerance` band in which `layout` reports `uncertain`. Chrome's output was identical across two runs.
 
-The 36 disagreements:
+The 34 disagreements:
 
 | Cause | Blocks |
 |---|---|
 | `<button>` text within 2 px of a break (`width: 22%`, padded): the buttons' text boxes differ by about 1 px | 22 |
 | Chrome breaks before `:`, `!` or `?` after a normal space (`Impôts crypto` / `: simplifiés`); cssdiff never does. `fr-space` reports these spaces | 7 |
-| A pushed word within 1 px of fitting, or a full line within 1 px of breaking | 7 |
+| A pushed word within 1 px of fitting, or a full line within 1 px of breaking | 5 |
 
 ### Engine settings that change the result
 
@@ -97,7 +97,7 @@ The 36 disagreements:
 
 ### Inline inputs and nowrap icons
 
-Two fixtures, same font, Chrome and settings as above. Before 0.12.0, blocks holding a `field-sizing: content` input or an icon in a `nowrap` run were skipped, and a default-width input was `min(available, 300px)` wide.
+Two fixtures, same font, Chrome and settings as above.
 
 | Fixture | Widths | Blocks | Same breaks |
 |---|---|---|---|
@@ -108,7 +108,7 @@ Two fixtures, same font, Chrome and settings as above. Before 0.12.0, blocks hol
 |---|---|
 | Input widths | Blitz has no `field-sizing` and gives a text input `min(available, 300px)`. cssdiff sets Chrome's width: under `field-sizing: content` the value (else the placeholder) shaped in the input's font, 1 px when empty; otherwise `ceil(c × size + round(xMax − xMin) − c)` with `c = max(avg, round(avg))`, `avg` the OS/2 average character width and `xMin`/`xMax` the `head` bounding box. That formula matches Chrome's width for all 750 inputs measured: DejaVu Sans, DejaVu Sans Mono, Liberation Serif, Liberation Sans and Noto Sans, 8 to 32 px, `size` 1 to 33. Every input of the fixture is within 0.05 px of Chrome's width in DejaVu Sans, Liberation Serif and DejaVu Sans Mono |
 | Inputs wider than their line | With Liberation Serif or DejaVu Sans Mono, 2 of 707 blocks per font differ at 200 and 204 px, where a 208 px default input is wider than the line: the text after it breaks one word apart |
-| Nowrap runs holding an icon | Parley takes an inline box's wrap mode from the text before it, so it breaks between the icon and the rest of a `nowrap` run, or lets the run overflow instead of moving it down. cssdiff breaks such blocks again, ending the line before the run. Where that adds a line, Blitz's boxes are one line short and the block is skipped (`#end` at 286, 288 and 368 to 378 px); the icon's own box keeps Blitz's position |
+| Nowrap runs holding an icon | Parley 0.14 (Blitz 0.3.0-beta.7) breaks before a `nowrap` run holding an icon as Chrome does; no block of the fixture is skipped |
 
 To reproduce, copy a fixture to `index.html` next to `fonts/DejaVuSans-Latin.woff2`, then run `examples/lines` and `bench/chrome-lines.mjs` on that directory and compare with `bench/lines-agreement.py`.
 

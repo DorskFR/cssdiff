@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use blitz_dom::{BaseDocument, DocumentConfig, Node, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
+use blitz_traits::time::Timestamp;
 use parley::FontContext;
 
 use style::properties::ComputedValues;
@@ -110,9 +112,147 @@ impl Source {
     }
 }
 
+pub fn base_prefix(arg: &str) -> Result<String, String> {
+    if arg.contains("://") || arg.contains(['?', '#']) {
+        return Err(format!(
+            "{arg:?} is not a path prefix: give a path such as /docs, without scheme, query or fragment"
+        ));
+    }
+    Ok(path_prefix(arg))
+}
+
+pub(crate) fn path_prefix(base: &str) -> String {
+    match base.trim().trim_matches('/') {
+        "" => String::new(),
+        path => format!("/{path}"),
+    }
+}
+
+/// The server's path, then the route's path and query: never another host.
+pub fn route_url(origin: &url::Url, route: &str) -> url::Url {
+    let route = route.split('#').next().unwrap_or_default();
+    let (path, query) = match route.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (route, None),
+    };
+    let mut url = origin.clone();
+    url.set_fragment(None);
+    url.set_path(&format!("{}{path}", origin.path().trim_end_matches('/')));
+    url.set_query(query);
+    url
+}
+
+/// A page's text, decoded as a browser would without HTTP headers: by its BOM,
+/// then a `<meta>` charset in the first 1024 bytes, else as UTF-8 with invalid
+/// bytes replaced.
+pub fn decode_html(bytes: &[u8]) -> String {
+    let (encoding, body) = match encoding_rs::Encoding::for_bom(bytes) {
+        Some((encoding, bom)) => (encoding, &bytes[bom..]),
+        None => (
+            meta_charset(&bytes[..bytes.len().min(1024)]).unwrap_or(encoding_rs::UTF_8),
+            bytes,
+        ),
+    };
+    encoding.decode_without_bom_handling(body).0.into_owned()
+}
+
+fn meta_charset(head: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let mut i = 0;
+    while i < head.len() {
+        let rest = &head[i..];
+        if rest.starts_with(b"<!--") {
+            i += rest
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map_or(rest.len(), |end| end + 3);
+        } else if rest.len() > 5
+            && rest[..5].eq_ignore_ascii_case(b"<meta")
+            && (rest[5].is_ascii_whitespace() || rest[5] == b'/')
+        {
+            let (attrs, end) = attributes(&rest[5..]);
+            i += 5 + end;
+            if let Some(encoding) = charset_of(&attrs) {
+                return Some(encoding);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// The lowercased attributes of a tag, and the bytes read up to its `>`.
+fn attributes(tag: &[u8]) -> (Vec<(String, String)>, usize) {
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    let until = |i: usize, stop: &dyn Fn(u8) -> bool| {
+        tag[i..]
+            .iter()
+            .position(|&b| stop(b))
+            .map_or(tag.len(), |n| i + n)
+    };
+    loop {
+        i = until(i, &|b| !b.is_ascii_whitespace() && b != b'/');
+        if i >= tag.len() || tag[i] == b'>' {
+            return (attrs, (i + 1).min(tag.len()));
+        }
+        let end = until(i, &|b| {
+            b.is_ascii_whitespace() || matches!(b, b'=' | b'>' | b'/')
+        });
+        let name = String::from_utf8_lossy(&tag[i..end]).to_ascii_lowercase();
+        i = until(end, &|b| !b.is_ascii_whitespace());
+        let mut value = String::new();
+        if tag.get(i) == Some(&b'=') {
+            i = until(i + 1, &|b| !b.is_ascii_whitespace());
+            let (start, stop) = match tag.get(i) {
+                Some(&q @ (b'"' | b'\'')) => (i + 1, until(i + 1, &|b| b == q)),
+                _ => (i, until(i, &|b| b.is_ascii_whitespace() || b == b'>')),
+            };
+            value = String::from_utf8_lossy(&tag[start..stop]).to_ascii_lowercase();
+            i = if start > i {
+                (stop + 1).min(tag.len())
+            } else {
+                stop
+            };
+        }
+        attrs.push((name, value));
+    }
+}
+
+fn charset_of(attrs: &[(String, String)]) -> Option<&'static encoding_rs::Encoding> {
+    let get = |name: &str| {
+        attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let label = match get("charset") {
+        Some(charset) => charset,
+        None if get("http-equiv") == Some("content-type") => charset_in_content(get("content")?)?,
+        None => return None,
+    };
+    let encoding = encoding_rs::Encoding::for_label(label.trim().as_bytes())?;
+    Some(if encoding == encoding_rs::X_USER_DEFINED {
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding.output_encoding()
+    })
+}
+
+fn charset_in_content(content: &str) -> Option<&str> {
+    let rest = &content[content.find("charset")? + "charset".len()..];
+    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+    match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split(q).next().filter(|_| rest[1..].contains(q)),
+        _ => rest.split([';', ' ', '\t', '\n', '\r']).next(),
+    }
+}
+
 /// Chrome's user-agent rules where Blitz's differ.
-static CHROME_UA: std::sync::LazyLock<UserAgentStylesheet> =
-    std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("chrome.css")));
+static CHROME_UA: std::sync::LazyLock<UserAgentStylesheet> = std::sync::LazyLock::new(|| {
+    crate::property::prefs();
+    UserAgentStylesheet::parse(include_str!("chrome.css"))
+});
 
 pub struct Page {
     pub doc: BaseDocument,
@@ -128,6 +268,7 @@ pub struct Page {
     size: Option<Size>,
     focused: Option<NodeId>,
     focus_within: Option<bool>,
+    has_scopes: Option<Vec<NodeId>>,
     clock: f64,
 }
 
@@ -185,27 +326,22 @@ impl Page {
         touch: bool,
     ) -> Result<Page> {
         let path = root.join(relative);
-        let html = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let url_path: Vec<String> = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let (provider, fetched) = FileNetProvider::new(root.to_path_buf(), base, touch);
-        let base_url = format!(
-            "file://{}/{}",
-            base.trim_end_matches('/'),
-            url_path.join("/")
-        );
-        Ok(Self::parse(
-            &html,
-            base_url,
+        let url_path = Path::new("/").join(path_prefix(base)).join(relative);
+        let base_url = url::Url::from_file_path(&url_path)
+            .map_err(|()| anyhow!("{} has no file URL", url_path.display()))?;
+        let page = Self::parse(
+            &decode_html(&bytes),
+            base_url.into(),
             Arc::new(provider),
             fetched,
             fonts,
             None,
             None,
-        ))
+        );
+        page.require_stylesheets(&path.display().to_string())?;
+        Ok(page)
     }
 
     fn load_http(
@@ -215,22 +351,33 @@ impl Page {
         fonts: Option<&FontContext>,
         touch: bool,
     ) -> Result<Page> {
-        let url = origin
-            .join(&route.to_string_lossy())
-            .with_context(|| format!("invalid route {}", route.display()))?;
+        let url = route_url(origin, &route.to_string_lossy());
         let (status, body, final_url) =
             net::get(agent, url.as_str()).map_err(anyhow::Error::msg)?;
-        let html = String::from_utf8_lossy(&body);
         let (provider, fetched) = HttpNetProvider::new(agent.clone(), touch);
-        Ok(Self::parse(
-            &html,
+        let page = Self::parse(
+            &decode_html(&body),
             final_url,
             Arc::new(provider),
             fetched,
             fonts,
             Some(status),
             Some(format!("url(\"{}/", origin.origin().ascii_serialization())),
-        ))
+        );
+        page.require_stylesheets(url.as_str())?;
+        Ok(page)
+    }
+
+    /// A page whose linked stylesheets all failed would compare as unstyled.
+    fn require_stylesheets(&self, page: &str) -> Result<()> {
+        let fetched = self.fetched.lock().unwrap();
+        if fetched.stylesheets.is_empty() && !fetched.stylesheet_warnings.is_empty() {
+            bail!(
+                "{page} loaded none of its stylesheets: {}",
+                fetched.stylesheet_warnings.join("; ")
+            );
+        }
+        Ok(())
     }
 
     fn parse(
@@ -270,6 +417,7 @@ impl Page {
             size: None,
             focused: None,
             focus_within: None,
+            has_scopes: None,
             clock: 0.0,
         }
     }
@@ -278,9 +426,13 @@ impl Page {
         self.size = Some(size);
         self.doc
             .set_viewport(Viewport::new(size.width, size.height, 1.0, self.scheme));
-        self.settle(|doc, now| doc.resolve(now));
+        self.settle(|doc, now| {
+            doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(now)))
+        });
         if crate::lines::size_fields(self) {
-            self.settle(|doc, now| doc.resolve(now));
+            self.settle(|doc, now| {
+                doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(now)))
+            });
         }
         self.names = std::sync::OnceLock::new();
         let mut fetched = self.fetched.lock().unwrap();
@@ -383,7 +535,9 @@ impl Page {
     /// Set (or clear) `state` on every element at once, then restyle.
     pub fn force_state(&mut self, state: State, on: bool) {
         self.set_flags(state.flags(), on);
-        self.settle(|doc, now| doc.resolve(now));
+        self.settle(|doc, now| {
+            doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(now)))
+        });
         self.names = std::sync::OnceLock::new();
     }
 
@@ -429,7 +583,7 @@ impl Page {
                     .map(|&id| (id, true)),
             );
         for (id, on) in toggles {
-            self.doc.snapshot_node(id);
+            self.doc.snapshot_node(id, &qual.local);
             let Some(node) = self.doc.get_node_mut(id) else {
                 continue;
             };
@@ -450,6 +604,7 @@ impl Page {
             }
         }
         self.focused = target;
+        self.restyle_for_has();
         self.settle(|doc, now| doc.resolve_stylist(now));
     }
 
@@ -551,6 +706,56 @@ impl Page {
                 node.mark_ancestors_dirty();
             });
         }
+        self.restyle_for_has();
+    }
+
+    /// Stylo leaves `:has()` invalidation to the embedder and Blitz does none,
+    /// so a state change restyles the parent of every element whose `:has()`
+    /// reads a state, with its subtree: the subject is that element, below or beside it.
+    fn restyle_for_has(&mut self) {
+        let scopes = match self.has_scopes.take() {
+            Some(scopes) => scopes,
+            None => self.has_scopes(),
+        };
+        for &id in &scopes {
+            if let Some(node) = self.doc.get_node_mut(id) {
+                node.set_restyle_hint(
+                    style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                );
+            }
+        }
+        self.has_scopes = Some(scopes);
+    }
+
+    fn has_scopes(&self) -> Vec<NodeId> {
+        let root = || self.doc.try_root_element().map(|n| n.id);
+        let mut out = Vec::new();
+        for (css, _) in self.css_sources() {
+            if !has_on_state(&css) {
+                continue;
+            }
+            for (prelude, _) in crate::layout::style_rules(&css) {
+                for selector in split_top_level(&prelude, ',') {
+                    let Some(anchor) = has_anchor(selector) else {
+                        continue;
+                    };
+                    let Some(anchor) = anchor else {
+                        return root().into_iter().collect();
+                    };
+                    let Ok(nodes) = self.doc.query_selector_all(&anchor) else {
+                        return root().into_iter().collect();
+                    };
+                    out.extend(
+                        nodes
+                            .into_iter()
+                            .filter_map(|id| self.doc.get_node(id)?.parent),
+                    );
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// `(key, label)` of every entry. Pseudo-elements come and go with the
@@ -650,5 +855,120 @@ fn walk(doc: &BaseDocument, parent: &Node, key: &str, label: &str, out: &mut Vec
             }
         }
         walk(doc, child, &child_key, &child_label, out);
+    }
+}
+
+const STATES: [&str; 3] = [":hover", ":focus", ":active"];
+
+/// Whether a `:has()` argument in `css` holds a state cssdiff toggles.
+fn has_on_state(css: &str) -> bool {
+    let lower = css.to_ascii_lowercase();
+    lower
+        .match_indices(":has(")
+        .any(|(at, m)| state_in(&lower[at + m.len()..]))
+}
+
+/// Whether the parenthesised argument opening `arg` holds a state.
+fn state_in(arg: &str) -> bool {
+    let end = closing(arg).unwrap_or(arg.len());
+    STATES.iter().any(|s| arg[..end].contains(s))
+}
+
+/// The byte index of the `)` closing an argument whose `(` precedes `arg`.
+fn closing(arg: &str) -> Option<usize> {
+    let mut depth = 1;
+    arg.char_indices().find_map(|(i, c)| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        (depth == 0).then_some(i)
+    })
+}
+
+fn split_top_level(list: &str, at: char) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
+    for (i, c) in list.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            c if c == at && depth == 0 => {
+                out.push(&list[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&list[start..]);
+    out
+}
+
+/// For a selector whose `:has()` reads a state, the elements holding that
+/// `:has()`: the selector up to its compound, without any `:has()`. `None`
+/// inside when that cannot be told apart from the state itself.
+fn has_anchor(selector: &str) -> Option<Option<String>> {
+    let lower = selector.to_ascii_lowercase();
+    let (at, _) = lower
+        .match_indices(":has(")
+        .find(|(at, m)| state_in(&lower[at + m.len()..]))?;
+    let depth = lower[..at].matches('(').count() - lower[..at].matches(')').count();
+    let after = at + ":has(".len() + closing(&lower[at + 5..])? + 1;
+    let end = lower[after..]
+        .char_indices()
+        .scan(0i32, |depth, (i, c)| {
+            *depth += match c {
+                '(' | '[' => 1,
+                ')' | ']' => -1,
+                _ => 0,
+            };
+            Some((i, c, *depth))
+        })
+        .find(|&(_, c, d)| d <= 0 && (c.is_whitespace() || "><+~".contains(c)))
+        .map_or(lower.len(), |(i, _, _)| after + i);
+    let mut prefix = String::new();
+    let mut rest = &selector[..end];
+    while let Some(i) = rest.to_ascii_lowercase().find(":has(") {
+        prefix.push_str(&rest[..i]);
+        let tail = &rest[i + 5..];
+        rest = &tail[closing(tail).map_or(tail.len(), |c| c + 1)..];
+    }
+    prefix.push_str(rest);
+    if depth > 0
+        || STATES
+            .iter()
+            .any(|s| prefix.to_ascii_lowercase().contains(s))
+    {
+        return Some(None);
+    }
+    let kept = prefix.trim_end();
+    let open = kept.is_empty() || kept.len() < prefix.len() || kept.ends_with(['>', '+', '~']);
+    Some(Some(if open {
+        format!("{kept} *").trim_start().to_string()
+    } else {
+        kept.to_string()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_anchor_is_the_compound_holding_a_stateful_has() {
+        let anchor = |s: &str| has_anchor(s).map(|a| a.unwrap_or_else(|| "ROOT".into()));
+        assert_eq!(
+            anchor(".m details:has(>summary:hover):not(:where(.x *))").as_deref(),
+            Some(".m details:not(:where(.x *))")
+        );
+        assert_eq!(anchor(".f:has(input:focus) .hint").as_deref(), Some(".f"));
+        assert_eq!(anchor(".x > :has(a:hover) + p").as_deref(), Some(".x > *"));
+        assert_eq!(anchor(":has(a:active)").as_deref(), Some("*"));
+        assert_eq!(anchor(".a :HAS(b:Hover)").as_deref(), Some(".a *"));
+        assert_eq!(anchor(":is(.a:has(b:hover)) c").as_deref(), Some("ROOT"));
+        assert_eq!(anchor(".a:hover:has(b:focus)").as_deref(), Some("ROOT"));
+        assert_eq!(anchor(".field:has(> .label + .wrap) > .label"), None);
+        assert!(!has_on_state(".field:has(> .label + .wrap) > .label {}"));
+        assert!(has_on_state("a{} .f:has(input:is(:focus, [x=on])) b {}"));
     }
 }

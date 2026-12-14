@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use blitz_dom::{NodeId, local_name};
+use blitz_dom::{CopyStyleGetters, NodeId, local_name};
 use style::computed_values::position::T as Position;
 use style::properties::{
     ComputedValues, LonghandId, PropertyDeclarationId, PropertyId, style_structs,
@@ -144,7 +144,7 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
                     .any(|i| !matches!(i, Image::None)),
                 opacity: styles.get_effects().opacity,
                 layered: matches!(
-                    styles.clone_position(),
+                    *styles.get_box().get_position(),
                     Position::Absolute | Position::Fixed
                 ) && !matches!(&*node.element_data().unwrap().name.local, "html" | "body"),
             });
@@ -286,7 +286,7 @@ fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
         ratio: contrast_ratio(over.known(), under.known()),
         needed: needed(&styles),
         unknown: under.unknown.max(over.unknown) > 0.01,
-        shadow: !styles.clone_text_shadow().0.is_empty(),
+        shadow: !styles.slow_clone_text_shadow().0.is_empty(),
         over,
         under,
     })
@@ -294,8 +294,8 @@ fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
 
 /// WCAG 1.4.3: 3:1 for large text, 4.5:1 otherwise.
 fn needed(styles: &ComputedValues) -> f32 {
-    let size = styles.clone_font_size().computed_size().px();
-    let bold = styles.clone_font_weight().value() >= 700.0;
+    let size = styles.slow_clone_font_size().computed_size().px();
+    let bold = styles.slow_clone_font_weight().value() >= 700.0;
     if size >= 24.0 || (bold && size >= 18.66) {
         3.0
     } else {
@@ -395,7 +395,7 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
             continue;
         };
         let transformed = value(&styles, LonghandId::Transform) != "none";
-        let band = match styles.clone_position() {
+        let band = match *styles.get_box().get_position() {
             Position::Fixed => Some((e.rect.y, e.rect.bottom())),
             Position::Sticky if scrolls_with_viewport(model, i) => {
                 let px = |id| {
@@ -532,7 +532,7 @@ pub(crate) fn input_zoom(page: &Page, model: &Model) -> Vec<Hit> {
         let Some(styles) = node.primary_styles() else {
             continue;
         };
-        let size = styles.clone_font_size().computed_size().px();
+        let size = styles.slow_clone_font_size().computed_size().px();
         if size < 16.0 {
             out.push(hit(
                 Rule::InputZoom,
@@ -670,7 +670,11 @@ pub(crate) fn font_sizes(page: &Page) -> Vec<(NodeId, Option<&'static str>, f32)
             None => entry.node,
         };
         if let Some(styles) = node.primary_styles() {
-            out.push((host, pseudo, styles.clone_font_size().computed_size().px()));
+            out.push((
+                host,
+                pseudo,
+                styles.slow_clone_font_size().computed_size().px(),
+            ));
         }
     }
     out
@@ -935,14 +939,27 @@ fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'sta
             text_transform,
             word_break,
             word_spacing,
+            _webkit_text_fill_color,
             forced_color_adjust,
+            hyphenate_character,
+            hyphenate_limit_chars,
             line_break,
+            ruby_position,
             tab_size,
+            text_autospace,
+            text_box_edge,
+            text_emphasis_color,
+            text_emphasis_position,
+            text_emphasis_style,
             text_underline_offset,
             text_underline_position,
+            hyphens,
+            ruby_align,
+            text_combine_upright,
             text_rendering,
             _webkit_text_security,
             text_wrap_mode,
+            text_wrap_style,
             white_space_collapse,
         }
     );
@@ -950,10 +967,12 @@ fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'sta
         get_text,
         "the text style struct",
         Text {
+            text_box_trim,
             text_overflow,
             text_decoration_line,
             text_decoration_color,
             text_decoration_inset,
+            initial_letter,
             text_decoration_thickness,
             unicode_bidi,
             text_decoration_style,
@@ -964,7 +983,10 @@ fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'sta
         "the box style struct",
         Box {
             _moz_default_appearance,
+            line_clamp,
             alignment_baseline,
+            anchor_name,
+            anchor_scope,
             appearance,
             baseline_shift,
             baseline_source,
@@ -974,6 +996,7 @@ fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'sta
             container_type,
             display,
             float,
+            fit_tolerance,
             offset_path,
             overflow_x,
             overflow_y,
@@ -986,6 +1009,7 @@ fn differing(a: &ComputedValues, b: &ComputedValues) -> Vec<(&'static str, &'sta
             scale,
             touch_action,
             transform,
+            transform_box,
             transform_origin,
             transform_style,
             translate,

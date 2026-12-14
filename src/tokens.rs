@@ -453,7 +453,7 @@ fn resolve(values: &[(Category, String)], root_font_size: &str) -> Vec<Option<St
     html.push_str("</body></html>");
     let mut doc = HtmlDocument::from_html(&html, DocumentConfig::default()).into_inner();
     doc.set_viewport(Viewport::new(1024, 768, 1.0, ColorScheme::Light));
-    doc.resolve(0.0);
+    doc.resolve_frame(blitz_traits::time::Timestamp::ZERO);
     let Some(body) = doc.find_body_node() else {
         return vec![None; values.len()];
     };
