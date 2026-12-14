@@ -114,6 +114,23 @@ pub struct Page {
     names: std::sync::OnceLock<HashMap<NodeId, (String, String)>>,
     scheme: ColorScheme,
     size: Option<Size>,
+    focused: Option<NodeId>,
+    focus_within: std::sync::OnceLock<bool>,
+    clock: f64,
+}
+
+pub(crate) type Styles = [Option<ServoArc<ComputedValues>>; 3];
+
+fn styles_of(node: &Node) -> Option<Styles> {
+    use style::selector_parser::PseudoElement;
+    let data = node.element_data()?;
+    let stylo = data.stylo_element_data.get()?;
+    let styles = &stylo.styles;
+    Some([
+        styles.get_primary().cloned(),
+        styles.pseudos.get(&PseudoElement::Before).cloned(),
+        styles.pseudos.get(&PseudoElement::After).cloned(),
+    ])
 }
 
 /// An element (or one of its `::before`/`::after` pseudo-elements) that has styles.
@@ -219,6 +236,8 @@ impl Page {
             net_provider: Some(provider),
             font_ctx: fonts.cloned(),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), CHROME_UA.clone()],
+            // Incremental relayout keeps stale lines across a viewport change.
+            incremental: Some(false),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(
@@ -237,6 +256,9 @@ impl Page {
             names: std::sync::OnceLock::new(),
             scheme: ColorScheme::Light,
             size: None,
+            focused: None,
+            focus_within: std::sync::OnceLock::new(),
+            clock: 0.0,
         }
     }
 
@@ -244,7 +266,7 @@ impl Page {
         self.size = Some(size);
         self.doc
             .set_viewport(Viewport::new(size.width, size.height, 1.0, self.scheme));
-        self.doc.resolve(0.0);
+        self.settle(|doc, now| doc.resolve(now));
         self.names = std::sync::OnceLock::new();
         let mut fetched = self.fetched.lock().unwrap();
         self.warnings.append(&mut fetched.stylesheet_warnings);
@@ -338,8 +360,123 @@ impl Page {
     /// Set (or clear) `state` on every element at once, then restyle.
     pub fn force_state(&mut self, state: State, on: bool) {
         self.set_flags(state.flags(), on);
-        self.doc.resolve(0.0);
+        self.settle(|doc, now| doc.resolve(now));
         self.names = std::sync::OnceLock::new();
+    }
+
+    /// Focus `target` alone, as the keyboard would, and restyle without layout.
+    pub(crate) fn focus_only(&mut self, target: Option<NodeId>) {
+        let within = *self.focus_within.get_or_init(|| {
+            self.css_sources()
+                .iter()
+                .any(|(css, _)| css.contains(crate::emulate::FOCUS_WITHIN))
+        });
+        let (old, new) = if within {
+            (self.ancestors(self.focused), self.ancestors(target))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let qual = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::LocalName::from(crate::emulate::FOCUS_WITHIN),
+        );
+        {
+            let mut mutator = self.doc.mutate();
+            for &id in old.iter().filter(|id| !new.contains(id)) {
+                mutator.clear_attribute(id, qual.clone());
+            }
+            for &id in new.iter().filter(|id| !old.contains(id)) {
+                mutator.set_attribute(id, qual.clone(), "");
+            }
+        }
+        let focus = stylo_dom::ElementState::FOCUS;
+        for (id, on) in [(self.focused, false), (target, true)] {
+            if let Some(id) = id {
+                self.doc.snapshot_node_and(id, focus, |node| {
+                    if let Some(data) = node.element_data_mut() {
+                        data.element_state.set(focus, on);
+                    }
+                    node.mark_ancestors_dirty();
+                });
+            }
+        }
+        self.focused = target;
+        self.settle(|doc, now| doc.resolve_stylist(now));
+    }
+
+    /// Resolve, then move the animation clock far ahead until transitions
+    /// and animations end: a page as it looks once left alone.
+    fn settle(&mut self, resolve: impl Fn(&mut BaseDocument, f64)) {
+        resolve(&mut self.doc, self.clock);
+        for _ in 0..2 {
+            if !self.doc.is_animating() {
+                break;
+            }
+            self.clock += 1e6;
+            resolve(&mut self.doc, self.clock);
+        }
+    }
+
+    fn ancestors(&self, node: Option<NodeId>) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut current = node
+            .and_then(|id| self.doc.get_node(id))
+            .and_then(|n| n.parent);
+        while let Some(id) = current {
+            let Some(node) = self.doc.get_node(id) else {
+                break;
+            };
+            if node.is_element() {
+                out.push(id);
+            }
+            current = node.parent;
+        }
+        out
+    }
+
+    /// Every element's primary, `::before` and `::after` styles. A restyle
+    /// replaces the handle of each element it touches.
+    pub(crate) fn styles(&self) -> Vec<(NodeId, Styles)> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.get_node(id) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            if let Some(styles) = styles_of(node) {
+                out.push((id, styles));
+            }
+        }
+        out
+    }
+
+    /// Whether `node` still has the styles of `before`, compared by handle.
+    pub(crate) fn unchanged(&self, node: NodeId, before: &Styles) -> bool {
+        use style::selector_parser::PseudoElement;
+        let Some(data) = self.doc.get_node(node).and_then(|n| n.element_data()) else {
+            return false;
+        };
+        let Some(stylo) = data.stylo_element_data.get() else {
+            return false;
+        };
+        let styles = &stylo.styles;
+        let same =
+            |a: Option<&ServoArc<ComputedValues>>, b: &Option<ServoArc<ComputedValues>>| match (
+                a, b,
+            ) {
+                (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        same(styles.get_primary(), &before[0])
+            && same(styles.pseudos.get(&PseudoElement::Before), &before[1])
+            && same(styles.pseudos.get(&PseudoElement::After), &before[2])
+    }
+
+    pub(crate) fn styles_of(&self, node: NodeId) -> Option<Styles> {
+        styles_of(self.doc.get_node(node)?)
     }
 
     pub(crate) fn set_flags(&mut self, flags: stylo_dom::ElementState, on: bool) {

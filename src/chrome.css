@@ -10,6 +10,20 @@ picture {
     display: inline;
 }
 
+/* Chrome's form control colours, which follow the used color-scheme. */
+button,
+select,
+input:is([type="submit" i], [type="reset" i], [type="button" i]) {
+    color: light-dark(#000, #fff);
+    background-color: light-dark(#efefef, #6b6b6b);
+}
+
+input,
+textarea {
+    color: light-dark(#000, #fff);
+    background-color: light-dark(#fff, #3b3b3b);
+}
+
 /* Chrome's focus ring (:focus-visible there; cssdiff forces :focus, as keyboard focus). */
 :focus {
     outline: auto 1px;

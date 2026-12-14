@@ -133,7 +133,7 @@ fr.html
 | `sticky-space` | fixed and sticky bars across at least half the width that cover over `--sticky-max` (25) % of the viewport height together; `unverified` when only transformed bars (often closed drawers) cross the line | warning |
 | `zoom-blocked` | a `<meta name=viewport>` with `user-scalable=no` or `maximum-scale` under 2 | error |
 | `input-zoom` | with `--device mobile`: a text field, `select` or `textarea` under 16 px, which iOS Safari zooms into on focus | warning |
-| `focus-visible` | with `:focus` forced: a focusable element whose look does not change at all (WCAG F78); an outline under 3:1 against its background is a warning; a change cssdiff cannot judge (a shadow, an underline) is `unverified`. Chrome's own focus ring counts as visible | error |
+| `focus-visible` | each focusable element focused alone, as Tab does (`:focus` and `:focus-visible` on it, `:focus-within` on its ancestors): nothing on the page changes its look (WCAG F78). A ring drawn by a container (`:focus-within`), a sibling (`input:focus + label`) or a `::before`/`::after` counts. An outline under 3:1 against its background is a warning; a change cssdiff cannot judge (a shadow, an underline, a new pseudo-element) is `unverified`. Chrome's own focus ring counts as visible | error |
 | `focus-obscured` | a fixed or sticky bar at the top or bottom edge taller than a focusable control, with no `scroll-padding` keeping scrolled-to controls out from under it (WCAG F110, C43); `unverified` when `scroll-padding` is set with `var()`, `calc()` or a percentage | warning |
 
 `cssdiff layout --list-rules` prints each rule with the document it implements (WCAG, CSS, JLReq, the W3C ACT rules, WebKit), or `heuristic` for the typographic and spacing rules no standard defines.
@@ -191,7 +191,7 @@ settings/index.html
 |---|---|---|
 | `--theme dark` | contrast with `prefers-color-scheme: dark` | WCAG 1.4.3 |
 | `--theme NAME:ATTR=VALUE` | contrast with an attribute set on `<html>`, for themes a script switches: `dark:data-theme=dark`, `hc:class=high-contrast` (classes are added) | WCAG 1.4.3 |
-| `--state hover,focus,active` | contrast with the state forced on every element; `hover,focus` by default, `none` to skip | WCAG 1.4.3 |
+| `--state hover,focus,active` | contrast with `:hover` or `:active` forced on every element, and with each focusable element focused alone; `hover,focus` by default, `none` to skip. With `--theme`, rechecked in every theme too (`dark :hover`) | WCAG 1.4.3 |
 | `--stress text-spacing` | lost content (`overflow`, `overlap`, `clipped`) with line height 1.5, letter spacing 0.12em, word spacing 0.16em and 2em after paragraphs, as user-agent `!important` | [WCAG 1.4.12](https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html) |
 | `--stress text-200` | lost content with every font size doubled, fixed pixel sizes included | [WCAG 1.4.4](https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html) |
 | `--stress long` | lost content with short texts (titles, labels, buttons, cells) lengthened to 100 characters | |
@@ -202,9 +202,9 @@ settings/index.html
 | `--stress none`, `one`, `many` | lost content with repeated content (list items, table rows, adjacent siblings sharing a tag and class) emptied, cut to one, or grown to 20 | |
 | `--device mobile` | the page as a touch phone sees it: `pointer: coarse`, `hover: none`; 390x844 and 844x390 viewports; 44 px tap targets ([Apple HIG](https://developer.apple.com/design/human-interface-guidelines/buttons), [WCAG 2.5.5](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)); `input-zoom` | [Media Queries 4](https://www.w3.org/TR/mediaqueries-4/#mf-interaction) |
 
-Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
+Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`, `many`) rewrite a fresh copy of the page: designs made with convenient fixture data meet inconvenient data. A stress only reports content that the page loses because of it; what is already lost without it is reported once, without a condition. A theme or state only reports contrast failures that differ from the page as served, and a state under a theme only those that differ from the theme alone. A theme no stylesheet reacts to (no `prefers-color-scheme`, `color-scheme` or `light-dark()`; no selector on the attribute or class) is skipped with a warning, and states are skipped when no selector uses them.
 
-Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` two more, and each theme, extra state and stress one more. The 29-page cctui documentation site at three viewports takes 0.3 s with the defaults and 0.6 s with a dark theme and both stresses ([docs/benchmark.md](docs/benchmark.md#accessibility-conditions)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
+Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` one or two more, each theme and stress one more, and `:hover` and `:active` one more per theme. Focus is judged with style passes only, one per focusable element, which the count leaves out. The 29-page cctui documentation site at three viewports takes 0.4 s with the defaults and 1.1 s with a dark theme and both text stresses ([docs/benchmark.md](docs/benchmark.md#speed-in-0110)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
 
 To adopt it on a site with existing findings, record them and fail only on new ones:
 
@@ -357,8 +357,8 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - No JavaScript runs. Client-rendered pages need a pre-rendered build or a server render.
 - Servers are fetched over `http://` only, without compression.
 - A site directory literally named `layout` must be passed as `./layout`.
-- States are forced on every element at once: `:not(:hover)` never matches, and competing state rules on nested elements can mask each other.
-- `:focus-visible` and `:focus-within` never match.
+- `--hover`, `--focus` and `--active` in the diff, and `:hover` and `:active` in `layout`, force the state on every element at once: `:not(:hover)` never matches, and competing state rules on nested elements can mask each other. `:focus-visible` and `:focus-within` match wherever `:focus` does.
+- `layout` judges focus without relayout: a focus style that moves or resizes things is judged with the unfocused boxes, and content that only focus reveals is not checked for contrast.
 - Values follow Firefox's engine; a feature Stylo lacks is invisible on both sides.
 - Layout never uses system fonts: text without a loaded `@font-face` font or `--font-dir` has no width, so `--mode used` sizes that depend on it differ from a browser.
 - `text-wrap: balance|pretty`, `hyphens: auto`, `line-clamp` and `field-sizing: content` are not implemented, and a `white-space: nowrap` inline breaks next to an inline box it holds: `layout` skips those blocks.

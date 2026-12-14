@@ -1,5 +1,10 @@
-// WCAG 1.4.3 contrast failures as Chrome computes the colours, per theme,
-// keyed by cssdiff's structural path: {theme: {page: {path: [ratio, needed, unknown]}}}.
+// Every visible text element's contrast with Chrome's own background colours
+// (DevTools' `CSS.getBackgroundColors`), per theme, keyed by cssdiff's
+// structural path: {theme: {page: {path: [ratio, needed, kind]}}}. `kind`:
+// `flat` (one colour), `range` (gradient stops), `none` (Chrome cannot tell,
+// e.g. overlapping content; each element is scrolled into view first),
+// `image` or `opacity` (in the ancestor chain,
+// which the API ignores). `ratio` is the lowest over the colours, or null.
 // Themes: `light`, `dark` (prefers-color-scheme) or NAME:ATTRIBUTE=VALUE on <html>.
 //
 // usage: node chrome-contrast.mjs <site-dir> <base> <width>x<height> <themes> <out.json>
@@ -60,33 +65,7 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 
 const browser = await chromium.launch({ executablePath: chromePath(), args: ["--hide-scrollbars"] });
 
-function failures() {
-  const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
-  const rgba = (css) => {
-    canvas.clearRect(0, 0, 1, 1);
-    canvas.fillStyle = "rgba(0,0,0,0)";
-    canvas.fillStyle = css;
-    canvas.fillRect(0, 0, 1, 1);
-    const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
-    return a === 0 ? [0, 0, 0, 0] : [r / a, g / a, b / a, a / 255];
-  };
-  const lum = ([r, g, b]) => {
-    const l = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    return 0.2126 * l(r) + 0.7152 * l(g) + 0.0722 * l(b);
-  };
-  const over = (p, [r, g, b, a]) => ({
-    rgb: [r * a + p.rgb[0] * (1 - a), g * a + p.rgb[1] * (1 - a), b * a + p.rgb[2] * (1 - a)],
-    unknown: p.unknown * (1 - a),
-  });
-  const mix = (p, q, t) => ({
-    rgb: p.rgb.map((c, i) => c * (1 - t) + q.rgb[i] * t),
-    unknown: p.unknown * (1 - t) + q.unknown * t,
-  });
-  const UNKNOWN = { rgb: [0, 0, 0], unknown: 1 };
-  const known = (p) => (p.unknown >= 1 ? [0, 0, 0] : p.rgb.map((c) => Math.min(1, Math.max(0, c / (1 - p.unknown)))));
-  const dark = getComputedStyle(document.documentElement).colorScheme.includes("dark") && matchMedia("(prefers-color-scheme: dark)").matches;
-  const canvasColor = { rgb: dark ? [18 / 255, 18 / 255, 18 / 255] : [1, 1, 1], unknown: 0 };
-
+function candidates() {
   const paths = new Map();
   const walk = (parent, key) => {
     const seen = {};
@@ -99,8 +78,7 @@ function failures() {
     }
   };
   walk(document, "");
-
-  const out = {};
+  const out = [];
   for (const [el, path] of paths) {
     const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
     if (!hasText || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
@@ -108,35 +86,56 @@ function failures() {
     if (r.width <= 1 || r.height <= 1 || r.right <= 0 || r.bottom <= 0) continue;
     if (el.closest("[disabled], [aria-disabled=true]")?.matches("button, input, select, textarea, fieldset, optgroup, option, [aria-disabled=true]")) continue;
     if (el.closest("svg, script, style, title, head")) continue;
-    const style = getComputedStyle(el);
-    const text = rgba(style.color);
-    if (text[3] === 0) continue;
     const chain = [];
-    for (let a = el; a; a = a.parentElement) chain.unshift(a);
-    const clipped = chain.some((a) => {
-      const s = getComputedStyle(a);
-      return (["absolute", "fixed"].includes(s.position) && s.clip.startsWith("rect(")) || s.clipPath !== "none";
-    });
-    if (clipped) continue;
-    const paint = (i, under, withText) => {
-      if (i === chain.length) return withText ? over(under, text) : under;
-      const s = getComputedStyle(chain[i]);
-      const layered = ["absolute", "fixed"].includes(s.position) && !["html", "body"].includes(chain[i].localName);
-      const base = layered ? UNKNOWN : under;
-      const own = s.backgroundImage !== "none" ? UNKNOWN : over(base, rgba(s.backgroundColor));
-      return mix(under, paint(i + 1, own, withText), Number(s.opacity));
-    };
-    const bg = paint(0, canvasColor, false);
-    const fg = paint(0, canvasColor, true);
-    const [l1, l2] = [lum(known(fg)), lum(known(bg))];
-    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    const size = parseFloat(style.fontSize);
-    const large = size >= 24 || (Number(style.fontWeight) >= 700 && size >= 18.66);
-    const needed = large ? 3 : 4.5;
-    const unknown = Math.max(bg.unknown, fg.unknown) > 0.01;
-    if (ratio + 0.005 < needed || unknown) out[path] = [Math.round(ratio * 100) / 100, needed, unknown];
+    for (let a = el; a; a = a.parentElement) chain.push(getComputedStyle(a));
+    if (chain.some((s) => (["absolute", "fixed"].includes(s.position) && s.clip.startsWith("rect(")) || s.clipPath !== "none")) continue;
+    const kind = chain.some((s) => s.backgroundImage !== "none")
+      ? "image"
+      : chain.some((s) => Number(s.opacity) < 1)
+        ? "opacity"
+        : null;
+    // Chrome gives up on an element when a child with its own background
+    // overlaps its text, so each text node is measured in its own wrapper,
+    // then, with the wrappers gone, the element itself.
+    for (const n of [...el.childNodes]) {
+      if (n.nodeType !== 3 || !n.textContent.trim()) continue;
+      const wrap = document.createElement("cssdiff-t");
+      wrap.setAttribute("data-contrast-index", String(out.length));
+      n.replaceWith(wrap);
+      wrap.append(n);
+    }
+    el.setAttribute("data-contrast-self", String(out.length));
+    out.push([path, getComputedStyle(el).color, kind]);
   }
   return out;
+}
+
+function ratios(items) {
+  const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const rgba = (css) => {
+    canvas.clearRect(0, 0, 1, 1);
+    canvas.fillStyle = "rgba(0,0,0,0)";
+    canvas.fillStyle = css;
+    canvas.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+    return a === 0 ? [0, 0, 0, 0] : [r / 255, g / 255, b / 255, a / 255];
+  };
+  const lum = ([r, g, b]) => {
+    const l = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * l(r) + 0.7152 * l(g) + 0.0722 * l(b);
+  };
+  return items.map(([text, colors]) => {
+    const fg = rgba(text);
+    let worst = null;
+    for (const c of colors) {
+      const bg = rgba(c);
+      const over = fg.slice(0, 3).map((v, i) => v * fg[3] + bg[i] * (1 - fg[3]));
+      const [l1, l2] = [lum(over), lum(bg)];
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      worst = worst === null ? ratio : Math.min(worst, ratio);
+    }
+    return worst === null ? null : Math.round(worst * 100) / 100;
+  });
 }
 
 const result = {};
@@ -147,6 +146,9 @@ for (const theme of themes) {
     colorScheme: theme === "dark" ? "dark" : "light",
   });
   const tab = await context.newPage();
+  const cdp = await context.newCDPSession(tab);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
   const byPage = {};
   for (const file of await htmlFiles(site)) {
     await tab.goto(`${origin}${base}/${file}`, { waitUntil: "load" });
@@ -154,11 +156,46 @@ for (const theme of themes) {
     if (theme.includes(":")) {
       const [attr, value] = theme.split(":")[1].split("=");
       await tab.evaluate(([a, v]) => {
+        // A theme switched after load would be read mid-transition.
+        const still = document.createElement("style");
+        still.textContent = "*, ::before, ::after { transition: none !important; animation: none !important }";
+        document.head.append(still);
         const root = document.documentElement;
         root.setAttribute(a, a === "class" ? `${root.className} ${v}`.trim() : v);
       }, [attr, value]);
     }
-    byPage[file] = await tab.evaluate(failures);
+    const items = await tab.evaluate(candidates);
+    const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+    const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-index]" });
+    const found = items.map(() => []);
+    for (const nodeId of nodeIds) {
+      const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
+      const index = Number(attributes[attributes.indexOf("data-contrast-index") + 1]);
+      await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId }).catch(() => {});
+      found[index].push(await cdp.send("CSS.getBackgroundColors", { nodeId }));
+    }
+    await tab.evaluate(() => document.querySelectorAll("cssdiff-t").forEach((w) => w.replaceWith(...w.childNodes)));
+    const whole = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-self]" });
+    for (const nodeId of whole.nodeIds) {
+      const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
+      const index = Number(attributes[attributes.indexOf("data-contrast-self") + 1]);
+      if (found[index].some((r) => r.backgroundColors?.length)) continue;
+      await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId }).catch(() => {});
+      found[index].push(await cdp.send("CSS.getBackgroundColors", { nodeId }));
+    }
+    const measured = found.map((runs) => runs.find((r) => r.backgroundColors?.length) ?? runs[0] ?? {});
+    const computed = await tab.evaluate(ratios, items.map(([, color], i) => [color, measured[i].backgroundColors ?? []]));
+    const out = {};
+    items.forEach(([path, , chainKind], i) => {
+      const bg = measured[i];
+      const colors = bg.backgroundColors ?? [];
+      const size = parseFloat(bg.computedFontSize);
+      const weight = Number(bg.computedFontWeight);
+      const needed = size >= 24 || (weight >= 700 && size >= 18.66) ? 3 : 4.5;
+      const kind = chainKind ?? (colors.length === 0 ? "none" : colors.length > 1 ? "range" : "flat");
+      out[path] = [computed[i], needed, kind];
+    });
+    byPage[file] = out;
   }
   result[theme.split(":")[0]] = byPage;
   await context.close();
