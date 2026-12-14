@@ -263,7 +263,22 @@ A baseline only shrinks:
 - The file records what the run checked: rules, `--fail-on`, themes, states, stresses, device, viewports and config constraints. A run checking less exits `2`, naming what it drops: fewer findings because fewer were looked for is not progress.
 - `--baseline-write` rewrites the file after a run against it, and `--write-baseline` onto an existing file does the same: refused (exit `2`, the file left as it is) when the run has a new or worse finding or checks less, so only fixed findings and better measures leave it. There is no option to grow it: a new finding is fixed, not recorded.
 
-JSON lists the `new`, `worse`, `improved` and `fixed` findings under `baseline`. A baseline written by 0.13 or earlier still loads, matched by key only, with a warning until it is rewritten.
+An element is known by its anchor, a selector from its nearest element with an `id` or test id (`data-testid`, `data-test-id`, `data-test`, `data-cy`, `data-qa`): tag, classes and `role` of each step, and `:nth-of-type()` on a sibling sharing them with an earlier one, e.g. `div#app > ul.list > li:nth-of-type(3) > a`. An edit elsewhere in the page leaves it unchanged; moving the element makes it a new finding. Each finding's `anchor` and `fingerprint` (its subject without the measure, quoted elements as anchors) are in the JSON.
+
+Scoped-style hashes change whenever a component's CSS does, so anchors and subjects leave them out:
+
+| Pattern | Scoping | Example | Becomes |
+|---|---|---|---|
+| `svelte-#` | Svelte | `div.card.svelte-1n46o8q` | `div.card` |
+| `astro-#` | Astro, class strategy | `h1.astro-j7pv25f6` | `h1` |
+| `data-astro-cid-#` | Astro, attribute strategy | `[data-astro-cid-j7pv25f6]` | removed |
+| `data-v-#` | Vue | `[data-v-7ba5bd90]` | removed |
+| `_*_#` | CSS modules, Vite | `div._card_1lqx6_1` | `div.card` |
+| `*_*__#` | CSS modules, css-loader and Next.js | `a.Button_primary__3xQ7v` | `a.Button_primary` |
+
+`#` is the hash, `*` a part that is kept; a pattern without `*` removes the whole name, one starting with `data-` matches attribute names. `--hash-class 'css-#'` (`layout`, `a11y`, repeatable) adds patterns, recorded in the baseline file so later runs apply them without the option.
+
+JSON lists the `new`, `worse`, `improved` and `fixed` findings under `baseline`. A baseline written by 0.13 or earlier still loads, matched by key only, with a warning until it is rewritten. One with `version` below 3 knows findings by structural path: it still loads, its subjects stripped of hashes, with a note to rewrite it with `--baseline-write`, which keys them by anchor.
 
 Agreement with Chrome's line breaks: [docs/benchmark.md](docs/benchmark.md#line-breaks).
 
@@ -409,6 +424,7 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | `layout --require-contrast-coverage` | none | Smallest share of text `contrast` must verify, percent |
 | `--baseline`, `--baseline-write`, `--write-baseline` | none | Known findings, and rewriting them without growth (`layout`, `a11y`, `tokens`) |
 | `layout`, `a11y --fail-on` | every rule | Rules whose errors fail the run; the others' are reported only |
+| `layout`, `a11y --hash-class` | Svelte, Astro, Vue, CSS modules | Hashed class and `data-` attribute names left out of baseline keys |
 | `tokens -c, --category` | all | Categories listed |
 | `tokens --scale` | none | JSON scale file, or `site` |
 | `tokens --top` | `12` | Values listed per category (`0`: all) |

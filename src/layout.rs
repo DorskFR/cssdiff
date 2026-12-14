@@ -648,8 +648,15 @@ pub struct Finding {
     /// Why an `unverified` contrast could not be measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
-    #[serde(skip)]
+    /// The element as a selector from its nearest id or test id, hash
+    /// classes removed: what a baseline knows it by.
+    pub anchor: String,
+    /// The subject without its measure, hash classes removed.
     pub fingerprint: String,
+    /// [`Finding::fingerprint`] quoting elements by label, as baselines
+    /// before anchors recorded it.
+    #[serde(skip)]
+    pub labelled: String,
     /// The worst [`Hit::excess`] over every width.
     #[serde(skip)]
     pub excess: Option<f32>,
@@ -1293,7 +1300,20 @@ pub(crate) fn finish(
         .enumerate()
         .map(|(i, e)| (e.key, i))
         .collect();
+    let entries = page.entries();
+    let by_label: HashMap<&str, &str> = entries
+        .iter()
+        .map(|e| (e.label.as_str(), e.anchor.as_str()))
+        .collect();
+    let anchors: HashMap<&str, &str> = entries
+        .iter()
+        .map(|e| (e.key.as_str(), e.anchor.as_str()))
+        .collect();
     let mut findings = group(hits);
+    for f in &mut findings {
+        f.anchor = anchor(&anchors, &f.path);
+        f.fingerprint = anchor_labels(&by_label, &f.labelled);
+    }
     findings.sort_by_key(|f| {
         let element = f.path.split("/(anonymous)").next().unwrap_or(&f.path);
         position.get(element).copied().unwrap_or(usize::MAX)
@@ -1306,6 +1326,64 @@ pub(crate) fn finish(
         coverage: Vec::new(),
         layouts,
     }
+}
+
+/// The anchor of the element `path` names, with what follows the element
+/// (an anonymous box), or `path` itself when no element matches.
+fn anchor(anchors: &HashMap<&str, &str>, path: &str) -> String {
+    let mut end = path.len();
+    loop {
+        if let Some(a) = anchors.get(&path[..end]) {
+            return format!("{a}{}", &path[end..]);
+        }
+        match path[..end].rfind('/') {
+            Some(i) if i > 0 => end = i,
+            _ => return path.to_string(),
+        }
+    }
+}
+
+/// `text` with the element labels it quotes (`html > body > div#app[2]`)
+/// replaced by their anchors, which do not hold sibling indices.
+fn anchor_labels(by_label: &HashMap<&str, &str>, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("html") {
+        let boundary = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let mut best = None;
+        let mut end = "html".len();
+        if boundary {
+            loop {
+                if by_label.contains_key(&rest[..end]) {
+                    best = Some(end);
+                }
+                let Some(next) = rest[end..].strip_prefix(" > ") else {
+                    break;
+                };
+                let step = next
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '"'))
+                    .unwrap_or(next.len());
+                end += " > ".len() + step;
+            }
+        }
+        match best {
+            Some(end) => {
+                out.push_str(by_label[&rest[..end]]);
+                rest = &rest[end..];
+            }
+            None => {
+                out.push_str("html");
+                rest = &rest["html".len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// https://www.w3.org/WAI/WCAG22/Understanding/text-spacing.html, as user-agent
@@ -1455,7 +1533,7 @@ fn group(hits: Vec<(usize, Option<String>, Hit)>) -> Vec<Finding> {
                 rule,
                 severity,
                 element: label,
-                path,
+                path: path.clone(),
                 condition,
                 widths: ranges(&indices),
                 source,
@@ -1465,7 +1543,9 @@ fn group(hits: Vec<(usize, Option<String>, Hit)>) -> Vec<Finding> {
                 measured: detail.measured,
                 allowed: detail.allowed,
                 reason: detail.reason,
-                fingerprint: detail.fingerprint.unwrap_or_else(|| subject.clone()),
+                anchor: path,
+                labelled: detail.fingerprint.unwrap_or_else(|| subject.clone()),
+                fingerprint: String::new(),
                 excess,
                 subject,
             }

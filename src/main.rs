@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use cssdiff::baseline::RunRecord;
 use cssdiff::config::Constraints;
 use cssdiff::diff::{Options, Sources, diff_page};
+use cssdiff::hashes::Hashes;
 use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity, Stress, Theme};
 use cssdiff::page::{Source, base_prefix};
 use cssdiff::report::{PageError, Report};
@@ -165,6 +166,11 @@ struct A11yArgs {
     /// file, refused like --baseline-write
     #[arg(long)]
     write_baseline: Option<PathBuf>,
+    /// Scoped-style hash in class or `data-` attribute names, left out of
+    /// baseline keys: `#` is the hash, `*` a kept part, e.g. `css-#`
+    /// (repeatable or comma separated; added to the defaults)
+    #[arg(long = "hash-class", value_delimiter = ',')]
+    hash_classes: Vec<String>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -333,6 +339,11 @@ struct LayoutArgs {
     /// file, refused like --baseline-write
     #[arg(long)]
     write_baseline: Option<PathBuf>,
+    /// Scoped-style hash in class or `data-` attribute names, left out of
+    /// baseline keys: `#` is the hash, `*` a kept part, e.g. `css-#`
+    /// (repeatable or comma separated; added to the defaults)
+    #[arg(long = "hash-class", value_delimiter = ',')]
+    hash_classes: Vec<String>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -887,6 +898,7 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
         json: args.json,
         run,
         coverage: args.require_contrast_coverage,
+        hash_classes: &args.hash_classes,
     };
     output.report(checked, errors, &viewports, start)
 }
@@ -923,6 +935,7 @@ struct Output<'a> {
     run: RunRecord,
     /// `--require-contrast-coverage`
     coverage: Option<f32>,
+    hash_classes: &'a [String],
 }
 
 impl Output<'_> {
@@ -934,23 +947,45 @@ impl Output<'_> {
         start: Instant,
     ) -> Result<bool> {
         layout::resolve_widths(&mut checked, viewports);
+        let mut hashes = Hashes::new(self.hash_classes)?;
+        let baseline = match self.baseline {
+            Some(path) => {
+                let baseline = Baseline::read(path, &hashes)?;
+                hashes = baseline.hashes().clone();
+                Some((path, baseline))
+            }
+            None => None,
+        };
+        if let Some(path) = self.write_baseline.filter(|p| p.exists()) {
+            hashes = Baseline::read(path, &hashes)?.hashes().clone();
+        }
+        for f in checked.iter_mut().flat_map(|p| p.findings.iter_mut()) {
+            f.anchor = hashes.normalise(&f.anchor);
+            f.fingerprint = hashes.normalise(&f.fingerprint);
+        }
         if let Some(path) = self.write_baseline
             && failed.is_empty()
         {
-            Baseline::update(path, &checked, self.run.clone())?;
+            Baseline::update(path, &checked, self.run.clone(), &hashes)?;
         }
-        let comparison = match self.baseline {
-            Some(path) => {
-                let baseline = Baseline::read(path)?;
+        let comparison = match baseline {
+            Some((path, baseline)) => {
                 refuse_dropped(path, &baseline.dropped(&self.run))?;
-                if baseline.legacy() {
+                if !baseline.measured() {
                     eprintln!(
                         "warning: baseline {} records no measures: worse findings are not caught until it is rewritten with --baseline-write",
                         path.display()
                     );
                 }
+                let unanchored = baseline.unanchored();
+                if unanchored > 0 && !self.baseline_write {
+                    eprintln!(
+                        "note: baseline {} knows {unanchored} finding(s) by structural path, which moves with unrelated edits: rewrite it with --baseline-write",
+                        path.display()
+                    );
+                }
                 if self.baseline_write && failed.is_empty() {
-                    Baseline::update(path, &checked, self.run.clone())?;
+                    Baseline::update(path, &checked, self.run.clone(), &hashes)?;
                 }
                 Some(baseline.apply(&mut checked))
             }
@@ -1130,6 +1165,7 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
         json: args.json,
         run,
         coverage: None,
+        hash_classes: &args.hash_classes,
     };
     output.report(checked, errors, &viewports, start)
 }

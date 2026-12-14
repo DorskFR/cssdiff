@@ -201,7 +201,7 @@ fn writing_onto_a_baseline_refuses_growth_and_prunes_fixed_findings() {
             grow.stderr.contains("refusing to grow baseline")
                 && grow
                     .stderr
-                    .contains("new: index.html /html[1]/body[1]/div[3]/p[1] clipped"),
+                    .contains("new: index.html html > body > div.c > p clipped"),
             "{}",
             grow.stderr
         );
@@ -229,16 +229,16 @@ fn writing_onto_a_baseline_refuses_growth_and_prunes_fixed_findings() {
     let prune = site.layout(&["--rule", "clipped", "--baseline", &b, "--baseline-write"]);
     assert_eq!(prune.code, 0, "{}", prune.stderr);
     assert_eq!(
-        prune.report["baseline"]["fixed"][0]["path"],
-        "/html[1]/body[1]/div[1]/p[1]"
+        prune.report["baseline"]["fixed"][0]["anchor"],
+        "html > body > div.a > p"
     );
-    let paths: Vec<Value> = site.written()["findings"]
+    let anchors: Vec<Value> = site.written()["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|f| f["path"].clone())
+        .map(|f| f["anchor"].clone())
         .collect();
-    assert_eq!(paths, [json!("/html[1]/body[1]/div[2]/p[1]")]);
+    assert_eq!(anchors, [json!("html > body > div.b > p")]);
 }
 
 #[test]
@@ -256,8 +256,12 @@ fn a_baseline_from_0_13_still_loads_and_matches_by_key() {
     assert!(run.stderr.contains("records no measures"), "{}", run.stderr);
     let rewrite = site.layout(&["--rule", "clipped", "--baseline", &b, "--baseline-write"]);
     assert_eq!(rewrite.code, 0, "{}", rewrite.stderr);
-    assert_eq!(site.written()["version"], 2);
+    assert_eq!(site.written()["version"], 3);
     assert!(site.written()["findings"][0]["measure"].is_number());
+    assert_eq!(
+        site.written()["findings"][0]["anchor"],
+        "html > body > div.box > p"
+    );
 }
 
 #[test]
@@ -326,4 +330,235 @@ fn an_unverified_contrast_that_becomes_measurable_and_fails_is_new() {
     let run = site.layout(&run);
     assert_eq!(run.code, 1, "{}", run.stderr);
     assert_eq!(run.report["baseline"]["new"][0]["subject"], "needs 4.5:1");
+}
+
+/// A clipped box whose class, attribute or ancestors carry `hash`.
+fn scoped(site: &Site, family: &str, hash: &str) {
+    let (css, body) = match family {
+        "svelte" => (
+            format!(".box.svelte-{hash} {{ width: 20px; overflow: hidden }}"),
+            format!(
+                "<div class=\"box svelte-{hash}\"><p class=svelte-{hash}>Measured text</p></div>"
+            ),
+        ),
+        "astro" => (
+            format!(".box.astro-{hash} {{ width: 20px; overflow: hidden }}"),
+            format!("<div class=\"box astro-{hash}\"><p>Measured text</p></div>"),
+        ),
+        "astro-cid" => (
+            format!(".box[data-astro-cid-{hash}] {{ width: 20px; overflow: hidden }}"),
+            format!("<div class=box data-astro-cid-{hash}><p>Measured text</p></div>"),
+        ),
+        "vue" => (
+            format!(".box[data-v-{hash}] {{ width: 20px; overflow: hidden }}"),
+            format!("<div class=box data-v-{hash}><p data-v-{hash}>Measured text</p></div>"),
+        ),
+        "vite-module" => (
+            format!("._box_{hash}_1 {{ width: 20px; overflow: hidden }}"),
+            format!("<div class=_box_{hash}_1><p>Measured text</p></div>"),
+        ),
+        "next-module" => (
+            format!(".Card_box__{hash} {{ width: 20px; overflow: hidden }}"),
+            format!("<div class=Card_box__{hash}><p>Measured text</p></div>"),
+        ),
+        _ => unreachable!(),
+    };
+    site.page(&css, &body);
+}
+
+#[test]
+fn the_same_finding_under_another_scoped_hash_matches_its_entry() {
+    for (family, a, b, anchor) in [
+        ("svelte", "1n46o8q", "x7ab2c", "html > body > div.box > p"),
+        ("astro", "j7pv25f6", "k2lm9q0z", "html > body > div.box > p"),
+        (
+            "astro-cid",
+            "j7pv25f6",
+            "k2lm9q0z",
+            "html > body > div.box > p",
+        ),
+        ("vue", "7ba5bd90", "1c2d3e4f", "html > body > div.box > p"),
+        ("vite-module", "1lqx6", "9zk2w", "html > body > div.box > p"),
+        (
+            "next-module",
+            "3xQ7v",
+            "Zp0_a",
+            "html > body > div.Card_box > p",
+        ),
+    ] {
+        let site = Site::new();
+        let b_path = site.baseline();
+        scoped(&site, family, a);
+        let write = site.layout(&["--rule", "clipped", "--write-baseline", &b_path]);
+        assert_eq!(write.code, 0, "{family}: {}", write.stderr);
+        let entry = &site.written()["findings"][0];
+        assert_eq!(entry["anchor"], anchor, "{family}: {entry}");
+        assert!(
+            !entry.to_string().contains(a),
+            "{family}: the hash is not recorded: {entry}"
+        );
+
+        scoped(&site, family, b);
+        let run = site.layout(&["--rule", "clipped", "--baseline", &b_path]);
+        assert_eq!(run.code, 0, "{family}: {}", run.stderr);
+        assert_eq!(run.report["baseline"]["new"], json!([]), "{family}");
+        assert_eq!(run.report["baseline"]["fixed"], json!([]), "{family}");
+        assert_eq!(run.report["pages"][0]["findings"], json!([]), "{family}");
+    }
+}
+
+#[test]
+fn a_moved_element_is_new_but_an_edit_elsewhere_keeps_it_known() {
+    let site = Site::new();
+    let b = site.baseline();
+    let css = ".box { width: 20px; overflow: hidden }";
+    site.page(
+        css,
+        "<div id=app><div class=box><p>Measured text</p></div></div>",
+    );
+    let write = site.layout(&["--rule", "clipped", "--write-baseline", &b]);
+    assert_eq!(write.code, 0, "{}", write.stderr);
+    assert_eq!(
+        site.written()["findings"][0]["anchor"],
+        "div#app > div.box > p"
+    );
+
+    site.page(
+        css,
+        "<div>Banner</div><div id=app><nav></nav><div class=box><p>Measured text</p></div></div>",
+    );
+    let elsewhere = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(elsewhere.code, 0, "{}", elsewhere.stderr);
+    assert_eq!(
+        elsewhere.report["pages"][0]["findings"],
+        json!([]),
+        "the structural path changed, the anchor did not"
+    );
+
+    site.page(
+        css,
+        "<div id=app></div><aside><div class=box><p>Measured text</p></div></aside>",
+    );
+    let moved = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(moved.code, 1, "{}", moved.stderr);
+    assert_eq!(
+        moved.report["baseline"]["new"][0]["anchor"],
+        "html > body > aside > div.box > p"
+    );
+    assert_eq!(
+        moved.report["baseline"]["fixed"][0]["anchor"],
+        "div#app > div.box > p"
+    );
+}
+
+#[test]
+fn test_ids_anchor_and_a_later_twin_sibling_gets_nth_of_type() {
+    let site = Site::new();
+    let b = site.baseline();
+    site.page(
+        ".box { width: 20px; overflow: hidden }",
+        "<section data-testid=hero><div class=box><p>One</p></div><div class=box><p>Measured text</p></div></section>",
+    );
+    let write = site.layout(&["--rule", "clipped", "--write-baseline", &b]);
+    assert_eq!(write.code, 0, "{}", write.stderr);
+    let anchors: Vec<Value> = site.written()["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["anchor"].clone())
+        .collect();
+    assert_eq!(
+        anchors,
+        [
+            json!("section[data-testid=\"hero\"] > div.box > p"),
+            json!("section[data-testid=\"hero\"] > div.box:nth-of-type(2) > p"),
+        ]
+    );
+}
+
+#[test]
+fn hash_class_patterns_are_recorded_in_the_baseline() {
+    let site = Site::new();
+    let b = site.baseline();
+    let emotion = |hash: &str| {
+        site.page(
+            &format!(".css-{hash} {{ width: 20px; overflow: hidden }}"),
+            &format!("<div class=\"box css-{hash}\"><p>Measured text</p></div>"),
+        )
+    };
+    emotion("1x2y3z");
+    assert_eq!(
+        site.layout(&["--rule", "clipped", "--write-baseline", &b])
+            .code,
+        0
+    );
+    emotion("9q8w7e");
+    let unknown = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(unknown.code, 1, "css-* is not a default pattern");
+
+    emotion("1x2y3z");
+    std::fs::remove_file(&b).unwrap();
+    let write = site.layout(&[
+        "--rule",
+        "clipped",
+        "--hash-class",
+        "css-#",
+        "--write-baseline",
+        &b,
+    ]);
+    assert_eq!(write.code, 0, "{}", write.stderr);
+    assert_eq!(site.written()["hash_classes"], json!(["css-#"]));
+    emotion("9q8w7e");
+    let known = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(known.code, 0, "{}", known.stderr);
+
+    let bad = site.layout(&[
+        "--rule",
+        "clipped",
+        "--hash-class",
+        "css-",
+        "--baseline",
+        &b,
+    ]);
+    assert_eq!(bad.code, 2);
+    assert!(bad.stderr.contains("`#` marks the hash"), "{}", bad.stderr);
+}
+
+#[test]
+fn an_older_baseline_with_hash_classes_is_renormalised_on_read() {
+    let site = Site::new();
+    let b = site.baseline();
+    std::fs::write(
+        &b,
+        r#"{"version": 2, "findings": [{"page": "index.html", "path": "/html[1]/body[1]/div[1]/div[1]/p[1]", "rule": "clipped", "subject": "cut off by html > body > div#app > div.box.svelte-1n46o8q", "measure": 500}]}"#,
+    )
+    .unwrap();
+    site.page(
+        ".box.svelte-x7ab2c { width: 20px; overflow: hidden }",
+        "<div id=app><div class=\"box svelte-x7ab2c\"><p>Measured text</p></div></div>",
+    );
+    let run = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.report["baseline"]["fixed"], json!([]));
+    assert!(
+        run.stderr.contains("knows 1 finding(s) by structural path")
+            && run.stderr.contains("rewrite it with --baseline-write"),
+        "{}",
+        run.stderr
+    );
+
+    let rewrite = site.layout(&["--rule", "clipped", "--baseline", &b, "--baseline-write"]);
+    assert_eq!(rewrite.code, 0, "{}", rewrite.stderr);
+    let entry = &site.written()["findings"][0];
+    assert_eq!(site.written()["version"], 3);
+    assert_eq!(entry["anchor"], "div#app > div.box > p");
+    assert_eq!(entry["subject"], "cut off by div#app > div.box");
+    assert!(entry.get("path").is_none(), "{entry}");
+    let again = site.layout(&["--rule", "clipped", "--baseline", &b]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(
+        !again.stderr.contains("structural path"),
+        "{}",
+        again.stderr
+    );
 }

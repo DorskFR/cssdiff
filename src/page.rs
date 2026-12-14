@@ -297,6 +297,9 @@ pub struct Entry {
     pub key: String,
     /// Human-readable path with ids and classes.
     pub label: String,
+    /// Selector from the nearest element with an id or test id, so that
+    /// edits elsewhere in the page leave it unchanged.
+    pub anchor: String,
     pub node: NodeId,
 }
 
@@ -792,7 +795,7 @@ impl Page {
 
     pub fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
-        walk(&self.doc, self.doc.root_node(), "", "", &mut out);
+        walk(&self.doc, self.doc.root_node(), ["", "", ""], &mut out);
         out
     }
 
@@ -820,16 +823,59 @@ impl Page {
     }
 }
 
-fn walk(doc: &BaseDocument, parent: &Node, key: &str, label: &str, out: &mut Vec<Entry>) {
+const TEST_IDS: [&str; 5] = [
+    "data-testid",
+    "data-test-id",
+    "data-test",
+    "data-cy",
+    "data-qa",
+];
+
+fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.element_data()?
+        .attrs()
+        .iter()
+        .find(|a| &*a.name.local == name)
+        .map(|a| a.value.as_ref())
+        .filter(|v: &&str| !v.is_empty())
+}
+
+fn classes(node: &Node) -> Vec<&str> {
+    attr(node, "class")
+        .map(|c| c.split_ascii_whitespace().collect())
+        .unwrap_or_default()
+}
+
+/// Tag, hash-free classes and role: what tells an element from its siblings.
+fn signature(node: &Node, tag: &str, hashes: &crate::hashes::Hashes) -> String {
+    let mut out = tag.to_string();
+    for c in classes(node) {
+        if let Some(c) = hashes.class(c) {
+            out.push('.');
+            out.push_str(&c);
+        }
+    }
+    if let Some(role) = attr(node, "role") {
+        out.push_str(&format!("[role={role}]"));
+    }
+    out
+}
+
+/// `[key, label, anchor]` of `parent`.
+fn walk(doc: &BaseDocument, parent: &Node, [key, label, anchor]: [&str; 3], out: &mut Vec<Entry>) {
+    let hashes = crate::hashes::Hashes::defaults();
+    let children: Vec<(&Node, &str, String)> = parent
+        .children
+        .iter()
+        .filter_map(|&id| doc.get_node(id))
+        .filter_map(|child| {
+            let tag: &str = &child.element_data()?.name.local;
+            Some((child, tag, signature(child, tag, hashes)))
+        })
+        .collect();
     let mut seen: Vec<(&str, usize)> = Vec::new();
-    for &child_id in parent.children.iter() {
-        let Some(child) = doc.get_node(child_id) else {
-            continue;
-        };
-        let Some(data) = child.element_data() else {
-            continue;
-        };
-        let tag: &str = &data.name.local;
+    for (position, (child, tag, sig)) in children.iter().enumerate() {
+        let (child, tag) = (*child, *tag);
         let index = match seen.iter_mut().find(|(t, _)| *t == tag) {
             Some((_, n)) => {
                 *n += 1;
@@ -846,11 +892,9 @@ fn walk(doc: &BaseDocument, parent: &Node, key: &str, label: &str, out: &mut Vec
             step.push('#');
             step.push_str(id);
         }
-        if let Some(class) = child.attr(blitz_dom::local_name!("class")) {
-            for c in class.split_ascii_whitespace() {
-                step.push('.');
-                step.push_str(c);
-            }
+        for c in classes(child) {
+            step.push('.');
+            step.push_str(c);
         }
         if index > 1 {
             step.push_str(&format!("[{index}]"));
@@ -860,22 +904,48 @@ fn walk(doc: &BaseDocument, parent: &Node, key: &str, label: &str, out: &mut Vec
         } else {
             format!("{label} > {step}")
         };
+        let child_anchor = if let Some(id) = attr(child, "id") {
+            format!("{tag}#{id}")
+        } else if let Some((name, value)) =
+            TEST_IDS.iter().find_map(|n| attr(child, n).map(|v| (n, v)))
+        {
+            format!("{tag}[{name}={value:?}]")
+        } else {
+            let mut step = tag.to_string();
+            for c in classes(child) {
+                step.push('.');
+                step.push_str(c);
+            }
+            if let Some(role) = attr(child, "role") {
+                step.push_str(&format!("[role={role}]"));
+            }
+            if children[..position].iter().any(|(_, _, s)| s == sig) {
+                step.push_str(&format!(":nth-of-type({index})"));
+            }
+            if anchor.is_empty() {
+                step
+            } else {
+                format!("{anchor} > {step}")
+            }
+        };
 
         out.push(Entry {
             key: child_key.clone(),
             label: child_label.clone(),
-            node: child_id,
+            anchor: child_anchor.clone(),
+            node: child.id,
         });
         for (pseudo, id) in [("::before", child.before()), ("::after", child.after())] {
             if let Some(id) = id {
                 out.push(Entry {
                     key: format!("{child_key}{pseudo}"),
                     label: format!("{child_label}{pseudo}"),
+                    anchor: format!("{child_anchor}{pseudo}"),
                     node: id,
                 });
             }
         }
-        walk(doc, child, &child_key, &child_label, out);
+        walk(doc, child, [&child_key, &child_label, &child_anchor], out);
     }
 }
 

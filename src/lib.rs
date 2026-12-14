@@ -9,6 +9,7 @@ pub mod diff;
 pub mod emulate;
 pub mod fonts;
 pub mod geometry;
+pub mod hashes;
 pub mod lang;
 pub mod layout;
 pub mod lines;
