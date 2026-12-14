@@ -1058,9 +1058,10 @@ impl Output<'_> {
             format!(" ({} non-blocking)", errors - blocking)
         };
         let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
+        let partial: usize = report.pages.iter().map(|p| p.partial.len()).sum();
         let layouts: usize = report.pages.iter().map(|p| p.layouts).sum();
         eprintln!(
-            "{} page(s) × {} viewport(s): {} error(s){}, {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
+            "{} page(s) × {} viewport(s): {} error(s){}, {} warning(s), {} uncertain, {} unverified, {} skipped, {} partially checked, {} fixed; {} layouts in {:.0?}",
             report.pages.len(),
             viewports.len(),
             errors,
@@ -1069,6 +1070,7 @@ impl Output<'_> {
             report.count(Severity::Uncertain),
             report.count(Severity::Unverified),
             skipped,
+            partial,
             report.fixed.len(),
             layouts,
             start.elapsed()

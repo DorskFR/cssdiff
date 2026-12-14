@@ -27,7 +27,7 @@ Every key is optional except where marked required. A key the schema does not li
 
 ```console
 $ cssdiff layout --config constraints.json dist/
-cssdiff: config constraints.json: constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max)
+cssdiff: config constraints.json: constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max, controls, ignore)
 ```
 
 Each constraint is a list of entries. Keys shared by every entry:
@@ -46,8 +46,18 @@ Selectors are CSS selectors as Stylo parses them, `:has()` included. Hidden elem
 | Key | | Meaning |
 |---|---|---|
 | `max` | required | Most rows made only of controls inside each `scope` match |
+| `controls` | links, buttons, form fields, widget roles | Selector of what counts as a control |
+| `ignore` | none | Selector of subtrees left out: neither their controls nor their text count |
 
-Controls are links, buttons, form fields and elements with a widget `role`, outermost only. Controls whose boxes share at least half their height form a row. A row is made only of controls when no text or picture outside a control sits beside it: a track list with a title and a button per row has no action row. The finding is on the scope element: `"4 rows of actions, max 2"`, at the widths where rows exceed `max` (a toolbar wrapping on narrow screens adds rows).
+Controls are the elements `controls` matches (by default links, buttons, form fields and elements with a widget `role`), outermost only, outside `ignore`. Controls whose boxes share at least half their height form a row. A row is made only of controls when no text or picture outside a control sits beside it: a track list with a title and a button per row has no action row. The finding is on the scope element: `"4 rows of actions, max 2"`, at the widths where rows exceed `max` (a toolbar wrapping on narrow screens adds rows).
+
+A rail of card links and a nav list are not page actions. Count only button-likes and leave navigation out:
+
+```json
+{ "name": "page actions", "scope": "main", "max": 2,
+  "controls": "button, [role=button]",
+  "ignore": "nav, [role=navigation], [role=menu], [role=tablist]" }
+```
 
 ### `repeated-actions`: rule `repeated-action`
 
@@ -79,9 +89,11 @@ The inset of an element is the sum of the padding, border and margin of every bo
 The text of a matching element, nested spans included, fails when it:
 
 - wraps: `"wraps onto 3 lines"`, counting visual rows: text of separate boxes side by side, like a label and its count chip, is one row when their glyphs overlap vertically by half the shorter;
-- is cut by an `overflow: hidden | clip` box, itself or an ancestor: `"clipped by …"`; with an ellipsis or a clip and without `truncate`: `"truncated by …"`;
+- is cut by an `overflow: hidden | clip` box, itself, an ancestor or the child holding the text: `"clipped by …"`; with an ellipsis or a clip and without `truncate`: `"truncated by …"`;
 - spills out of its own box, as `white-space: nowrap` text in a shrunk flex item does: `"spills out of its box"`;
 - covers an icon inside the element's parent: `"overlaps …"`.
+
+Text in an absolutely or fixed positioned box inside the element, like a count badge on an icon, is not the element's line: it neither adds a row nor spills.
 
 Single-line text is checked under every `--stress`, like `overflow`, `overlap` and `clipped`: `--stress long` and `--stress cjk` show labels that only fit with their fixture text. With `truncate`, an ellipsis passes; text cut without one still fails.
 

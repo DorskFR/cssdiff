@@ -412,7 +412,7 @@ fn line_starting_with_punctuation_is_reported() {
 }
 
 #[test]
-fn unemulated_wrapping_is_skipped_not_checked() {
+fn unemulated_wrapping_is_checked_greedily() {
     let site = Site::new(
         &[(
             "index.html",
@@ -424,16 +424,31 @@ fn unemulated_wrapping_is_skipped_not_checked() {
         &[TTF],
     );
     let run = layout(site.path(), &["-v", "400x800"]);
-    assert_eq!(findings(&run).len(), 1, "{:?}", findings(&run));
-    let skipped: Vec<String> = run.report["pages"][0]["skipped"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["reason"].as_str().unwrap().to_string())
+    let found: Vec<(String, String, String)> = findings(&run)
+        .into_iter()
+        .map(|(severity, rule, element, _, _)| (severity, rule, element))
         .collect();
+    let mid = |severity: &str, element: &str| (severity.into(), "mid-word".into(), element.into());
     assert_eq!(
-        skipped,
-        vec!["text-wrap: balance", "hyphens: auto", "text-wrap: pretty"]
+        found,
+        vec![
+            mid("error", "html > body > div.b > p"),
+            mid("uncertain", "html > body > h2 > p"),
+            mid("error", "html > body > p"),
+            mid("error", "html > body > p[2]"),
+        ]
+    );
+    assert_eq!(skipped(&run), vec![]);
+    assert_eq!(
+        partial(&run),
+        vec![
+            (
+                "html > body > div.b > p".into(),
+                "text-wrap: balance".into()
+            ),
+            ("html > body > h2 > p".into(), "hyphens: auto".into()),
+            ("html > body > p".into(), "text-wrap: pretty".into()),
+        ]
     );
 }
 
@@ -552,6 +567,25 @@ fn diff_reports_a_new_line_break() {
     assert_eq!(c.len(), 1, "{c:?}");
     assert_eq!(c[0].0, "lines");
     assert!(c[0].1.starts_with("3 lines"), "{c:?}");
+}
+
+#[test]
+fn diff_compares_no_breaks_the_engine_lays_out_greedily() {
+    let body = format!("<p>{FRENCH}</p><h2>{FRENCH}</h2>");
+    let run = diff_lines(
+        "p,h2{width:180px;font-size:16px} h2{text-wrap:balance}",
+        "p,h2{width:180px;font-size:16px;letter-spacing:1px} h2{text-wrap:balance}",
+        &body,
+        &body,
+    );
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let paths: Vec<String> = run.report["pages"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(paths, vec!["/html[1]/body[1]/p[1]"]);
 }
 
 #[test]
@@ -1409,8 +1443,24 @@ fn skipped(run: &Run) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `(element, reason)` of each partially checked block.
+fn partial(run: &Run) -> Vec<(String, String)> {
+    run.report["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["partial"].as_array().unwrap().clone())
+        .map(|s| {
+            (
+                s["element"].as_str().unwrap().to_string(),
+                s["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn breaks_the_engine_gets_wrong_are_skipped() {
+fn breaks_the_engine_gets_wrong_are_skipped_or_partly_checked() {
     let icon = "<svg width=16 height=16></svg>";
     let site = Site::new(
         &[(
@@ -1431,14 +1481,58 @@ fn breaks_the_engine_gets_wrong_are_skipped() {
     let run = layout(site.path(), &["-v", "400x800"]);
     assert_eq!(
         skipped(&run),
+        vec![(
+            "html > body > p#t[4]".into(),
+            "field-sizing: content on a <textarea>".into()
+        )]
+    );
+    assert_eq!(
+        partial(&run),
+        vec![("html > body > div#c.c".into(), "line-clamp".into())]
+    );
+}
+
+// Ratios and verdicts checked against Chrome (bench/chrome-contrast.mjs).
+#[test]
+fn text_of_a_display_contents_element_is_drawn_in_its_colour() {
+    let fixture = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/contrast/contents.html"),
+    )
+    .unwrap();
+    let site = Site::new(&[("index.html", &fixture)], &[TTF]);
+    let run = layout(site.path(), &["-v", "400x800", "--rule", "contrast"]);
+    let fail = |element: &str, subject: &str| {
+        (
+            "index.html".into(),
+            "error".into(),
+            format!("html > body > {element}"),
+            subject.into(),
+        )
+    };
+    assert_eq!(
+        rule_findings(&run, "contrast"),
         vec![
-            ("html > body > div#c.c".into(), "line-clamp".into()),
-            (
-                "html > body > p#t[4]".into(),
-                "field-sizing: content on a <textarea>".into()
+            fail(
+                "p#mixed[3] > span.pale",
+                "1.98:1, needs 4.5:1 (#b8b8b8 on #ffffff)"
+            ),
+            fail(
+                "div#flex > span.pale",
+                "1.98:1, needs 4.5:1 (#b8b8b8 on #ffffff)"
+            ),
+            fail(
+                "p#painted[4] > span.boxless",
+                "1.00:1, needs 4.5:1 (#ffffff on #ffffff)"
+            ),
+            fail(
+                "p#relative.relative[5]",
+                "1.98:1, needs 4.5:1 (#b8b8b8 on #ffffff)"
             ),
         ]
     );
+    let coverage = &run.report["pages"][0]["coverage"][0];
+    assert_eq!(coverage["passed"], 5, "{coverage}");
+    assert_eq!(coverage["failed"], 4, "{coverage}");
 }
 
 #[test]

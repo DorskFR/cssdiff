@@ -93,6 +93,10 @@ pub(crate) struct Element {
     pub(crate) painted: bool,
     /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
     pub(crate) layered: bool,
+    /// `position: absolute | fixed` itself: out of its parent's flow.
+    pub(crate) positioned: bool,
+    /// Where the element can be seen through the scroll containers and clips around it.
+    pub(crate) frame: Option<Rect>,
     pub(crate) in_table: bool,
     pub(crate) inline: bool,
     pub(crate) content_clip: Option<Rect>,
@@ -106,6 +110,14 @@ pub(crate) struct Element {
 }
 
 impl Element {
+    /// The part of the hit area a pointer can reach: not scrolled or clipped away.
+    fn seen_hit(&self) -> Option<Rect> {
+        match self.frame {
+            Some(f) => self.hit.intersect(&f),
+            None => Some(self.hit),
+        }
+    }
+
     fn is_button_like(&self) -> bool {
         self.kind == Kind::Target
             && !self.inline
@@ -356,11 +368,11 @@ impl<'a> Model<'a> {
                     height: r.height as f32,
                 });
             let transparent = state.transparent || styles.get_effects().opacity == 0.0;
-            let layered = state.layered
-                || matches!(
-                    *styles.get_box().get_position(),
-                    Position::Absolute | Position::Fixed
-                );
+            let positioned = matches!(
+                *styles.get_box().get_position(),
+                Position::Absolute | Position::Fixed
+            );
+            let layered = state.layered || positioned;
             let own_clip = clip_region(&styles, rect);
             let clip = match (state.clip, own_clip) {
                 (Some(a), Some(b)) => Some(a.intersect(&b).unwrap_or_default()),
@@ -443,6 +455,8 @@ impl<'a> Model<'a> {
                 reachable,
                 painted: styles.clone_visibility() == Visibility::Visible && !transparent,
                 layered,
+                positioned,
+                frame: clip,
                 in_table: state.in_table,
                 inline: node.inline_fragment_boxes().is_some(),
                 content_clip,
@@ -553,9 +567,9 @@ impl Hits<'_> {
         subject: String,
         margin: Option<f32>,
         sensitive: bool,
-    ) {
+    ) -> Option<&mut Hit> {
         if !self.options.rules.contains(&rule) {
-            return;
+            return None;
         }
         let severity = if sensitive && margin.is_some_and(|m| m > -self.options.tolerance) {
             Severity::Uncertain
@@ -571,6 +585,7 @@ impl Hits<'_> {
             margin,
             detail: Detail::default(),
         });
+        self.out.last_mut()
     }
 }
 
@@ -581,8 +596,24 @@ pub fn hit_areas(page: &Page, size: Size) -> Vec<(String, Rect)> {
         .elements
         .into_iter()
         .filter(|e| e.kind == Kind::Target && e.visible)
-        .map(|e| (e.key, e.hit))
+        .filter_map(|e| {
+            let hit = e.seen_hit()?;
+            Some((e.key, hit))
+        })
         .collect()
+}
+
+/// A box with `position: absolute | fixed` between `inner` and `outer`, or
+/// `inner` itself: it takes no room in `outer`'s flow.
+pub(crate) fn out_of_flow(model: &Model, outer: usize, inner: usize) -> bool {
+    let mut current = Some(inner);
+    while let Some(i) = current.filter(|&i| i != outer) {
+        if model.elements[i].positioned {
+            return true;
+        }
+        current = model.elements[i].parent;
+    }
+    false
 }
 
 pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
@@ -593,10 +624,10 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
         options,
         out: Vec::new(),
     };
-    overlap(model, &mut hits);
+    overlap(page, model, &mut hits);
     clipped(page, model, &mut hits);
     tap_targets(page, model, &mut hits);
-    rows(model, &mut hits);
+    rows(page, model, &mut hits);
     near_align(page, model, &mut hits);
     uneven_gaps(page, model, &mut hits);
     asym_padding(model, &mut hits);
@@ -610,18 +641,25 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
 /// Something drawn: a line of text, a control, a picture or a panel.
 struct Shape<'m> {
     rect: Rect,
+    /// The part of `rect` drawn whichever break opportunities the line's
+    /// wrapping takes; `None` when that is unknown.
+    certain: Option<Rect>,
     key: &'m str,
     label: &'m str,
     order: usize,
 }
 
-fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
+fn shapes<'m>(page: &Page, model: &'m Model) -> Vec<Shape<'m>> {
     let mut out = Vec::new();
     for &(block, i) in &model.blocks {
         let e = model.element(i);
         if !e.visible || e.layered || e.in_table {
             continue;
         }
+        let anchor = block
+            .wrap
+            .filter(|w| w.moves_breaks())
+            .map(|w| (!w.hyphens).then(|| anchor(page, block.node)).flatten());
         for line in &block.lines {
             if line.ink.width < 0.5 {
                 continue;
@@ -633,8 +671,20 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
                 },
                 None => line.ink,
             };
+            let certain = match anchor {
+                None => Some(rect),
+                Some(None) => None,
+                Some(Some(at)) => rect.intersect(&Rect {
+                    x: (line.ink.x + at * line.ink.width - 0.5)
+                        .clamp(line.ink.x, line.ink.right() - 1.0),
+                    y: rect.y,
+                    width: 1.0,
+                    height: rect.height,
+                }),
+            };
             out.push(Shape {
                 rect,
+                certain,
                 key: &block.key,
                 label: &block.label,
                 order: i,
@@ -654,6 +704,7 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
         };
         out.push(Shape {
             rect,
+            certain: Some(rect),
             key: &e.key,
             label: &e.label,
             order: i,
@@ -662,8 +713,24 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
     out
 }
 
-fn overlap(model: &Model, hits: &mut Hits) {
-    let mut shapes = shapes(model);
+/// Where along a line of `node` its ink is whichever breaks are taken: 0 at
+/// its start edge, 0.5 in its middle, 1 at its end edge.
+fn anchor(page: &Page, node: NodeId) -> Option<f32> {
+    let styles = page.doc.get_node(node)?.primary_styles()?;
+    let rtl = value(&styles, LonghandId::Direction) == "rtl";
+    let start = if rtl { 1.0 } else { 0.0 };
+    match value(&styles, LonghandId::TextAlign).as_str() {
+        "left" | "-webkit-left" => Some(0.0),
+        "right" | "-webkit-right" => Some(1.0),
+        "center" | "-webkit-center" => Some(0.5),
+        "start" | "justify" => Some(start),
+        "end" => Some(1.0 - start),
+        _ => None,
+    }
+}
+
+fn overlap(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut shapes = shapes(page, model);
     shapes.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for (i, a) in shapes.iter().enumerate() {
@@ -684,13 +751,21 @@ fn overlap(model: &Model, hits: &mut Hits) {
             if !seen.insert((later.key, first.key)) {
                 continue;
             }
-            hits.push(
+            let certain = a
+                .certain
+                .zip(b.certain)
+                .and_then(|(x, y)| x.intersect(&y))
+                .is_some_and(|r| r.width > 0.0 && r.height > 0.5);
+            if let Some(h) = hits.push(
                 Rule::Overlap,
                 (later.key, later.label),
                 format!("overlaps {}", first.label),
                 Some(-common.width.min(common.height)),
                 true,
-            );
+            ) && !certain
+            {
+                h.severity = Severity::Uncertain;
+            }
         }
     }
 }
@@ -709,26 +784,32 @@ fn clipped(page: &Page, model: &Model, hits: &mut Hits) {
         if c.rect.width <= 2.0 || c.rect.height <= 2.0 || intentional_cut(page, model, i, clipper) {
             continue;
         }
-        let cut = block
-            .lines
-            .iter()
-            .filter(|l| l.ink.width > 0.5)
-            .map(|l| {
-                (clip.x - l.ink.x)
-                    .max(l.ink.right() - clip.right())
-                    .max(clip.y - l.ink.y)
-                    .max(l.ink.bottom() - clip.bottom())
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
+        let (mut cut, mut certain) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let moved = block.wrap.is_some_and(|w| w.moves_breaks());
+        let hyphens = block.wrap.is_some_and(|w| w.hyphens);
+        for l in block.lines.iter().filter(|l| l.ink.width > 0.5) {
+            let across = (clip.x - l.ink.x).max(l.ink.right() - clip.right());
+            let down = (clip.y - l.ink.y).max(l.ink.bottom() - clip.bottom());
+            cut = cut.max(across).max(down);
+            if !hyphens {
+                certain = certain.max(down);
+                if !moved || l.slack < -0.5 {
+                    certain = certain.max(across);
+                }
+            }
+        }
         if cut > 0.5 {
             done.insert(&block.key);
-            hits.push(
+            if let Some(h) = hits.push(
                 Rule::Clipped,
                 (&block.key, &block.label),
                 format!("cut off by {}", c.label),
                 Some(-cut),
                 true,
-            );
+            ) && certain <= 0.5
+            {
+                h.severity = Severity::Uncertain;
+            }
         }
     }
 }
@@ -774,7 +855,11 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
             if (t.hit == t.rect && u.hit == u.rect) || related(&t.key, &u.key) {
                 continue;
             }
-            let Some(common) = t.hit.intersect(&u.hit) else {
+            let Some(common) = t
+                .seen_hit()
+                .zip(u.seen_hit())
+                .and_then(|(a, b)| a.intersect(&b))
+            else {
                 continue;
             };
             if common.width <= 0.5 || common.height <= 0.5 {
@@ -803,20 +888,18 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
                         (x - center.0).hypot(y - center.1) < size
                     }))
         });
-        if crowded {
-            hits.push(
+        if crowded
+            && let Some(last) = hits.push(
                 Rule::TapTarget,
                 (&t.key, &t.label),
                 format!("smaller than {size}px"),
                 Some(t.hit.width.min(t.hit.height) - size),
                 true,
-            );
-            if !small_for(t, WCAG_MINIMUM)
-                && let Some(last) = hits.out.last_mut()
-                && last.severity == Severity::Error
-            {
-                last.severity = Severity::Warning;
-            }
+            )
+            && !small_for(t, WCAG_MINIMUM)
+            && last.severity == Severity::Error
+        {
+            last.severity = Severity::Warning;
         }
     }
 }
@@ -837,34 +920,85 @@ fn in_sentence(page: &Page, model: &Model, target: &Element) -> bool {
         .any(|(b, _)| within(&b.key, &target.key) && normalize(&b.text).len() > own.len())
 }
 
-/// First text baseline inside the element.
-fn baseline(model: &Model, e: &Element) -> Option<f32> {
+/// First baseline of the element's own text, leaving out badges and other
+/// boxes taken out of its flow.
+fn baseline(model: &Model, element: usize) -> Option<f32> {
+    let e = model.element(element);
     model
         .blocks
         .iter()
-        .find(|(b, _)| within(&e.key, &b.key))
+        .find(|&&(b, i)| within(&e.key, &b.key) && !out_of_flow(model, element, i))
         .and_then(|(b, _)| b.lines.iter().find(|l| l.ink.width > 0.5))
         .map(|l| l.baseline)
 }
 
-fn rows(model: &Model, hits: &mut Hits) {
-    let controls: Vec<&Element> = model
+/// `parent` lays `child` out beside its siblings: a flex row, a grid, or an
+/// inline-level box in a line of text.
+fn side_by_side(page: &Page, parent: NodeId, child: NodeId) -> bool {
+    let display = |n| page.computed(n).map(|s| value(&s, LonghandId::Display));
+    match display(parent).as_deref() {
+        Some("flex" | "inline-flex") => page
+            .computed(parent)
+            .is_some_and(|s| value(&s, LonghandId::FlexDirection).starts_with("row")),
+        Some("grid" | "inline-grid" | "contents") => true,
+        _ => display(child).is_some_and(|d| d.starts_with("inline")),
+    }
+}
+
+/// Paths from `a` and `b` up to their common ancestor, which lays both out in
+/// one line, through boxes that are wrappers or lines themselves.
+fn one_line(page: &Page, model: &Model, children: &[usize], a: usize, b: usize) -> bool {
+    let up = |mut i: usize| {
+        let mut chain = vec![i];
+        while let Some(p) = model.element(i).parent {
+            chain.push(p);
+            i = p;
+        }
+        chain
+    };
+    let (ua, ub) = (up(a), up(b));
+    let Some(&common) = ua.iter().find(|i| ub.contains(i)) else {
+        return false;
+    };
+    [ua, ub].iter().all(|chain| {
+        chain.iter().take_while(|&&i| i != common).all(|&i| {
+            let e = model.element(i);
+            let Some(p) = e.parent else {
+                return false;
+            };
+            !e.positioned
+                && ((p != common && children[p] == 1)
+                    || side_by_side(page, model.element(p).node, e.node))
+        })
+    })
+}
+
+fn rows(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut children = vec![0usize; model.elements.len()];
+    for e in &model.elements {
+        if let Some(p) = e.parent.filter(|_| !e.positioned) {
+            children[p] += 1;
+        }
+    }
+    let controls: Vec<(usize, &Element)> = model
         .elements
         .iter()
-        .filter(|e| e.visible && !e.in_table && e.is_button_like())
+        .enumerate()
+        .filter(|(_, e)| e.visible && !e.in_table && e.is_button_like())
         .collect();
-    for a in &controls {
+    for &(ai, a) in &controls {
         let neighbour = controls
             .iter()
-            .filter(|b| {
+            .filter(|(bi, b)| {
                 let gap = b.rect.x - a.rect.right();
                 let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
                 (-0.5..=32.0).contains(&gap)
                     && shared >= 0.5 * a.rect.height.min(b.rect.height)
                     && !related(&a.key, &b.key)
+                    && one_line(page, model, &children, ai, *bi)
             })
-            .min_by(|x, y| x.rect.x.total_cmp(&y.rect.x));
-        let Some(b) = neighbour else {
+            .min_by(|x, y| x.1.rect.x.total_cmp(&y.1.rect.x));
+        let Some(&(bi, b)) = neighbour else {
             continue;
         };
         let height = (a.rect.height - b.rect.height).abs();
@@ -877,7 +1011,7 @@ fn rows(model: &Model, hits: &mut Hits) {
                 true,
             );
         }
-        if let (Some(x), Some(y)) = (baseline(model, a), baseline(model, b)) {
+        if let (Some(x), Some(y)) = (baseline(model, ai), baseline(model, bi)) {
             let off = (x - y).abs();
             if off >= 1.0 {
                 hits.push(
@@ -1147,7 +1281,10 @@ fn line_length(page: &Page, model: &Model, hits: &mut Hits) {
             .map(|l| l.text.trim())
             .filter(|t| !t.is_empty())
             .collect();
-        if lines.len() < 3 || in_code(page, block.node) {
+        if lines.len() < 3
+            || in_code(page, block.node)
+            || block.wrap.is_some_and(|w| w.moves_breaks())
+        {
             continue;
         }
         let width = |t: &str| {

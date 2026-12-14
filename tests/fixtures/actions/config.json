@@ -1,0 +1,13 @@
+{
+  "constraints": {
+    "action-rows": [
+      {
+        "name": "page actions",
+        "scope": "main",
+        "max": 2,
+        "controls": "button, [role=button], a:has(> .button-label)",
+        "ignore": "nav, [role=navigation], [role=menu], [role=tablist]"
+      }
+    ]
+  }
+}

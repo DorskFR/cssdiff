@@ -138,6 +138,7 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
         };
         if node.is_element()
             && let Some(styles) = node.primary_styles()
+            && !styles.get_box().display.is_contents()
         {
             let background = styles.get_background();
             let images = &background.background_image.0;
@@ -277,25 +278,32 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
         let brushes: Vec<NodeId> = if fontless {
             unshaped_text(page, block.node)
         } else {
-            block
-                .lines
-                .iter()
-                .flat_map(|l| l.pieces.iter().map(|&(brush, _)| brush))
-                .collect()
+            let mut brushes = Vec::new();
+            for &(brush, _) in block.lines.iter().flat_map(|l| &l.pieces) {
+                if !brushes.contains(&brush) {
+                    brushes.push(brush);
+                }
+            }
+            brushes
         };
         for brush in brushes {
-            let blank = page.doc.get_node(brush).is_some_and(|n| {
-                let text = n.text_content();
-                !text.is_empty() && text.trim().is_empty()
-            });
-            if blank {
+            if page
+                .doc
+                .get_node(brush)
+                .is_some_and(|n| blank_text(page, n) == Some(true))
+            {
                 continue;
             }
             let Some(i) = element_of(page, model, brush) else {
                 continue;
             };
             let e = &model.elements[i];
-            let reachable = if fontless {
+            let boxless = page
+                .doc
+                .get_node(e.node)
+                .and_then(|n| n.display_style())
+                .is_some_and(|d| d.is_contents());
+            let reachable = if fontless || boxless {
                 e.painted && holder.is_some_and(|h| h.reachable)
             } else {
                 e.reachable
@@ -315,6 +323,25 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
                     ));
                 }
             }
+        }
+    }
+    out
+}
+
+/// Whether the text of `node` is all white space, `None` when it has none.
+fn blank_text(page: &Page, node: &blitz_dom::Node) -> Option<bool> {
+    if let Some(text) = node.text_data() {
+        return (!text.content.is_empty()).then(|| text.content.trim().is_empty());
+    }
+    if !node.is_element() && !node.is_anonymous() {
+        return None;
+    }
+    let mut out = None;
+    for &child in &node.children {
+        match page.doc.get_node(child).and_then(|c| blank_text(page, c)) {
+            Some(false) => return Some(false),
+            Some(true) => out = Some(true),
+            None => {}
         }
     }
     out

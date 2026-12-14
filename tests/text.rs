@@ -292,3 +292,142 @@ fn unemulated_field_sizing_names_the_element() {
         ]
     );
 }
+
+/// `(severity, rule, element id)` of each finding.
+fn ids(run: &Value) -> Vec<(String, String, String)> {
+    run["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let element = f["element"].as_str().unwrap();
+            let id = element
+                .rsplit(" > ")
+                .next()
+                .and_then(|e| e.split('#').nth(1))
+                .and_then(|e| e.split(['.', '[']).next())
+                .unwrap_or(element);
+            (
+                f["severity"].as_str().unwrap().to_string(),
+                f["rule"].as_str().unwrap().to_string(),
+                id.to_string(),
+            )
+        })
+        .collect()
+}
+
+// Overflow and mid-word on balance and pretty blocks agree with Chrome
+// (bench/chrome-wrap.mjs, 300..1000:10).
+#[test]
+fn balance_and_pretty_blocks_are_checked_where_breaks_do_not_matter() {
+    let dir = site("wrap.html");
+    let run = layout(dir.path(), &["-v", "500x900"]);
+    let found = |severity: &str, rule: &str, id: &str| (severity.into(), rule.into(), id.into());
+    assert_eq!(
+        ids(&run),
+        vec![
+            found("error", "overflow", "g-over"),
+            found("error", "overflow", "p-over"),
+            found("error", "overflow", "b-over"),
+            found("error", "mid-word", "p-mid"),
+            found("error", "mid-word", "b-mid"),
+            found("warning", "orphan", "g-orphan"),
+            found("uncertain", "overflow", "b-url"),
+            found("warning", "orphan", "g-url"),
+            found("uncertain", "overflow", "g-url2"),
+            found("warning", "orphan", "g-url2"),
+            found("uncertain", "overflow", "h-over"),
+            found("error", "clipped", "b-cut"),
+            found("warning", "orphan", "reset"),
+        ]
+    );
+    assert_eq!(run["pages"][0]["skipped"], serde_json::json!([]));
+    let partial = report(&run, "partial", &["element", "reason"]);
+    let reason = |id: &str| {
+        partial
+            .iter()
+            .find(|p| p[0].contains(&format!("#{id}")))
+            .map(|p| p[1].clone())
+    };
+    assert_eq!(reason("p-orphan").as_deref(), Some("text-wrap: pretty"));
+    assert_eq!(reason("b-title").as_deref(), Some("text-wrap: balance"));
+    assert_eq!(reason("h-over").as_deref(), Some("hyphens: auto"));
+    assert_eq!(reason("clamp").as_deref(), Some("line-clamp"));
+    assert_eq!(reason("reset"), None);
+    assert_eq!(reason("g-over"), None);
+    let unchecked = |id: &str| {
+        run["pages"][0]["partial"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["element"].as_str().unwrap().contains(&format!("#{id}")))
+            .map(|p| p["unchecked"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        unchecked("p-orphan"),
+        serde_json::json!(["orphan", "link-split", "line-length"])
+    );
+    assert_eq!(unchecked("clamp"), serde_json::json!(["orphan"]));
+}
+
+#[test]
+fn lines_past_a_line_clamp_are_not_drawn() {
+    let dir = site("wrap.html");
+    let page = page_at(dir.path(), 500);
+    let blocks = blocks(&page);
+    let clamp = blocks.iter().find(|b| b.label.contains("#clamp")).unwrap();
+    assert!(lines(clamp).len() > 2);
+    let run = layout(dir.path(), &["-v", "500x900", "--rule", "clipped,orphan"]);
+    assert!(
+        !ids(&run).iter().any(|(_, _, id)| id == "clamp"),
+        "{:?}",
+        ids(&run)
+    );
+}
+
+#[test]
+fn text_of_a_display_contents_span_is_its_own_piece_of_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        r#"<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.woff2"); }
+body { margin: 0; font: 16px/1.5 "Site"; }
+span { display: contents; color: #999; }
+</style></head><body><p id="t">Ink and <span>pale words</span> in one line</p></body></html>"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("fonts")).unwrap();
+    std::fs::copy(
+        fixtures().join("fonts/DejaVuSans-Latin.woff2"),
+        dir.path().join("fonts/DejaVuSans-Latin.woff2"),
+    )
+    .unwrap();
+    let page = page_at(dir.path(), 800);
+    let blocks = blocks(&page);
+    let line = &block(&blocks, "html > body > p#t").lines[0];
+    let names = page.names();
+    let owners: Vec<&str> = line
+        .pieces
+        .iter()
+        .map(|(node, _)| names[node].1.as_str())
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            "html > body > p#t",
+            "html > body > p#t > span",
+            "html > body > p#t"
+        ]
+    );
+    let edges: Vec<(f32, f32)> = line
+        .pieces
+        .iter()
+        .map(|(_, r)| (r.x, r.x + r.width))
+        .collect();
+    assert_eq!(edges[0].0, line.ink.x);
+    assert!((edges[0].1 - edges[1].0).abs() < 5.0, "{edges:?}");
+    assert!((edges[1].1 - edges[2].0).abs() < 5.0, "{edges:?}");
+    assert_eq!(edges[2].1, line.ink.right());
+}

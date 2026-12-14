@@ -197,7 +197,7 @@ fn config_errors_name_the_key() {
     assert_eq!(run.code, 2);
     assert!(
         run.stderr.contains(
-            "constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max)"
+            "constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max, controls, ignore)"
         ),
         "{}",
         run.stderr
@@ -502,4 +502,98 @@ fn has_scopes_a_constraint() {
     };
     assert_eq!(scoped("nav:has(b)"), ["html > body > nav.b[2] > a"]);
     assert_eq!(scoped("nav:not(:has(b))"), ["html > body > nav.a > a"]);
+}
+
+fn actions(page: &str, config: &str) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("fonts")).unwrap();
+    std::fs::copy(
+        fixtures().join("fonts/DejaVuSans-Latin.ttf"),
+        dir.path().join("fonts/DejaVuSans-Latin.ttf"),
+    )
+    .unwrap();
+    let file = dir.path().join(page);
+    std::fs::copy(fixtures().join("actions").join(page), &file).unwrap();
+    let path = dir.path().join("constraints.json");
+    std::fs::write(&path, config).unwrap();
+    cssdiff(&[
+        "layout",
+        "--json",
+        "--rule",
+        "action-rows",
+        "--config",
+        path.to_str().unwrap(),
+        "-v",
+        WIDTHS,
+        file.to_str().unwrap(),
+    ])
+}
+
+fn action_rows(run: &Run) -> Vec<String> {
+    assert_ne!(run.code, 2, "{}", run.stderr);
+    of_rule(run, "action-rows")
+        .into_iter()
+        .map(|f| f.1)
+        .collect()
+}
+
+fn configured() -> String {
+    std::fs::read_to_string(fixtures().join("actions/config.json")).unwrap()
+}
+
+#[test]
+fn card_links_and_a_nav_list_are_not_action_rows_when_configured() {
+    let run = actions("rail.html", &configured());
+    assert_eq!(action_rows(&run), Vec::<String>::new(), "{}", run.report);
+    assert_eq!(run.code, 0);
+}
+
+#[test]
+fn three_stacked_button_rows_still_fail_when_configured() {
+    let run = actions("stacked.html", &configured());
+    assert_eq!(action_rows(&run), ["3 rows of actions, max 2"]);
+    assert_eq!(run.code, 1);
+}
+
+#[test]
+fn action_rows_count_every_target_by_default() {
+    let default = r#"{"constraints": {"action-rows": [{"name": "page actions", "scope": "main", "max": 2}]}}"#;
+    assert_eq!(
+        action_rows(&actions("rail.html", default)),
+        ["6 rows of actions, max 2"]
+    );
+    assert_eq!(
+        action_rows(&actions("stacked.html", default)),
+        ["3 rows of actions, max 2"]
+    );
+}
+
+#[test]
+fn controls_and_ignore_each_narrow_the_count_and_accept_has() {
+    let with = |extra: &str| {
+        format!(r#"{{"constraints": {{"action-rows": [{{"scope": "main", "max": 2, {extra}}}]}}}}"#)
+    };
+    assert_eq!(
+        action_rows(&actions("rail.html", &with(r#""controls": "button""#))),
+        ["5 rows of actions, max 2"]
+    );
+    assert_eq!(
+        action_rows(&actions(
+            "rail.html",
+            &with(r#""controls": "button:not(:has(svg))", "ignore": "section:has(> nav)""#)
+        )),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        action_rows(&actions("rail.html", &with(r#""ignore": "nav""#))),
+        Vec::<String>::new()
+    );
+    let run = actions("rail.html", &with(r#""ignore": "nav:has(""#));
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr
+            .contains("constraints.action-rows[0].ignore: invalid CSS selector"),
+        "{}",
+        run.stderr
+    );
 }

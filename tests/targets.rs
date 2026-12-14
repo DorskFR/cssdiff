@@ -119,3 +119,24 @@ fn only_the_part_of_a_slab_left_by_overflow_hidden_counts() {
         )]
     );
 }
+
+#[test]
+fn links_opening_a_sentence_are_inside_it() {
+    assert_eq!(
+        tap("sentence-links.html", &["--device", "mobile"]),
+        [
+            found(
+                "error",
+                "html > body > div#chips > a.chip",
+                "smaller than 44px",
+                -24.4
+            ),
+            found(
+                "error",
+                "html > body > div#chips > a.chip[2]",
+                "smaller than 44px",
+                -24.4
+            ),
+        ]
+    );
+}

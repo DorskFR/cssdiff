@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button { font: inherit; color: inherit; }
+.tabs { display: flex; width: 358px; border-top: 1px solid #ccc; }
+.tab { position: relative; display: flex; flex: 1 1 0; min-width: 0; min-height: 56px; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 4px 8px; border: 0; background: #f4f4f4; font-size: 12px; }
+.glyph { position: relative; display: inline-flex; }
+.glyph svg { width: 24px; height: 24px; }
+.badge { position: absolute; top: -8px; left: calc(100% - 2px); padding: 0 4px; border-radius: 8px; background: #b00020; color: #fff; font-size: 11px; line-height: 16px; }
+.label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row { display: flex; gap: 8px; margin-top: 24px; }
+.row button { display: inline-flex; align-items: center; gap: 6px; height: 40px; padding: 0 12px; border: 1px solid #888; border-radius: 6px; background: #fff; }
+.bell { position: relative; }
+.count { position: absolute; top: -6px; right: -6px; padding: 0 4px; border-radius: 8px; background: #b00020; color: #fff; font-size: 11px; line-height: 16px; }
+</style></head><body><main>
+<nav class="tabs">
+<button class="tab"><span class="glyph"><svg viewBox="0 0 24 24"><rect width="24" height="24" fill="#555"/></svg></span><span class="label">Home</span></button>
+<button class="tab"><span class="glyph"><svg viewBox="0 0 24 24"><rect width="24" height="24" fill="#555"/></svg><span class="badge">12</span></span><span class="label">Inbox</span></button>
+<button class="tab"><span class="glyph"><svg viewBox="0 0 24 24"><rect width="24" height="24" fill="#555"/></svg></span><span class="label">Profile</span></button>
+</nav>
+<div class="row">
+<button class="bell" aria-label="Notifications, 3 new"><svg viewBox="0 0 24 24" width="20" height="20"><rect width="24" height="24" fill="#555"/></svg><span class="count">3</span></button>
+<button>Mark all read</button>
+</div>
+</main></body></html>

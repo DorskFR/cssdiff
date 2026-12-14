@@ -112,6 +112,26 @@ Two fixtures, same font, Chrome and settings as above.
 
 To reproduce, copy a fixture to `index.html` next to `fonts/DejaVuSans-Latin.woff2`, then run `examples/lines` and `bench/chrome-lines.mjs` on that directory and compare with `bench/lines-agreement.py`.
 
+### Balance, pretty and greedy breaks
+
+`layout` lays out `text-wrap: balance` and `pretty` blocks greedily and keeps the rules whose verdict the choice of breaks cannot change. [`wrap.html`](../tests/fixtures/text/wrap.html): long words, words split by `overflow-wrap: anywhere`, URLs, short titles and paragraphs, each greedy and balanced or pretty, at viewports 300 to 1000 every 10 px (blocks 100 to 240 px wide). `bench/chrome-wrap.mjs` compares Chrome's overflow past the content box and breaks between two letters with cssdiff's `overflow` and `mid-word` findings, leaving out cases within the 2 px tolerance.
+
+| `text-wrap-style`, rule | Both found | Both clean | cssdiff only | Chrome only |
+|---|---|---|---|---|
+| balance, mid-word | 71 | 355 | 0 | 0 |
+| balance, overflow | 102 | 0 | 0 | 50 |
+| pretty, mid-word | 78 | 224 | 0 | 53 |
+| pretty, overflow | 71 | 0 | 0 | 0 |
+| auto (greedy), mid-word | 7 | 437 | 0 | 53 |
+| auto (greedy), overflow | 91 | 0 | 0 | 50 |
+
+Every disagreement is a URL, and the greedy copy of the same URL disagrees at the same widths: Chrome does not break after a `/` followed by a letter, the layout engine does, so cssdiff misses the overflow or the split there whatever the wrapping.
+
+```sh
+cssdiff layout --json --widths 300..1000:10 site > cssdiff.json
+node bench/chrome-wrap.mjs site 300..1000:10 900 cssdiff.json
+```
+
 ### Speed
 
 | | Wall time |
@@ -215,6 +235,8 @@ FONT_DIR=FONTS bench/contrast.sh SITES.tsv      # writes bench/work/contrast/, S
 The columns: true fail and true pass where both are definite (Chrome finds one flat background, cssdiff no image, gradient or positioned layer under the text) and agree; false positive where cssdiff fails text Chrome passes, false negative the reverse; unverified where cssdiff cannot tell and Chrome can (with how many of those fail in Chrome); uncertain where Chrome cannot tell (a gradient, an overlapping box, an image or `opacity` its API ignores). Precision and recall are for fails; the false-positive rate is false positives over everything passing in Chrome.
 
 Control labels (`tests/fixtures/contrast`: buttons in the browser's own font, nested spans, `summary`, `[role=button]`, links styled as buttons, disabled controls): the 8 elements both report agree, 5 failing and 3 passing. Button input values have no text node for Chrome's API; their computed colours in Chrome give the same ratios (2.81:1 and 6.62:1), and the disabled one is skipped by both.
+
+Ink set on a `display: contents` element and relative colours ([`contents.html`](../tests/fixtures/contrast/contents.html): a badge whose label colour is on a `display: contents` span, one whose ink is `color(from currentColor srgb-linear …)` picked for its fill, such spans inside a sentence and as a flex item, one with a background it cannot paint, `oklch(from var(…) …)` inks): the 9 elements agree, 4 failing and 5 passing. 18 more relative colour forms (`display-p3`, `xyz`, `hwb`, `lch`, `oklab`, nested, inside `color-mix()` and `light-dark()`, with `calc()`, `min()`, `max()`, `round()` and `pow()` on the channels) give Chrome's colour within 1% of the ratio. `bench/chrome-contrast.mjs` measures a `display: contents` element by the box of its contents.
 
 #### Clean corpus
 

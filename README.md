@@ -116,7 +116,7 @@ fr.html
     error     overflow         "Transactions"  320–470px  (-36.9px)
     uncertain overflow         "Transactions"  471–478px, 480px  (-1.9px)
   …
-1 page(s) × 1121 viewport(s): 11 error(s), 0 warning(s), 22 uncertain, 0 unverified, 0 skipped, 0 fixed; 1121 layouts in 125ms
+1 page(s) × 1121 viewport(s): 11 error(s), 0 warning(s), 22 uncertain, 0 unverified, 0 skipped, 0 partially checked, 0 fixed; 1121 layouts in 125ms
 ```
 
 | Rule | Reports | Severity |
@@ -130,8 +130,8 @@ fr.html
 | `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
 | `overlap` | text, controls, pictures or panels (boxes with a background, border or shadow) drawn over one another; `position: absolute` and `fixed` boxes are left out | error |
 | `clipped` | text cut off by an `overflow: hidden` or `clip` box, unless the box has `text-overflow: ellipsis`, `clip` or `clip-path`, or is 2 px or smaller (visually hidden text) | error |
-| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Its size is its hit area: the border box and its `::before`/`::after` boxes that take pointer events (a transparent hit slab), cut by `overflow: hidden` ancestors. Two targets whose hit areas overlap fail as `hit area overlaps`: a touch there is ambiguous. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
-| `row-mismatch` | controls side by side (at most 32 px apart) with different heights or text baselines | error |
+| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Its size is its hit area: the border box and its `::before`/`::after` boxes that take pointer events (a transparent hit slab), cut by `overflow: hidden` ancestors. Two targets whose hit areas overlap fail as `hit area overlaps`: a touch there is ambiguous; a part scrolled out of its scroll container takes no touch. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
+| `row-mismatch` | controls side by side (at most 32 px apart) in one row with different heights or text baselines. One row: siblings of one box, through wrappers holding nothing else, so a sidebar item and a button in the main column are not compared. The baseline is the control's own text: an absolutely positioned badge is left out | error |
 | `near-align` | text or panels stacked in a column whose left or right edges are 0.5 to `--align-tolerance` (4) px apart | warning |
 | `uneven-gap` | three or more adjacent siblings with the same tag and class where one spacing differs from the others | warning |
 | `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
@@ -167,7 +167,7 @@ settings.html
   html > body > div.plan[4]
     error     clipped          "cut off by html > body > div.plan[4]"  390–1280px  (-44.8px)
   …
-1 page(s) × 2 viewport(s): 4 error(s), 3 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 6 layouts in 4ms
+1 page(s) × 2 viewport(s): 4 error(s), 3 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 partially checked, 0 fixed; 6 layouts in 4ms
 ```
 
 Box rules skip table contents, whose boxes the layout engine places differently from Chrome. Agreement of element boxes and findings with Chrome: [docs/benchmark.md](docs/benchmark.md#element-boxes).
@@ -181,7 +181,7 @@ Only errors fail the run (exit `1`). In JSON, each finding carries the `source` 
 
 Text nobody can see is not checked: cut away by an `overflow: hidden` box (a closed drawer), by `clip` or `clip-path` (visually hidden text), or moved left of the page by `text-indent`.
 
-Blocks whose line breaks the layout engine gets wrong are listed as `skipped`: `text-wrap: balance`, `text-wrap: pretty`, `hyphens: auto`, `line-clamp`, inputs with `field-sizing: content`, and a `white-space: nowrap` inline holding an icon or other inline box.
+The layout engine breaks lines greedily. Blocks with `text-wrap: balance`, `text-wrap: pretty` or `hyphens: auto` are laid out that way and are `partially checked`: every rule whose verdict does not depend on which break opportunities are taken runs on them (an unbreakable run wider than the box, a word split by `overflow-wrap`, clipping and overlap of the lines' extent, a label that wraps at all, `fr-space`, `contrast`, `tap-target`), while `orphan`, `link-split`, `line-length` and the `--lines` diff do not. A line starting with punctuation is `uncertain` there, since Chrome may not break before it, and so are overflow, mid-word breaks and clipping under `hyphens: auto`, which hyphenation may avoid. A `line-clamp` block is checked on the lines it shows; the clipped rest is intended. Blocks next to inputs with `field-sizing: content` are `skipped`: no rule checks them. In JSON, each page lists its `skipped` and `partial` blocks, each partial one with the rules it was `unchecked` by.
 
 ### Themes, states, stress and phones
 
@@ -199,7 +199,7 @@ settings/index.html
   html > body > main > div.plan > span.tag
     error      clipped          "cut off by html > body > main > div.plan > span.tag" [text-200]  390–844px  (-5.3px)
   …
-1 page(s) × 2 viewport(s): 4 error(s), 1 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 8 layouts in 3ms
+1 page(s) × 2 viewport(s): 4 error(s), 1 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 partially checked, 0 fixed; 8 layouts in 3ms
 ```
 
 | Option | Checks | Source |
@@ -236,7 +236,7 @@ album.html
   html > body > main > h1
     error      unique-text      "same text as html > body > header > span"  375–1440px
   …
-1 page(s) × 3 viewport(s): 15 error(s), 0 warning(s), 2 uncertain, 0 unverified, 0 skipped, 0 fixed; 6 layouts in 5ms
+1 page(s) × 3 viewport(s): 15 error(s), 0 warning(s), 2 uncertain, 0 unverified, 0 skipped, 0 partially checked, 0 fixed; 6 layouts in 5ms
 ```
 
 The page and its file are the test fixtures `tests/fixtures/constraints/album-bad-equal.html` and `album.json`.
@@ -297,7 +297,7 @@ names.html
   html > body > main > a[2] > img
     error      img-alt          "no alt attribute"  800px
   …
-1 page(s) × 1 viewport(s): 34 error(s), 0 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 fixed; 1 layouts in 2ms
+1 page(s) × 1 viewport(s): 34 error(s), 0 warning(s), 0 uncertain, 0 unverified, 0 skipped, 0 partially checked, 0 fixed; 1 layouts in 2ms
 ```
 
 | Rule | Reports | Severity | Source |
@@ -448,7 +448,7 @@ On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout 
 - `layout` judges focus without relayout: a focus style that moves or resizes things is judged with the unfocused boxes, and content that only focus reveals is not checked for contrast.
 - Values follow Firefox's engine; a feature Stylo lacks is invisible on both sides.
 - Layout never uses system fonts: text without a loaded `@font-face` font or `--font-dir` has no width, so `--mode used` sizes that depend on it differ from a browser.
-- `text-wrap: balance|pretty`, `hyphens: auto`, `line-clamp` and `field-sizing: content` are not implemented, and a `white-space: nowrap` inline breaks next to an inline box it holds: `layout` skips those blocks.
+- `text-wrap: balance|pretty`, `hyphens: auto`, `line-clamp` and `field-sizing: content` are not implemented: `layout` checks the first three greedily, without the rules that depend on where lines break, and skips text next to the last. A `line-clamp` box is as tall as all its lines, so what follows it sits lower than in Chrome.
 - SVG `<text>` is not laid out: `layout` does not check it.
 - Chrome can start a line with `:` or `!` that follows a normal space; the layout engine never breaks there, so `line-start-punct` cannot see it. `fr-space` reports those spaces in French text.
 - Container queries the engine cannot evaluate (style and scroll-state queries, container-relative and font-metric units) never apply: `layout` reports the elements they style as `unverified` (`container-query`) and warns. A size-contained container's computed `width`, `box-sizing` and `flex` read as the pinned size it is laid out at, and `contain` reads `layout`.

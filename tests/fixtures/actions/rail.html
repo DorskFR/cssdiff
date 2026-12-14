@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button { font: inherit; color: inherit; min-height: 44px; padding: 0 16px; border: 1px solid #888; border-radius: 6px; background: #fff; }
+.actions { display: flex; gap: 8px; margin: 16px 0; }
+.rail { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+.card { flex: none; display: block; width: 120px; padding: 48px 8px 8px; border-radius: 8px; background: #eee; color: #111; text-decoration: none; }
+.sheet nav { display: flex; flex-direction: column; gap: 4px; margin-top: 16px; }
+.sheet nav button { text-align: left; border: 0; background: #f4f4f4; }
+</style></head><body><main>
+<h1>Your library</h1>
+<div class="actions"><button>Play all</button><button>Shuffle</button></div>
+<h2>Recently played</h2>
+<div class="rail"><a class="card" href="/album/1">Album 1</a><a class="card" href="/album/2">Album 2</a><a class="card" href="/album/3">Album 3</a><a class="card" href="/album/4">Album 4</a><a class="card" href="/album/5">Album 5</a><a class="card" href="/album/6">Album 6</a><a class="card" href="/album/7">Album 7</a><a class="card" href="/album/8">Album 8</a><a class="card" href="/album/9">Album 9</a><a class="card" href="/album/10">Album 10</a><a class="card" href="/album/11">Album 11</a><a class="card" href="/album/12">Album 12</a></div>
+<section class="sheet"><nav aria-label="Library sections"><button>Albums</button><button>Artists</button><button>Playlists</button><button>Podcasts</button></nav></section>
+</main></body></html>

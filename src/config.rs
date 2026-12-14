@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,6 +24,9 @@ pub struct Target {
 pub struct ActionRows {
     pub target: Target,
     pub max: usize,
+    /// What counts as a control; `None`: links, buttons, form fields and widget roles.
+    pub controls: Option<String>,
+    pub ignore: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,11 +128,14 @@ impl Constraints {
                 let path = format!("{path}[{i}]");
                 match key.as_str() {
                     "action-rows" => {
-                        let o = object(item, &path, &["name", "scope", "max"])?;
+                        let o =
+                            object(item, &path, &["name", "scope", "max", "controls", "ignore"])?;
                         out.action_rows.push(ActionRows {
                             target: target(o, &path)?,
                             max: count(o, &path, "max")?
                                 .ok_or_else(|| anyhow!("{path}.max: required"))?,
+                            controls: selector(o, &path, "controls")?,
+                            ignore: selector(o, &path, "ignore")?,
                         });
                     }
                     "repeated-actions" => {
@@ -210,7 +217,14 @@ impl Constraints {
         let scope = |t: &Target| format!("scope {}", t.scope);
         let mut out = Vec::new();
         for c in &self.action_rows {
-            out.push(format!("action-rows {} max {}", scope(&c.target), c.max));
+            let mut id = format!("action-rows {} max {}", scope(&c.target), c.max);
+            if let Some(controls) = &c.controls {
+                write!(id, " controls {controls}").unwrap();
+            }
+            if let Some(ignore) = &c.ignore {
+                write!(id, " ignore {ignore}").unwrap();
+            }
+            out.push(id);
         }
         for c in &self.repeated_actions {
             out.push(format!(
@@ -255,6 +269,11 @@ impl Constraints {
                 format!("constraints.action-rows[{i}].scope"),
                 &c.target.scope,
             ));
+            for (key, value) in [("controls", &c.controls), ("ignore", &c.ignore)] {
+                if let Some(v) = value {
+                    out.push((format!("constraints.action-rows[{i}].{key}"), v));
+                }
+            }
         }
         for (i, c) in self.repeated_actions.iter().enumerate() {
             out.push((
@@ -416,7 +435,11 @@ mod tests {
         );
         assert_eq!(
             error(r#"{"constraints": {"action-rows": [{"scope": "main", "max": 2, "maxx": 1}]}}"#),
-            "constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max)"
+            "constraints.action-rows[0].maxx: unknown key (expected one of: name, scope, max, controls, ignore)"
+        );
+        assert_eq!(
+            error(r#"{"constraints": {"action-rows": [{"max": 2, "ignore": " "}]}}"#),
+            "constraints.action-rows[0].ignore: empty selector"
         );
         assert!(
             error(r#"{"constraints": {"insets": [{"selector": "p"}]}}"#)
@@ -462,7 +485,7 @@ mod tests {
         let n = "li:not(:has(svg, img))";
         let c = Constraints::parse(&format!(
             r#"{{"constraints": {{
-                "action-rows": [{{"scope": "main{h}", "max": 2}}],
+                "action-rows": [{{"scope": "main{h}", "max": 2, "controls": "{l}", "ignore": "{n}"}}],
                 "repeated-actions": [{{"scope": "ul{h}", "item": "{n}"}}],
                 "insets": [{{"scope": "section{h}", "selector": "{l}", "max": 8}}],
                 "single-line": [{{"scope": "nav{h}", "selector": "{l}", "icon": "{n}"}}],
@@ -471,9 +494,17 @@ mod tests {
             }}}}"#
         ))
         .unwrap();
-        assert_eq!(c.selectors().len(), 11);
+        assert_eq!(c.selectors().len(), 13);
         assert!(c.selectors().iter().all(|(_, s)| s.contains(":has(")));
         c.check_selectors().unwrap();
+        let bad = Constraints::parse(
+            r#"{"constraints": {"action-rows": [{"max": 2, "controls": "button:has("}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{:#}", bad.check_selectors().unwrap_err()),
+            "constraints.action-rows[0].controls: invalid CSS selector \"button:has(\""
+        );
         for bad in ["a:has(", "a:has()", ":not(:has(b[[))"] {
             let c = Constraints::parse(&format!(
                 r#"{{"constraints": {{"insets": [{{"selector": "p", "scope": "{bad}", "max": 1}}]}}}}"#

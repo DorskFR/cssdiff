@@ -95,8 +95,13 @@ function candidates() {
   let controls = 0;
   for (const [el, path] of paths) {
     const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
-    if (!hasText || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-    const r = el.getBoundingClientRect();
+    // A display: contents element has no box: its text is where its contents are.
+    const boxless = getComputedStyle(el).display === "contents";
+    const shown = (e) => e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    if (!hasText || !(boxless ? getComputedStyle(el).visibility === "visible" && shown(el.parentElement) : shown(el))) continue;
+    const span = document.createRange();
+    span.selectNodeContents(el);
+    const r = boxless ? span.getBoundingClientRect() : el.getBoundingClientRect();
     if (r.width <= 1 || r.height <= 1 || r.right <= 0 || r.bottom <= 0) continue;
     if (el.closest("[disabled], [aria-disabled=true]")?.matches("button, input, select, textarea, fieldset, optgroup, option, [aria-disabled=true]")) continue;
     if (el.closest("svg, script, style, title, head")) continue;
