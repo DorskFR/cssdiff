@@ -29,6 +29,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `examples/dump.rs` | Dumps every computed value of a site as JSON, for engine comparisons |
 | `examples/lines.rs` | Dumps every block's line breaks at every width, for engine comparisons |
 | `examples/boxes.rs` | Dumps every element's border box at every width, for engine comparisons |
+| `examples/contrast.rs` | Dumps every visible text element's contrast ratio per theme, for engine comparisons |
 | `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license) |
 | `bench/` | Validation against Chrome and timing ([benchmark.md](benchmark.md)) |
 | `bench/a11y/` | Accessible-name cases, checked against Chrome's accessibility tree |

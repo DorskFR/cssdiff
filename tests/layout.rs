@@ -1651,7 +1651,7 @@ fn a_theme_the_css_ignores_is_skipped() {
         "{}",
         run.report
     );
-    assert!(run.stderr.contains("; 2 layouts in"), "{}", run.stderr);
+    assert!(run.stderr.contains("; 1 layouts in"), "{}", run.stderr);
 }
 
 #[test]
@@ -1854,7 +1854,7 @@ fn text_spacing_and_text_200_report_lost_content() {
             .iter()
             .all(|s| *s == "https://www.w3.org/WAI/WCAG22/Understanding/resize-text.html")
     );
-    assert!(run.stderr.contains("; 4 layouts in"), "{}", run.stderr);
+    assert!(run.stderr.contains("; 3 layouts in"), "{}", run.stderr);
 }
 
 #[test]
@@ -2391,4 +2391,294 @@ fn accessibility_tree_lists_roles_names_and_states() {
     link \"Previous Settings\"
 "
     );
+}
+
+#[test]
+fn focus_is_judged_one_control_at_a_time() {
+    let site = one_page(
+        "a, input { outline: none } body:focus-within { outline-color: #123456 }
+         .field { padding: 4px } .field:focus-within { outline: 2px solid #005fcc }
+         .peer:focus + span { outline: 2px solid #005fcc }
+         li:focus { color: #c00 }
+         .after:focus::after { content: ''; outline: 2px solid #005fcc }",
+        "<div class=field><input aria-label=Search></div>
+         <p><a href=/a class=peer>Peer</a> <span>hint</span></p>
+         <ul><li><a href=/b>Inherited</a></li></ul>
+         <p><a href=/c class=after>After</a></p>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "focus-visible"]);
+    assert_eq!(
+        conditioned(&run)
+            .into_iter()
+            .map(|f| (f.0, f.2, f.3))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "error".into(),
+                "html > body > ul > li > a".into(),
+                "nothing changes on focus".into()
+            ),
+            (
+                "unverified".into(),
+                "html > body > p[2] > a.after".into(),
+                "focus changes ::after: check it is visible".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn focus_contrast_counts_only_the_focused_control() {
+    let site = one_page(
+        "p:focus { background: #111 } .bad:focus { color: #ccc }",
+        "<p><a href=/a>Plain</a> <a href=/b class=bad>Bad</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &["-v", "800x600", "--rule", "contrast", "--state", "focus"],
+    );
+    assert_eq!(
+        conditioned(&run)
+            .into_iter()
+            .map(|f| (f.2, f.4))
+            .collect::<Vec<_>>(),
+        vec![("html > body > p > a.bad[2]".into(), ":focus".into())]
+    );
+}
+
+#[test]
+fn states_are_rechecked_under_each_theme() {
+    let site = one_page(
+        ":root { color-scheme: light dark } a:hover { color: #36c }
+         @media (prefers-color-scheme: dark) {
+           body { color: #eee } a { color: #9cf }
+           a:hover { color: #222 } a:focus { color: #333 } .muted { color: #333 }
+         }",
+        "<p><a href=/a>Link</a></p><p class=muted>Muted</p>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v",
+            "800x600",
+            "--rule",
+            "contrast",
+            "--state",
+            "hover,focus",
+            "--theme",
+            "dark",
+        ],
+    );
+    let mut found: Vec<String> = conditioned(&run).into_iter().map(|f| f.4).collect();
+    found.sort();
+    assert_eq!(
+        found,
+        vec!["dark", "dark :focus", "dark :hover"],
+        "{}",
+        run.report
+    );
+}
+
+#[test]
+fn a_viewport_does_not_inherit_the_previous_layout() {
+    let site = one_page(
+        ".container { max-width: 720px } a { overflow-wrap: anywhere }
+         .col { display: flex; flex-direction: column }
+         @media (min-width: 1152px) { .main { width: 100% } .wide-flex { display: flex } }",
+        "<div class=col><div><div class=wide-flex><div class=main><main><div><div class=container>
+         <footer class=col><div><a href=/next><span><span>Integrate</span></span></a></div></footer>
+         </div></div></main></div></div></div></div>",
+    );
+    let found = |viewports: &str| {
+        conditioned(&layout(
+            site.path(),
+            &["-v", viewports, "--rule", "mid-word"],
+        ))
+    };
+    assert!(found("1440x900").is_empty());
+    assert!(found("768x1024,1440x900").is_empty());
+}
+
+#[test]
+fn contrast_reaches_text_scrolled_out_of_sight() {
+    let site = one_page(
+        ".box { height: 30px; margin: 0 0 8px } .box p { margin: 0 0 30px; color: #aaa }
+         .scroll { overflow: auto } .cut { overflow: hidden }",
+        "<div class=\"box scroll\"><p>First</p><p>Second</p></div>
+         <div class=\"box cut\"><p>Third</p><p>Fourth</p></div>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "contrast"]);
+    let paths: Vec<String> = conditioned(&run).into_iter().map(|f| f.2).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "html > body > div.box.scroll > p",
+            "html > body > div.box.scroll > p[2]",
+            "html > body > div.box.cut[2] > p",
+        ],
+        "{}",
+        run.report
+    );
+}
+
+#[test]
+fn blank_text_has_no_contrast() {
+    let site = one_page(
+        ".faint { color: #eee }",
+        "<p>One<span class=faint> </span>two</p>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "contrast"]);
+    assert!(conditioned(&run).is_empty(), "{}", run.report);
+}
+
+#[test]
+fn focus_reaches_controls_scrolled_out_of_sight() {
+    let site = one_page(
+        "a { outline: none } .box { height: 30px } .box p { margin: 0 0 30px }
+         .scroll { overflow: auto } .cut { overflow: hidden }",
+        "<div class=\"box scroll\"><p><a href=/a>First</a></p><p><a href=/b>Second</a></p></div>
+         <div class=\"box cut\"><p><a href=/c>Third</a></p><p><a href=/d>Fourth</a></p></div>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "focus-visible"]);
+    let paths: Vec<String> = conditioned(&run).into_iter().map(|f| f.2).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "html > body > div.box.scroll > p > a",
+            "html > body > div.box.scroll > p[2] > a",
+            "html > body > div.box.cut[2] > p > a",
+        ],
+        "{}",
+        run.report
+    );
+}
+
+#[test]
+fn transitions_are_judged_at_their_end() {
+    let site = one_page(
+        ":root { --c: #000 } [data-theme=x] { --c: #eee }
+         p { color: var(--c); transition: color 1s }
+         a { color: #000; outline: none; transition: all .2s } a:hover { color: #ddd }
+         a:focus { background: #003; color: #fff }",
+        "<p>Themed</p><p><a href=/x>Link</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v",
+            "800x600",
+            "--rule",
+            "contrast,focus-visible",
+            "--state",
+            "hover",
+            "--theme",
+            "x:data-theme=x",
+        ],
+    );
+    let mut found: Vec<(String, String, String)> = conditioned(&run)
+        .into_iter()
+        .map(|f| (f.1, f.2, f.4))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        vec![
+            ("contrast".into(), "html > body > p".into(), "x".into()),
+            (
+                "contrast".into(),
+                "html > body > p[2] > a".into(),
+                ":hover".into()
+            ),
+            (
+                "contrast".into(),
+                "html > body > p[2] > a".into(),
+                "x :hover".into()
+            ),
+        ],
+        "{}",
+        run.report
+    );
+}
+
+#[test]
+fn focus_is_judged_after_hover_is_cleared() {
+    let site = one_page(
+        "a { outline: none } a:hover, a:focus-visible { outline: 2px solid #0052cc } p:hover { opacity: .9 }",
+        "<p><a href=/a>One</a> <a href=/b>Two</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v",
+            "800x600",
+            "--rule",
+            "contrast,focus-visible",
+            "--state",
+            "hover",
+        ],
+    );
+    assert!(conditioned(&run).is_empty(), "{}", run.report);
+}
+
+#[test]
+fn form_controls_follow_the_color_scheme() {
+    let site = one_page(
+        ":root { color-scheme: dark } body { background: #111; color: #eee }
+         button, input { font: inherit; color: inherit }",
+        "<p><button>Go</button> <input value=Field></p>",
+    );
+    let run = layout(site.path(), &["-v", "800x600", "--rule", "contrast"]);
+    assert!(conditioned(&run).is_empty(), "{}", run.report);
+}
+
+#[test]
+fn focus_is_rejudged_where_a_media_query_changes_it() {
+    let site = one_page(
+        "a { outline: none } @media (min-width: 1000px) { a:focus { outline: 2px solid #005fcc } }",
+        "<p><a href=/a>Link</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &["-v", "800x600,1200x800", "--rule", "focus-visible"],
+    );
+    let found = findings(&run);
+    assert_eq!(found.len(), 1, "{}", run.report);
+    assert_eq!(found[0].4, vec![[800, 800]]);
+}
+
+#[test]
+fn focus_is_rejudged_where_another_rule_matches() {
+    let site = one_page(
+        "a:focus { outline: 2px solid #005fcc } @media (max-width: 900px) { p a { outline: none !important } }",
+        "<p><a href=/a>Link</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &["-v", "1200x800,800x600", "--rule", "focus-visible"],
+    );
+    let found = findings(&run);
+    assert_eq!(found.len(), 1, "{}", run.report);
+    assert_eq!(found[0].4, vec![[800, 800]]);
+}
+
+#[test]
+fn focus_contrast_follows_the_text_size_at_each_viewport() {
+    let site = one_page(
+        "a { font-size: 3vw; color: #000 } a:focus { color: #949494 }",
+        "<p><a href=/a>Link</a></p>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v",
+            "1000x800,600x600",
+            "--rule",
+            "contrast",
+            "--state",
+            "focus",
+        ],
+    );
+    let found = findings(&run);
+    assert_eq!(found.len(), 1, "{}", run.report);
+    assert_eq!(found[0].4, vec![[600, 600]]);
 }

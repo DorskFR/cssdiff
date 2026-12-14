@@ -84,6 +84,8 @@ pub(crate) struct Element {
     /// Has a background, border or shadow: its edges are seen.
     pub(crate) panel: bool,
     pub(crate) visible: bool,
+    /// Visible, or scrolled out of sight inside a scroll container.
+    pub(crate) reachable: bool,
     /// Not `visibility: hidden` or transparent.
     pub(crate) painted: bool,
     /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
@@ -331,10 +333,19 @@ impl<'a> Model<'a> {
                 (a, b) => a.or(b),
             };
             let shown = clip.map_or(Some(rect), |c| rect.intersect(&c));
-            let visible = styles.clone_visibility() == Visibility::Visible
+            let hard = match (state.hard_clip, own_clip) {
+                (Some((c, _)), Some(o)) => Some(c.intersect(&o).unwrap_or_default()),
+                (c, o) => c.map(|(c, _)| c).or(o),
+            };
+            let drawn = styles.clone_visibility() == Visibility::Visible
                 && !transparent
                 && rect.width >= 1.0
-                && rect.height >= 1.0
+                && rect.height >= 1.0;
+            let reachable = drawn
+                && hard
+                    .map_or(Some(rect), |c| rect.intersect(&c))
+                    .is_some_and(|r| r.right() > 0.0 && r.bottom() > 0.0);
+            let visible = drawn
                 && shown.is_some_and(|r| {
                     r.right() > 0.0 && r.x < size.width as f32 && r.bottom() > 0.0
                 });
@@ -389,6 +400,7 @@ impl<'a> Model<'a> {
                 kind,
                 panel: has_panel(&styles),
                 visible,
+                reachable,
                 painted: styles.clone_visibility() == Visibility::Visible && !transparent,
                 layered,
                 in_table: state.in_table,

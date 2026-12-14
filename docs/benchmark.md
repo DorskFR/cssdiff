@@ -154,25 +154,43 @@ Same copy, every 4 px from 320 to 1440 (281 widths × 29 pages), one thread, CPU
 
 ### Contrast
 
-`bench/chrome-contrast.mjs` finds every element holding text that Chrome shows (not `display: none`, transparent, 1 px or smaller, off the page or clipped away), and composites its background from Chrome's computed colours with the same WCAG 2.2 formulas, per theme. Colours go through a canvas, so `oklch()`, `color-mix()` and system colours resolve as Chrome paints them. `bench/contrast-check.py` compares its failures with cssdiff's `contrast` findings.
+`bench/chrome-contrast.mjs` takes Chrome's own background colours for every text element Chrome shows, with DevTools' `CSS.getBackgroundColors` (the API behind its contrast picker): each element is scrolled into view, each of its text nodes is measured in an unstyled wrapper, then the element itself, and transitions are stopped before a theme is switched. `examples/contrast.rs` dumps cssdiff's ratio, threshold and certainty for the same elements. `bench/contrast-check.py` compares them element by element, failing or not.
 
 ```sh
 (cd bench && npm ci)
-python3 -I bench/budget.py bench/work/budget tests/fixtures/fonts
-node bench/chrome-contrast.mjs bench/work/budget "" 1440x900 light,dark,night:data-theme=night bench/work/chrome-contrast.json
-cargo run --release -- layout --json --rule contrast --state none --theme dark,night:data-theme=night -v 1440x900 bench/work/budget > bench/work/contrast.json
+node bench/chrome-contrast.mjs SITE BASE 1280x800 light,dark,NAME:ATTR=VALUE bench/work/chrome-contrast.json
+cargo run --release --example contrast -- SITE BASE 1280x800 light,dark,NAME:ATTR=VALUE [FONT_DIR] > bench/work/contrast.json
 python3 -I bench/contrast-check.py bench/work/chrome-contrast.json bench/work/contrast.json
 ```
 
-| Site | Theme | Chrome | cssdiff | Both |
-|---|---|---|---|---|
-| cctui documentation (29 pages) | light | 123 | 123 | 123 |
-| | dark | 0 | 0 | 0 |
-| generated (`bench/budget.py`, 30 pages) | light | 0 | 0 | 0 |
-| | dark (`prefers-color-scheme`) | 30 | 30 | 30 |
-| | night (`data-theme=night`) | 360 | 360 | 360 |
+Where both are definite (Chrome finds one flat background, cssdiff no image, gradient or positioned layer under the text), at 1280x800:
 
-The 123 on the documentation site are all `unverified`: text over gradients and pictures. The ratio formula is checked by unit tests against WCAG's own examples (`#777` on white is 4.48:1, `#767676` is 4.54:1).
+| Site | Themes | Elements | Same verdict | Ratio within 0.05 | Opposite verdict | Failing in both |
+|---|---|---|---|---|---|---|
+| cctui documentation (Starlight, 29 pages) | 2 | 6,722 | 6,722 | 6,722 | 0 | 1 |
+| Tsumikit design system (SvelteKit, 119 pages) | 4 | 171,104 | 171,095 | 170,854 | 9 | 2,256 |
+| coverage.py HTML report (18 pages) | 2 | 57,512 | 57,498 | 57,484 | 14 | 9,432 |
+| generated spec reports (15 pages) | 2 | 5,348 | 5,348 | 5,338 | 0 | 0 |
+| three slide decks | 2 | 48 | 48 | 48 | 0 | 0 |
+| generated (`bench/budget.py`, 30 pages) | 3 | 5,490 | 5,490 | 5,490 | 0 | 390 |
+
+The opposite verdicts, checked against Chrome's own `getComputedStyle()`:
+
+- coverage.py (14) and a Tsumikit attachment badge (2): Chrome's computed colours give cssdiff's ratio (`#eee` on `#351b1b` is 13.6:1, where Chrome's API says 1.16:1; `#939caa` on `#1f232c` is 5.6:1, where it says 1.92:1).
+- Tsumikit list items on one page (6: 4.27:1 in Chrome, 5.19:1 in cssdiff) and a field label (1) are not explained yet.
+
+Where only one side is definite:
+
+| | cctui | Tsumikit (per theme) | coverage.py | decks |
+|---|---|---|---|---|
+| cssdiff `unknown` (`unverified`), Chrome definite: text in a `position: fixed` or `absolute` box, whose backdrop cssdiff does not know | 123 | 16 | 0 | 1 |
+| Chrome cannot tell (an overlapping box), cssdiff definite | 31 | 284 | 19 | 0 |
+| Chrome's API ignores the image or `opacity` under the text, cssdiff measures it | 0 | 25 | 0 | 28 |
+| Both uncertain (text over an image) | 0 | 742 | 0 | 3 |
+
+Elements only one side lists: Tsumikit 56–62 cssdiff, 68 Chrome per theme; coverage.py 960 cssdiff (containers of links, none failing). cssdiff names the element whose style draws a run of text; when that is a container of Chrome's text node (a `<button>` holding a `<span>`), the pair is compared as one and counted with the same verdicts above.
+
+The ratio formula is checked by unit tests against WCAG's own examples (`#777` on white is 4.48:1, `#767676` is 4.54:1).
 
 ### Speed
 
@@ -186,7 +204,7 @@ The cctui documentation copy (29 pages × 3 viewports, fonts from `--font-dir`),
 | 0.8.0, `--theme dark --stress text-spacing,text-200` | 0.43 s | 2.24 s | 522 |
 | 0.8.0, `--device mobile` with the same (2 viewports) | 0.30 s | 1.45 s | 348 |
 
-`bench/budget.sh` runs every condition on the generated site and fails over 10 s; CI runs it on every push.
+`bench/budget.sh` runs every command and condition on the generated site (`layout` with themes, states, text and content stresses, `a11y`, `a11y --tree`, `cssdiff --a11y`) and fails when one takes over 3 s; CI runs it on every push.
 
 ### Accessible names
 
@@ -239,3 +257,24 @@ The same documentation copy, median of 5 runs:
 | `layout --stress long,pseudo,numbers,no-media,none,one,many` (870 layouts) | 0.88 s | 5.19 s |
 | `a11y --tree` | 0.07 s | 0.38 s |
 | `cssdiff --a11y` (both versions, 249 properties) | 0.38 s | 2.66 s |
+
+### Speed in 0.11.0
+
+The same documentation copy (29 pages, the three default viewports, Noto Sans from `--font-dir`), median of 7 runs, 10 threads, both versions built locally with glibc:
+
+| | 0.10.0 | 0.11.0 |
+|---|---|---|
+| `layout`, defaults | 0.20 s | 0.42 s |
+| `layout --theme dark,paper:data-theme=light --state hover,focus,active` | 0.35 s | 1.45 s |
+| `layout --stress long,pseudo,numbers,no-media,none,one,many` | 0.88 s | 1.33 s |
+| `layout --widths 320..1440:8` (141 widths) | 8.7 s | 20.1 s |
+| `a11y` | 0.08 s | 0.09 s |
+| `a11y --tree` | 0.08 s | 0.08 s |
+| `cssdiff --a11y` | 0.38 s | 0.42 s |
+
+Where the time goes:
+
+- `focus-visible` focuses each control alone, one style pass per control (about 0.3 ms each, 1,524 controls here) instead of one layout for the whole page; with `--state focus` and a theme, again per theme. That is most of the difference.
+- Layout is no longer incremental: Blitz's incremental relayout kept lines from the previous viewport (0.1 to 0.3 s here).
+
+The published Linux binaries are built against musl, whose allocator makes them several times slower than these numbers on many threads.

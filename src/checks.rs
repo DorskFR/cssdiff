@@ -8,7 +8,8 @@ use style::values::computed::Image;
 use crate::geometry::Model;
 use crate::layout::{Hit, Options, Rule, Severity};
 use crate::lines::Block;
-use crate::page::{Page, Size};
+use crate::page::{Page, Size, Styles};
+use style::servo_arc::Arc as ServoArc;
 
 fn value(styles: &ComputedValues, id: LonghandId) -> String {
     styles.computed_value_to_string(PropertyDeclarationId::Longhand(id))
@@ -206,14 +207,17 @@ fn element_of(page: &Page, model: &Model, mut id: NodeId) -> Option<usize> {
 
 /// One finding per element whose text fails 1.4.3, keyed `(path, subject)`.
 pub(crate) fn contrast(page: &Page, model: &Model, blocks: &[&Block], dark: bool) -> Vec<Hit> {
-    let canvas = if dark && root_is_dark(page) {
-        Pixel {
-            rgb: [0x12 as f32 / 255.0; 3],
-            unknown: 0.0,
-        }
-    } else {
-        Pixel::WHITE
-    };
+    contrast_of(page, &text_elements(page, model, blocks), dark)
+}
+
+/// A visible, enabled element that draws some of the text of `blocks`.
+pub(crate) struct Text {
+    node: NodeId,
+    key: String,
+    label: String,
+}
+
+pub(crate) fn text_elements(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<Text> {
     let mut done: HashSet<usize> = HashSet::new();
     let mut out = Vec::new();
     for block in blocks {
@@ -222,6 +226,13 @@ pub(crate) fn contrast(page: &Page, model: &Model, blocks: &[&Block], dark: bool
         }
         for line in &block.lines {
             for &(brush, _) in &line.pieces {
+                let blank = page.doc.get_node(brush).is_some_and(|n| {
+                    let text = n.text_content();
+                    !text.is_empty() && text.trim().is_empty()
+                });
+                if blank {
+                    continue;
+                }
                 let Some(i) = element_of(page, model, brush) else {
                     continue;
                 };
@@ -229,58 +240,126 @@ pub(crate) fn contrast(page: &Page, model: &Model, blocks: &[&Block], dark: bool
                     continue;
                 }
                 let e = &model.elements[i];
-                if !e.visible || disabled(page, e.node) {
-                    continue;
+                if e.reachable && !disabled(page, e.node) {
+                    out.push(Text {
+                        node: e.node,
+                        key: e.key.clone(),
+                        label: e.label.clone(),
+                    });
                 }
-                let Some(styles) = page.doc.get_node(e.node).and_then(|n| n.primary_styles())
-                else {
-                    continue;
-                };
-                let text = rgba(styles.clone_color());
-                if text[3] == 0.0 {
-                    continue;
-                }
-                let size = styles.clone_font_size().computed_size().px();
-                let bold = styles.clone_font_weight().value() >= 700.0;
-                let large = size >= 24.0 || (bold && size >= 18.66);
-                let needed = if large { 3.0 } else { 4.5 };
-                let (under, over) = paint(&layers(page, e.node), canvas, text);
-                let ratio = contrast_ratio(over.known(), under.known());
-                let unknown = under.unknown.max(over.unknown) > 0.01;
-                if ratio + 0.005 >= needed && !unknown {
-                    continue;
-                }
-                let shadow = !styles.clone_text_shadow().0.is_empty();
-                let severity = if unknown || shadow {
-                    Severity::Unverified
-                } else {
-                    Severity::Error
-                };
-                let subject = if unknown {
-                    format!(
-                        "{} text over an image or other content, needs {needed}:1",
-                        hex(over.known())
-                    )
-                } else {
-                    format!(
-                        "{:.2}:1, needs {needed}:1 ({} on {})",
-                        ratio,
-                        hex(over.known()),
-                        hex(under.known())
-                    )
-                };
-                out.push(hit(
-                    Rule::Contrast,
-                    severity,
-                    &e.key,
-                    &e.label,
-                    subject,
-                    None,
-                ));
             }
         }
     }
     out
+}
+
+struct Measure {
+    ratio: f32,
+    needed: f32,
+    unknown: bool,
+    shadow: bool,
+    over: Pixel,
+    under: Pixel,
+}
+
+fn canvas(page: &Page, dark: bool) -> Pixel {
+    if dark && root_is_dark(page) {
+        Pixel {
+            rgb: [0x12 as f32 / 255.0; 3],
+            unknown: 0.0,
+        }
+    } else {
+        Pixel::WHITE
+    }
+}
+
+fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
+    let styles = page.doc.get_node(node)?.primary_styles()?;
+    let text = rgba(styles.clone_color());
+    if text[3] == 0.0 {
+        return None;
+    }
+    let (under, over) = paint(&layers(page, node), canvas, text);
+    Some(Measure {
+        ratio: contrast_ratio(over.known(), under.known()),
+        needed: needed(&styles),
+        unknown: under.unknown.max(over.unknown) > 0.01,
+        shadow: !styles.clone_text_shadow().0.is_empty(),
+        over,
+        under,
+    })
+}
+
+/// WCAG 1.4.3: 3:1 for large text, 4.5:1 otherwise.
+fn needed(styles: &ComputedValues) -> f32 {
+    let size = styles.clone_font_size().computed_size().px();
+    let bold = styles.clone_font_weight().value() >= 700.0;
+    if size >= 24.0 || (bold && size >= 18.66) {
+        3.0
+    } else {
+        4.5
+    }
+}
+
+fn contrast_hit(e: &Text, m: &Measure) -> Option<Hit> {
+    let needed = m.needed;
+    if m.ratio + 0.005 >= needed && !m.unknown {
+        return None;
+    }
+    let severity = if m.unknown || m.shadow {
+        Severity::Unverified
+    } else {
+        Severity::Error
+    };
+    let subject = if m.unknown {
+        format!(
+            "{} text over an image or other content, needs {needed}:1",
+            hex(m.over.known())
+        )
+    } else {
+        format!(
+            "{:.2}:1, needs {needed}:1 ({} on {})",
+            m.ratio,
+            hex(m.over.known()),
+            hex(m.under.known())
+        )
+    };
+    Some(hit(
+        Rule::Contrast,
+        severity,
+        &e.key,
+        &e.label,
+        subject,
+        None,
+    ))
+}
+
+/// Every visible text element's contrast at the resolved `size`, for
+/// benchmarks: `(path, ratio, needed, unknown)`.
+pub fn contrast_ratios(page: &Page, size: Size, dark: bool) -> Vec<(String, f32, f32, bool)> {
+    let blocks = crate::lines::blocks(page);
+    let all: Vec<&Block> = blocks.iter().filter(|b| !b.has_no_font()).collect();
+    let model = Model::new(page, size, &all);
+    let canvas = canvas(page, dark);
+    text_elements(page, &model, &all)
+        .into_iter()
+        .filter_map(|e| {
+            let m = measure(page, e.node, canvas)?;
+            Some((e.key, m.ratio, m.needed, m.unknown))
+        })
+        .collect()
+}
+
+pub(crate) fn contrast_of<'a>(
+    page: &Page,
+    elements: impl IntoIterator<Item = &'a Text>,
+    dark: bool,
+) -> Vec<Hit> {
+    let canvas = canvas(page, dark);
+    elements
+        .into_iter()
+        .filter_map(|e| contrast_hit(e, &measure(page, e.node, canvas)?))
+        .collect()
 }
 
 /// Chrome paints the canvas dark only when the page opts in with `color-scheme`.
@@ -745,33 +824,63 @@ const PAINTED: [LonghandId; 17] = [
     LonghandId::Transform,
 ];
 
-fn painted(page: &Page, element: NodeId) -> Vec<(usize, String)> {
+fn painted(styles: &ComputedValues) -> Vec<String> {
+    PAINTED.iter().map(|p| value(styles, *p)).collect()
+}
+
+fn same(a: &Option<ServoArc<ComputedValues>>, b: &Option<ServoArc<ComputedValues>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The style structs holding every `PAINTED` property are equal.
+fn looks_same(a: &ComputedValues, b: &ComputedValues) -> bool {
+    fn eq<T: PartialEq>(a: &T, b: &T) -> bool {
+        std::ptr::eq(a, b) || a == b
+    }
+    eq(a.get_outline(), b.get_outline())
+        && eq(a.get_background(), b.get_background())
+        && eq(a.get_border(), b.get_border())
+        && eq(a.get_effects(), b.get_effects())
+        && eq(a.get_inherited_text(), b.get_inherited_text())
+        && eq(a.get_text(), b.get_text())
+        && eq(a.get_box(), b.get_box())
+}
+
+/// The painted properties of one element (or its `::before`/`::after`) that differ.
+fn repainted(before: &Styles, after: &Styles) -> Vec<&'static str> {
     let mut out = Vec::new();
-    let mut stack = vec![element];
-    while let Some(id) = stack.pop() {
-        let Some(node) = page.doc.get_node(id) else {
-            continue;
-        };
-        if !node.is_element() {
+    for (slot, (b, a)) in before.iter().zip(after).enumerate() {
+        if same(b, a) {
             continue;
         }
-        if let Some(styles) = page.computed(id) {
-            for (i, p) in PAINTED.iter().enumerate() {
-                out.push((i, value(&styles, *p)));
+        match (b, a) {
+            (Some(b), Some(a)) => {
+                if looks_same(b, a) {
+                    continue;
+                }
+                let (b, a) = (painted(b), painted(a));
+                out.extend(
+                    PAINTED
+                        .iter()
+                        .zip(b.iter().zip(&a))
+                        .filter(|(_, (x, y))| x != y)
+                        .map(|(p, _)| p.name()),
+                );
             }
+            _ => out.push(["display", "::before", "::after"][slot]),
         }
-        stack.extend(node.before());
-        stack.extend(node.after());
-        stack.extend(node.children.iter().copied());
     }
     out
 }
 
-pub(crate) struct Unfocused {
+pub(crate) struct Focusable {
     node: NodeId,
     key: String,
     label: String,
-    painted: Vec<(usize, String)>,
     fill: Pixel,
 }
 
@@ -779,97 +888,184 @@ fn fill(page: &Page, node: NodeId) -> Pixel {
     paint(&layers(page, node), Pixel::WHITE, [0.0; 4]).0
 }
 
-pub(crate) fn unfocused(page: &Page, model: &Model) -> Vec<Unfocused> {
+pub(crate) fn focusables(page: &Page, model: &Model) -> Vec<Focusable> {
     model
         .elements
         .iter()
-        .filter(|e| e.visible && !matches!(e.tag.as_str(), "html" | "body" | "iframe"))
+        .filter(|e| e.reachable && !matches!(e.tag.as_str(), "html" | "body" | "iframe"))
         .filter(|e| {
             page.doc.get_node(e.node).is_some_and(|n| {
                 crate::a11y::focusable(n) && !crate::a11y::aria_hidden(page, e.node)
             })
         })
-        .map(|e| Unfocused {
+        .map(|e| Focusable {
             node: e.node,
             key: e.key.clone(),
             label: e.label.clone(),
-            painted: painted(page, e.node),
             fill: fill(page, e.node),
         })
         .collect()
 }
 
-/// With `:focus` forced: an error when nothing painted changes (WCAG F78),
-/// a pass for an outline or a 3:1 background change, otherwise unverified.
-pub(crate) fn focus_visible(page: &Page, before: &[Unfocused]) -> Vec<Hit> {
-    let mut out = Vec::new();
-    for f in before {
-        let now = painted(page, f.node);
-        let push = |out: &mut Vec<Hit>, severity, subject: String| {
-            out.push(hit(
-                Rule::FocusVisible,
-                severity,
-                &f.key,
-                &f.label,
-                subject,
-                None,
-            ));
+#[derive(Default)]
+pub(crate) struct Focused {
+    pub visible: Vec<Hit>,
+    pub contrast: Vec<Hit>,
+}
+
+fn root_or_body(page: &Page, node: NodeId) -> bool {
+    page.doc
+        .get_node(node)
+        .and_then(|n| n.element_data())
+        .is_some_and(|d| matches!(&*d.name.local, "html" | "body"))
+}
+
+fn within_any(page: &Page, node: NodeId, ids: &HashSet<NodeId>) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if ids.contains(&id) {
+            return true;
+        }
+        current = page.doc.get_node(id).and_then(|n| n.parent);
+    }
+    false
+}
+
+/// Focuses each control alone, as Tab does: `:focus` on it, `:focus-within` on
+/// its ancestors. Restyles without layout, so a focus style that moves things
+/// is judged with the unfocused boxes. `contrast` rechecks the text whose
+/// colours or backgrounds changed (`Some(dark)`).
+pub(crate) fn focus_each(
+    page: &mut Page,
+    targets: &[Focusable],
+    text: &[Text],
+    visible: bool,
+    contrast: Option<bool>,
+) -> Focused {
+    page.focus_only(None);
+    let before = page.styles();
+    let reachable: std::collections::HashMap<NodeId, &Text> =
+        text.iter().map(|e| (e.node, e)).collect();
+    let mut out = Focused::default();
+    for t in targets {
+        page.focus_only(Some(t.node));
+        let mut changed: Vec<(NodeId, Vec<&'static str>)> = Vec::new();
+        for (id, old) in &before {
+            if page.unchanged(*id, old) {
+                continue;
+            }
+            let Some(new) = page.styles_of(*id) else {
+                continue;
+            };
+            let names = repainted(old, &new);
+            if !names.is_empty() {
+                changed.push((*id, names));
+            }
+        }
+        let shown: Vec<Hit> = if visible {
+            judge(page, t, &changed).into_iter().collect()
+        } else {
+            Vec::new()
         };
-        if now == f.painted {
-            push(&mut out, Severity::Error, "nothing changes on focus".into());
+        let measured: Vec<(NodeId, Measure)> = match contrast {
+            Some(dark) if !changed.is_empty() => {
+                let ids: HashSet<NodeId> = changed.iter().map(|c| c.0).collect();
+                let canvas = canvas(page, dark);
+                text.iter()
+                    .filter(|e| within_any(page, e.node, &ids))
+                    .filter_map(|e| Some((e.node, measure(page, e.node, canvas)?)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        out.visible.extend(shown);
+        out.contrast.extend(
+            measured
+                .iter()
+                .filter_map(|(node, m)| contrast_hit(reachable.get(node)?, m)),
+        );
+    }
+    page.focus_only(None);
+    out
+}
+
+/// An error when nothing painted changes (WCAG F78); a pass for an outline
+/// (on the control or an element repainted with it) or a 3:1 background
+/// change; otherwise unverified.
+fn judge(page: &Page, t: &Focusable, changed: &[(NodeId, Vec<&'static str>)]) -> Option<Hit> {
+    let mut shown: Vec<&(NodeId, Vec<&'static str>)> = changed
+        .iter()
+        .filter(|(id, _)| !root_or_body(page, *id))
+        .collect();
+    let verdict = |severity, subject| {
+        Some(hit(
+            Rule::FocusVisible,
+            severity,
+            &t.key,
+            &t.label,
+            subject,
+            None,
+        ))
+    };
+    if shown.is_empty() {
+        return verdict(Severity::Error, "nothing changes on focus".into());
+    }
+    shown.sort_by_key(|(id, _)| *id != t.node);
+    let names = page.names();
+    let mut weak = None;
+    for (id, props) in &shown {
+        if !props.iter().any(|p| p.starts_with("outline")) {
             continue;
         }
-        let Some(styles) = page.computed(f.node) else {
+        let Some(styles) = page.computed(*id) else {
             continue;
         };
         let outline = value(&styles, LonghandId::OutlineStyle);
         let width = styles.get_outline().outline_width.0.to_f32_px();
         if outline == "auto" {
+            return None;
+        }
+        if outline == "none" || width < 1.0 {
             continue;
         }
-        if outline != "none" && width >= 1.0 {
-            let parent = page.doc.get_node(f.node).and_then(|n| n.parent);
-            let around = parent.map_or(Pixel::WHITE, |p| fill(page, p));
-            if around.unknown > 0.01 {
-                continue;
-            }
-            let color = rgba(styles.resolve_color(&styles.get_outline().outline_color));
-            let drawn = around.under(color);
-            let ratio = contrast_ratio(drawn.known(), around.known());
-            if ratio + 0.005 < 3.0 {
-                push(
-                    &mut out,
-                    Severity::Warning,
-                    format!(
-                        "focus outline {:.2}:1 against its background, needs 3:1 ({} on {})",
-                        ratio,
-                        hex(drawn.known()),
-                        hex(around.known())
-                    ),
-                );
-            }
-            continue;
+        let parent = page.doc.get_node(*id).and_then(|n| n.parent);
+        let around = parent.map_or(Pixel::WHITE, |p| fill(page, p));
+        if around.unknown > 0.01 {
+            return None;
         }
-        let filled = fill(page, f.node);
-        if filled.unknown <= 0.01
-            && f.fill.unknown <= 0.01
-            && contrast_ratio(filled.known(), f.fill.known()) >= 3.0
-        {
-            continue;
+        let color = rgba(styles.resolve_color(&styles.get_outline().outline_color));
+        let drawn = around.under(color);
+        let ratio = contrast_ratio(drawn.known(), around.known());
+        if ratio + 0.005 >= 3.0 {
+            return None;
         }
-        let mut changed: Vec<&str> = now
-            .iter()
-            .zip(&f.painted)
-            .filter(|(a, b)| a != b)
-            .map(|((i, _), _)| PAINTED[*i].name())
-            .collect();
-        changed.sort_unstable();
-        changed.dedup();
-        push(
-            &mut out,
-            Severity::Unverified,
-            format!("focus changes {}: check it is visible", changed.join(", ")),
-        );
+        let on = if *id == t.node {
+            String::new()
+        } else {
+            format!(" on {}", names.get(id).map_or("its container", |n| &n.1))
+        };
+        weak.get_or_insert(format!(
+            "focus outline{on} {:.2}:1 against its background, needs 3:1 ({} on {})",
+            ratio,
+            hex(drawn.known()),
+            hex(around.known())
+        ));
     }
-    out
+    if let Some(subject) = weak {
+        return verdict(Severity::Warning, subject);
+    }
+    let filled = fill(page, t.node);
+    if filled.unknown <= 0.01
+        && t.fill.unknown <= 0.01
+        && contrast_ratio(filled.known(), t.fill.known()) >= 3.0
+    {
+        return None;
+    }
+    let mut props: Vec<&str> = shown.iter().flat_map(|(_, p)| p.iter().copied()).collect();
+    props.sort_unstable();
+    props.dedup();
+    verdict(
+        Severity::Unverified,
+        format!("focus changes {}: check it is visible", props.join(", ")),
+    )
 }

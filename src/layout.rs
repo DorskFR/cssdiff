@@ -617,11 +617,11 @@ pub fn check_page(
         .collect();
     let contrast = options.on(Rule::Contrast);
     let hover_only = options.on(Rule::HoverOnly) && css.contains(":hover");
-    let hover = hover_only
-        || (css.contains(":hover") && contrast && options.states.contains(&State::Hover));
-    let focus = hover_only
-        || options.on(Rule::FocusVisible)
-        || (css.contains(":focus") && contrast && options.states.contains(&State::Focus));
+    let hover_contrast =
+        css.contains(":hover") && contrast && options.states.contains(&State::Hover);
+    let hover = hover_only || hover_contrast;
+    let focus_contrast =
+        css.contains(":focus") && contrast && options.states.contains(&State::Focus);
     let active = css.contains(":active") && contrast && options.states.contains(&State::Active);
 
     let mut unemulated: Option<HashMap<NodeId, &'static str>> = None;
@@ -704,8 +704,14 @@ pub fn check_page(
         } else {
             Vec::new()
         };
-        let unfocused = if options.on(Rule::FocusVisible) {
-            checks::unfocused(&page, &model)
+        let states = contrast && !options.states.is_empty();
+        let text = if states {
+            checks::text_elements(&page, &model, &text)
+        } else {
+            Vec::new()
+        };
+        let targets = if options.on(Rule::FocusVisible) || focus_contrast {
+            checks::focusables(&page, &model)
         } else {
             Vec::new()
         };
@@ -719,27 +725,79 @@ pub fn check_page(
         labels.extend(page.names().values().cloned());
         losses.push(loss.clone());
 
-        let pass =
-            |page: &Page, check: bool, name: &str, hits: &mut Vec<(usize, Option<String>, Hit)>| {
-                let blocks = lines::blocks(page);
-                let all: Vec<&Block> = blocks
-                    .iter()
-                    .filter(|b| checked.contains(&b.node))
-                    .collect();
-                let model = geometry::Model::new(page, size, &all);
-                if check {
-                    for h in checks::contrast(page, &model, &all, false) {
-                        if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
-                            hits.push((index, Some(name.to_string()), h));
-                        }
+        let pass = |page: &Page,
+                    check: bool,
+                    dark: bool,
+                    seen: &BTreeSet<(String, String)>,
+                    name: &str,
+                    hits: &mut Vec<(usize, Option<String>, Hit)>| {
+            let blocks = lines::blocks(page);
+            let all: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| checked.contains(&b.node))
+                .collect();
+            let model = geometry::Model::new(page, size, &all);
+            if check {
+                for h in checks::contrast(page, &model, &all, dark) {
+                    if !seen.contains(&(h.key.clone(), h.subject.clone())) {
+                        hits.push((index, Some(name.to_string()), h));
                     }
                 }
-                model
-                    .elements
-                    .iter()
-                    .filter(|e| e.visible)
-                    .map(|e| e.key.clone())
-                    .collect::<HashSet<String>>()
+            }
+            model
+                .elements
+                .iter()
+                .filter(|e| e.visible)
+                .map(|e| e.key.clone())
+                .collect::<HashSet<String>>()
+        };
+        let states_under =
+            |page: &mut Page,
+             theme: Option<&Theme>,
+             seen: &BTreeSet<(String, String)>,
+             layouts: &mut usize,
+             hits: &mut Vec<(usize, Option<String>, Hit)>| {
+                let prefix = theme.map_or(String::new(), |t| format!("{} ", t.name()));
+                let dark = matches!(theme, Some(Theme::Dark));
+                let visible = theme.is_none() && options.on(Rule::FocusVisible);
+                let focused = if visible || focus_contrast {
+                    checks::focus_each(
+                        page,
+                        &targets,
+                        &text,
+                        visible,
+                        focus_contrast.then_some(dark),
+                    )
+                } else {
+                    checks::Focused::default()
+                };
+                hits.extend(focused.visible.into_iter().map(|h| (index, None, h)));
+                for h in focused.contrast {
+                    if !seen.contains(&(h.key.clone(), h.subject.clone())) {
+                        hits.push((index, Some(format!("{prefix}:focus")), h));
+                    }
+                }
+                for state in [State::Hover, State::Active] {
+                    let wanted = match state {
+                        State::Hover => hover_contrast,
+                        _ => active,
+                    };
+                    if theme.is_none() || !wanted {
+                        continue;
+                    }
+                    page.set_flags(state.flags(), true);
+                    page.restyle();
+                    *layouts += 1;
+                    pass(
+                        page,
+                        true,
+                        dark,
+                        seen,
+                        &format!("{prefix}{}", state.name()),
+                        hits,
+                    );
+                    page.set_flags(state.flags(), false);
+                }
             };
         let mut hover_only: Vec<Hit> = Vec::new();
         if hover {
@@ -748,7 +806,9 @@ pub fn check_page(
             layouts += 1;
             let shown = pass(
                 &page,
-                contrast && options.states.contains(&State::Hover),
+                hover_contrast,
+                false,
+                &contrast_base,
                 ":hover",
                 &mut hits,
             );
@@ -757,21 +817,14 @@ pub fn check_page(
             }
             page.set_flags(State::Hover.flags(), false);
         }
-        if focus {
+        if !targets.is_empty() {
+            states_under(&mut page, None, &contrast_base, &mut layouts, &mut hits);
+        }
+        if !hover_only.is_empty() {
             page.set_flags(State::Focus.flags(), true);
             page.restyle();
             layouts += 1;
-            let focused = pass(
-                &page,
-                contrast && options.states.contains(&State::Focus),
-                ":focus",
-                &mut hits,
-            );
-            hits.extend(
-                checks::focus_visible(&page, &unfocused)
-                    .into_iter()
-                    .map(|h| (index, None, h)),
-            );
+            let focused = pass(&page, false, false, &contrast_base, ":focus", &mut hits);
             for h in hover_only.drain(..) {
                 if !focused.contains(&h.key) {
                     hits.push((index, None, h));
@@ -783,7 +836,7 @@ pub fn check_page(
             page.set_flags(State::Active.flags(), true);
             page.restyle();
             layouts += 1;
-            pass(&page, true, ":active", &mut hits);
+            pass(&page, true, false, &contrast_base, ":active", &mut hits);
             page.set_flags(State::Active.flags(), false);
         }
         for theme in &themes {
@@ -797,10 +850,16 @@ pub fn check_page(
                     .filter(|b| checked.contains(&b.node))
                     .collect();
                 let model = geometry::Model::new(&page, size, &all);
+                let mut seen = contrast_base.clone();
                 for h in checks::contrast(&page, &model, &all, matches!(theme, Theme::Dark)) {
+                    seen.insert((h.key.clone(), h.subject.clone()));
                     if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
                         hits.push((index, Some(theme.name().to_string()), h));
                     }
+                }
+                drop(model);
+                if states {
+                    states_under(&mut page, Some(theme), &seen, &mut layouts, &mut hits);
                 }
             }
             revert_theme(&mut page, theme, previous);
