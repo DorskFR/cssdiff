@@ -1187,8 +1187,12 @@ pub fn check_page(
 }
 
 fn container_hits(page: &Page) -> Vec<Hit> {
+    let issues = page.container_issues();
+    if issues.is_empty() {
+        return Vec::new();
+    }
     let names = page.names();
-    page.container_issues()
+    issues
         .iter()
         .filter_map(|issue| {
             let (key, label) = names.get(&issue.node)?;

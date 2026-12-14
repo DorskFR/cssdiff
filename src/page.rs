@@ -248,12 +248,17 @@ fn charset_in_content(content: &str) -> Option<&str> {
     }
 }
 
-/// Chrome's user-agent rules where Blitz's differ, parsed for each document:
+/// Chrome's user-agent rules where Blitz's differ, parsed once per thread:
 /// documents styled at once that share their user-agent sheets share Stylo's
 /// cached cascade data for them, and come out styled wrong.
 fn chrome_ua() -> UserAgentStylesheet {
-    crate::property::prefs();
-    UserAgentStylesheet::parse(include_str!("chrome.css"))
+    thread_local! {
+        static SHEET: UserAgentStylesheet = {
+            crate::property::prefs();
+            UserAgentStylesheet::parse(include_str!("chrome.css"))
+        };
+    }
+    SHEET.with(UserAgentStylesheet::clone)
 }
 
 pub struct Page {
@@ -786,7 +791,15 @@ impl Page {
     /// viewport, so restyling clears it.
     pub fn names(&self) -> &HashMap<NodeId, (String, String)> {
         self.names.get_or_init(|| {
-            self.entries()
+            let mut entries = Vec::new();
+            walk(
+                &self.doc,
+                self.doc.root_node(),
+                ["", "", ""],
+                false,
+                &mut entries,
+            );
+            entries
                 .into_iter()
                 .map(|e| (e.node, (e.key, e.label)))
                 .collect()
@@ -795,7 +808,13 @@ impl Page {
 
     pub fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
-        walk(&self.doc, self.doc.root_node(), ["", "", ""], &mut out);
+        walk(
+            &self.doc,
+            self.doc.root_node(),
+            ["", "", ""],
+            true,
+            &mut out,
+        );
         out
     }
 
@@ -840,10 +859,10 @@ fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
         .filter(|v: &&str| !v.is_empty())
 }
 
-fn classes(node: &Node) -> Vec<&str> {
+fn classes(node: &Node) -> impl Iterator<Item = &str> {
     attr(node, "class")
-        .map(|c| c.split_ascii_whitespace().collect())
-        .unwrap_or_default()
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
 }
 
 /// Tag, hash-free classes and role: what tells an element from its siblings.
@@ -861,21 +880,31 @@ fn signature(node: &Node, tag: &str, hashes: &crate::hashes::Hashes) -> String {
     out
 }
 
-/// `[key, label, anchor]` of `parent`.
-fn walk(doc: &BaseDocument, parent: &Node, [key, label, anchor]: [&str; 3], out: &mut Vec<Entry>) {
+/// `[key, label, anchor]` of `parent`; anchors are left empty unless `anchors`.
+fn walk(
+    doc: &BaseDocument,
+    parent: &Node,
+    [key, label, anchor]: [&str; 3],
+    anchors: bool,
+    out: &mut Vec<Entry>,
+) {
     let hashes = crate::hashes::Hashes::defaults();
-    let children: Vec<(&Node, &str, String)> = parent
+    let children: Vec<(&Node, &str)> = parent
         .children
         .iter()
         .filter_map(|&id| doc.get_node(id))
-        .filter_map(|child| {
-            let tag: &str = &child.element_data()?.name.local;
-            Some((child, tag, signature(child, tag, hashes)))
-        })
+        .filter_map(|child| Some((child, &*child.element_data()?.name.local)))
         .collect();
+    let signatures: Vec<String> = if anchors {
+        children
+            .iter()
+            .map(|&(child, tag)| signature(child, tag, hashes))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut seen: Vec<(&str, usize)> = Vec::new();
-    for (position, (child, tag, sig)) in children.iter().enumerate() {
-        let (child, tag) = (*child, *tag);
+    for (position, &(child, tag)) in children.iter().enumerate() {
         let index = match seen.iter_mut().find(|(t, _)| *t == tag) {
             Some((_, n)) => {
                 *n += 1;
@@ -904,7 +933,9 @@ fn walk(doc: &BaseDocument, parent: &Node, [key, label, anchor]: [&str; 3], out:
         } else {
             format!("{label} > {step}")
         };
-        let child_anchor = if let Some(id) = attr(child, "id") {
+        let child_anchor = if !anchors {
+            String::new()
+        } else if let Some(id) = attr(child, "id") {
             format!("{tag}#{id}")
         } else if let Some((name, value)) =
             TEST_IDS.iter().find_map(|n| attr(child, n).map(|v| (n, v)))
@@ -919,7 +950,7 @@ fn walk(doc: &BaseDocument, parent: &Node, [key, label, anchor]: [&str; 3], out:
             if let Some(role) = attr(child, "role") {
                 step.push_str(&format!("[role={role}]"));
             }
-            if children[..position].iter().any(|(_, _, s)| s == sig) {
+            if signatures[..position].contains(&signatures[position]) {
                 step.push_str(&format!(":nth-of-type({index})"));
             }
             if anchor.is_empty() {
@@ -928,24 +959,37 @@ fn walk(doc: &BaseDocument, parent: &Node, [key, label, anchor]: [&str; 3], out:
                 format!("{anchor} > {step}")
             }
         };
-
-        out.push(Entry {
-            key: child_key.clone(),
-            label: child_label.clone(),
-            anchor: child_anchor.clone(),
-            node: child.id,
-        });
-        for (pseudo, id) in [("::before", child.before()), ("::after", child.after())] {
-            if let Some(id) = id {
-                out.push(Entry {
+        let pseudos =
+            [("::before", child.before()), ("::after", child.after())].map(|(pseudo, id)| {
+                id.map(|node| Entry {
                     key: format!("{child_key}{pseudo}"),
                     label: format!("{child_label}{pseudo}"),
-                    anchor: format!("{child_anchor}{pseudo}"),
-                    node: id,
-                });
-            }
-        }
-        walk(doc, child, [&child_key, &child_label, &child_anchor], out);
+                    anchor: if anchors {
+                        format!("{child_anchor}{pseudo}")
+                    } else {
+                        String::new()
+                    },
+                    node,
+                })
+            });
+        let at = out.len();
+        out.push(Entry {
+            key: child_key,
+            label: child_label,
+            anchor: child_anchor,
+            node: child.id,
+        });
+        out.extend(pseudos.into_iter().flatten());
+        let entry = &mut out[at];
+        let names = [
+            std::mem::take(&mut entry.key),
+            std::mem::take(&mut entry.label),
+            std::mem::take(&mut entry.anchor),
+        ];
+        walk(doc, child, [&names[0], &names[1], &names[2]], anchors, out);
+        let [key, label, anchor] = names;
+        let entry = &mut out[at];
+        (entry.key, entry.label, entry.anchor) = (key, label, anchor);
     }
 }
 

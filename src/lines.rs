@@ -160,6 +160,8 @@ fn block(
     );
 
     let contents = contents_text(doc, node, layout);
+    let mut parts = Vec::new();
+    let mut chain = Vec::new();
     let mut missing_glyphs = false;
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
@@ -178,8 +180,14 @@ fn block(
                     let range = run.run().text_range();
                     let text = layout.text.get(range.clone()).unwrap_or("");
                     let (start, end) = (run.offset(), run.offset() + run.advance());
-                    let parts =
-                        split_run(layout, range, (start, end), run.style().brush.id, &contents);
+                    split_run(
+                        layout,
+                        range,
+                        (start, end),
+                        run.style().brush.id,
+                        &contents,
+                        &mut parts,
+                    );
                     if !text.trim().is_empty() {
                         let font = run.run().font_metrics();
                         for &(brush, (a, b)) in &parts {
@@ -199,7 +207,8 @@ fn block(
                         bottom = bottom.max(run.baseline() + font.descent);
                     }
                     for &(brush, _) in &parts {
-                        for owner in ancestors(doc, brush, node.id) {
+                        ancestors(doc, brush, node.id, &mut chain);
+                        for &owner in chain.iter().rev() {
                             if !owners.contains(&owner) {
                                 owners.push(owner);
                             }
@@ -268,7 +277,13 @@ fn split_run(
     (start, end): (f32, f32),
     brush: NodeId,
     contents: &[(std::ops::Range<usize>, NodeId)],
-) -> Vec<(NodeId, (f32, f32))> {
+    out: &mut Vec<(NodeId, (f32, f32))>,
+) {
+    out.clear();
+    if contents.is_empty() {
+        out.push((brush, (start, end)));
+        return;
+    }
     let mut cuts = Vec::new();
     let mut at = range.start;
     for (r, owner) in contents {
@@ -283,7 +298,8 @@ fn split_run(
         at = e;
     }
     if cuts.is_empty() {
-        return vec![(brush, (start, end))];
+        out.push((brush, (start, end)));
+        return;
     }
     if at < range.end {
         cuts.push((at..range.end, brush));
@@ -297,16 +313,14 @@ fn split_run(
             x + c.advance()
         })
     };
-    cuts.into_iter()
-        .filter_map(|(r, owner)| {
-            let text = layout.text.get(r.clone())?;
-            let (last, _) = text.char_indices().last()?;
-            let a = edge(r.start, false).unwrap_or(start);
-            let b = edge(r.start + last, true).unwrap_or(end);
-            let (a, b) = (a.min(b).clamp(start, end), a.max(b).clamp(start, end));
-            (!text.trim().is_empty()).then_some((owner, (a, b)))
-        })
-        .collect()
+    out.extend(cuts.into_iter().filter_map(|(r, owner)| {
+        let text = layout.text.get(r.clone())?;
+        let (last, _) = text.char_indices().last()?;
+        let a = edge(r.start, false).unwrap_or(start);
+        let b = edge(r.start + last, true).unwrap_or(end);
+        let (a, b) = (a.min(b).clamp(start, end), a.max(b).clamp(start, end));
+        (!text.trim().is_empty()).then_some((owner, (a, b)))
+    }));
 }
 
 /// The layout text of each text node whose parent is `display: contents`,
@@ -317,34 +331,42 @@ fn contents_text(
     root: &Node,
     layout: &blitz_dom::node::TextLayout,
 ) -> Vec<(std::ops::Range<usize>, NodeId)> {
-    let mut out = Vec::new();
-    let mut stack: Vec<NodeId> = root.children.to_vec();
-    while let Some(id) = stack.pop() {
-        let Some(node) = doc.get_node(id) else {
-            continue;
-        };
-        if node.is_text_node() {
-            if let Some(parent) = node.parent.filter(|&p| p != root.id)
-                && doc
-                    .get_node(parent)
-                    .and_then(|p| p.display_style())
-                    .is_some_and(|d| d.is_contents())
-                && let Some(range) = layout.offset_map.layout_range(id)
-            {
-                out.push((range, parent));
+    fn visit(
+        doc: &BaseDocument,
+        root: NodeId,
+        layout: &blitz_dom::node::TextLayout,
+        children: &[NodeId],
+        out: &mut Vec<(std::ops::Range<usize>, NodeId)>,
+    ) {
+        for &id in children.iter().rev() {
+            let Some(node) = doc.get_node(id) else {
+                continue;
+            };
+            if node.is_text_node() {
+                if let Some(parent) = node.parent.filter(|&p| p != root)
+                    && doc
+                        .get_node(parent)
+                        .and_then(|p| p.display_style())
+                        .is_some_and(|d| d.is_contents())
+                    && let Some(range) = layout.offset_map.layout_range(id)
+                {
+                    out.push((range, parent));
+                }
+                continue;
             }
-            continue;
-        }
-        let Some(display) = node.display_style() else {
-            continue;
-        };
-        if display.is_contents()
-            || (display.outside() == DisplayOutside::Inline
-                && display.inside() == DisplayInside::Flow)
-        {
-            stack.extend(node.children.iter().copied());
+            let Some(display) = node.display_style() else {
+                continue;
+            };
+            if display.is_contents()
+                || (display.outside() == DisplayOutside::Inline
+                    && display.inside() == DisplayInside::Flow)
+            {
+                visit(doc, root, layout, &node.children, out);
+            }
         }
     }
+    let mut out = Vec::new();
+    visit(doc, root.id, layout, &root.children, &mut out);
     out.sort_by_key(|(r, _)| r.start);
     out
 }
@@ -352,10 +374,13 @@ fn contents_text(
 /// The text of `range`, without the characters standing in for inline boxes.
 fn without_boxes(layout: &blitz_dom::node::TextLayout, range: std::ops::Range<usize>) -> String {
     let text = layout.text.get(range.clone()).unwrap_or("");
-    text.char_indices()
-        .filter(|&(i, _)| !layout.is_inline_box_char(range.start + i))
-        .map(|(_, c)| c)
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    out.extend(
+        text.char_indices()
+            .filter(|&(i, _)| !layout.is_inline_box_char(range.start + i))
+            .map(|(_, c)| c),
+    );
+    out
 }
 
 fn name(
@@ -382,8 +407,9 @@ fn name(
     ))
 }
 
-fn ancestors(doc: &BaseDocument, id: NodeId, block: NodeId) -> Vec<NodeId> {
-    let mut out = Vec::new();
+/// The elements from `id` up to `block`, excluded, innermost first.
+fn ancestors(doc: &BaseDocument, id: NodeId, block: NodeId, out: &mut Vec<NodeId>) {
+    out.clear();
     let mut current = Some(id);
     while let Some(id) = current {
         if id == block {
@@ -397,8 +423,6 @@ fn ancestors(doc: &BaseDocument, id: NodeId, block: NodeId) -> Vec<NodeId> {
         }
         current = node.parent;
     }
-    out.reverse();
-    out
 }
 
 /// Width of the line's content up to its first break opportunity.
