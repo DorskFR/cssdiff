@@ -1,0 +1,22 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 8px; font: 16px/1.5 "Site"; color: #111; background: #fff; }
+:root { --text: #1a1d23; --pale: #b8b8b8; }
+p { margin: 0 0 12px; }
+.badge { display: inline-flex; align-items: center; padding: 0 8px; border-radius: 99px; background: color-mix(in srgb, currentColor 12%, #fff); }
+.solid { background: currentColor; }
+.ink { display: contents; color: var(--text); }
+.solid > .ink { color: color(from currentColor srgb-linear clamp(0, (0.179 - (0.2126 * r + 0.7152 * g + 0.0722 * b)) * 1000, 1) clamp(0, (0.179 - (0.2126 * r + 0.7152 * g + 0.0722 * b)) * 1000, 1) clamp(0, (0.179 - (0.2126 * r + 0.7152 * g + 0.0722 * b)) * 1000, 1)); }
+.pale { display: contents; color: var(--pale); }
+.boxless { display: contents; color: #fff; background: #000; }
+.relative { color: oklch(from var(--pale) l c h); }
+.darker { color: oklch(from var(--pale) calc(l * 0.3) c h); }
+</style></head><body>
+<p><span id="custom" class="badge" style="color: #c8c8c8"><span class="ink">Custom badge</span></span></p>
+<p><span id="solid" class="badge solid" style="color: #1f7a5c"><span class="ink">Solid badge</span></span></p>
+<p id="mixed">Ink and <span class="pale">pale words</span> in one line</p>
+<div id="flex" style="display: flex"><span class="pale">Pale flex item</span></div>
+<p id="painted">On white, <span class="boxless">no box to paint</span></p>
+<p id="relative" class="relative">Relative pale ink</p>
+<p id="darker" class="darker">Relative darker ink</p>
+</body></html>

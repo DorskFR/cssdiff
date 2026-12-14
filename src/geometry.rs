@@ -553,9 +553,9 @@ impl Hits<'_> {
         subject: String,
         margin: Option<f32>,
         sensitive: bool,
-    ) {
+    ) -> Option<&mut Hit> {
         if !self.options.rules.contains(&rule) {
-            return;
+            return None;
         }
         let severity = if sensitive && margin.is_some_and(|m| m > -self.options.tolerance) {
             Severity::Uncertain
@@ -571,6 +571,7 @@ impl Hits<'_> {
             margin,
             detail: Detail::default(),
         });
+        self.out.last_mut()
     }
 }
 
@@ -593,7 +594,7 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
         options,
         out: Vec::new(),
     };
-    overlap(model, &mut hits);
+    overlap(page, model, &mut hits);
     clipped(page, model, &mut hits);
     tap_targets(page, model, &mut hits);
     rows(model, &mut hits);
@@ -610,18 +611,25 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
 /// Something drawn: a line of text, a control, a picture or a panel.
 struct Shape<'m> {
     rect: Rect,
+    /// The part of `rect` drawn whichever break opportunities the line's
+    /// wrapping takes; `None` when that is unknown.
+    certain: Option<Rect>,
     key: &'m str,
     label: &'m str,
     order: usize,
 }
 
-fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
+fn shapes<'m>(page: &Page, model: &'m Model) -> Vec<Shape<'m>> {
     let mut out = Vec::new();
     for &(block, i) in &model.blocks {
         let e = model.element(i);
         if !e.visible || e.layered || e.in_table {
             continue;
         }
+        let anchor = block
+            .wrap
+            .filter(|w| w.moves_breaks())
+            .map(|w| (!w.hyphens).then(|| anchor(page, block.node)).flatten());
         for line in &block.lines {
             if line.ink.width < 0.5 {
                 continue;
@@ -633,8 +641,20 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
                 },
                 None => line.ink,
             };
+            let certain = match anchor {
+                None => Some(rect),
+                Some(None) => None,
+                Some(Some(at)) => rect.intersect(&Rect {
+                    x: (line.ink.x + at * line.ink.width - 0.5)
+                        .clamp(line.ink.x, line.ink.right() - 1.0),
+                    y: rect.y,
+                    width: 1.0,
+                    height: rect.height,
+                }),
+            };
             out.push(Shape {
                 rect,
+                certain,
                 key: &block.key,
                 label: &block.label,
                 order: i,
@@ -654,6 +674,7 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
         };
         out.push(Shape {
             rect,
+            certain: Some(rect),
             key: &e.key,
             label: &e.label,
             order: i,
@@ -662,8 +683,24 @@ fn shapes<'m>(model: &'m Model) -> Vec<Shape<'m>> {
     out
 }
 
-fn overlap(model: &Model, hits: &mut Hits) {
-    let mut shapes = shapes(model);
+/// Where along a line of `node` its ink is whichever breaks are taken: 0 at
+/// its start edge, 0.5 in its middle, 1 at its end edge.
+fn anchor(page: &Page, node: NodeId) -> Option<f32> {
+    let styles = page.doc.get_node(node)?.primary_styles()?;
+    let rtl = value(&styles, LonghandId::Direction) == "rtl";
+    let start = if rtl { 1.0 } else { 0.0 };
+    match value(&styles, LonghandId::TextAlign).as_str() {
+        "left" | "-webkit-left" => Some(0.0),
+        "right" | "-webkit-right" => Some(1.0),
+        "center" | "-webkit-center" => Some(0.5),
+        "start" | "justify" => Some(start),
+        "end" => Some(1.0 - start),
+        _ => None,
+    }
+}
+
+fn overlap(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut shapes = shapes(page, model);
     shapes.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for (i, a) in shapes.iter().enumerate() {
@@ -684,13 +721,21 @@ fn overlap(model: &Model, hits: &mut Hits) {
             if !seen.insert((later.key, first.key)) {
                 continue;
             }
-            hits.push(
+            let certain = a
+                .certain
+                .zip(b.certain)
+                .and_then(|(x, y)| x.intersect(&y))
+                .is_some_and(|r| r.width > 0.0 && r.height > 0.5);
+            if let Some(h) = hits.push(
                 Rule::Overlap,
                 (later.key, later.label),
                 format!("overlaps {}", first.label),
                 Some(-common.width.min(common.height)),
                 true,
-            );
+            ) && !certain
+            {
+                h.severity = Severity::Uncertain;
+            }
         }
     }
 }
@@ -709,26 +754,32 @@ fn clipped(page: &Page, model: &Model, hits: &mut Hits) {
         if c.rect.width <= 2.0 || c.rect.height <= 2.0 || intentional_cut(page, model, i, clipper) {
             continue;
         }
-        let cut = block
-            .lines
-            .iter()
-            .filter(|l| l.ink.width > 0.5)
-            .map(|l| {
-                (clip.x - l.ink.x)
-                    .max(l.ink.right() - clip.right())
-                    .max(clip.y - l.ink.y)
-                    .max(l.ink.bottom() - clip.bottom())
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
+        let (mut cut, mut certain) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let moved = block.wrap.is_some_and(|w| w.moves_breaks());
+        let hyphens = block.wrap.is_some_and(|w| w.hyphens);
+        for l in block.lines.iter().filter(|l| l.ink.width > 0.5) {
+            let across = (clip.x - l.ink.x).max(l.ink.right() - clip.right());
+            let down = (clip.y - l.ink.y).max(l.ink.bottom() - clip.bottom());
+            cut = cut.max(across).max(down);
+            if !hyphens {
+                certain = certain.max(down);
+                if !moved || l.slack < -0.5 {
+                    certain = certain.max(across);
+                }
+            }
+        }
         if cut > 0.5 {
             done.insert(&block.key);
-            hits.push(
+            if let Some(h) = hits.push(
                 Rule::Clipped,
                 (&block.key, &block.label),
                 format!("cut off by {}", c.label),
                 Some(-cut),
                 true,
-            );
+            ) && certain <= 0.5
+            {
+                h.severity = Severity::Uncertain;
+            }
         }
     }
 }
@@ -803,20 +854,18 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
                         (x - center.0).hypot(y - center.1) < size
                     }))
         });
-        if crowded {
-            hits.push(
+        if crowded
+            && let Some(last) = hits.push(
                 Rule::TapTarget,
                 (&t.key, &t.label),
                 format!("smaller than {size}px"),
                 Some(t.hit.width.min(t.hit.height) - size),
                 true,
-            );
-            if !small_for(t, WCAG_MINIMUM)
-                && let Some(last) = hits.out.last_mut()
-                && last.severity == Severity::Error
-            {
-                last.severity = Severity::Warning;
-            }
+            )
+            && !small_for(t, WCAG_MINIMUM)
+            && last.severity == Severity::Error
+        {
+            last.severity = Severity::Warning;
         }
     }
 }
@@ -1147,7 +1196,10 @@ fn line_length(page: &Page, model: &Model, hits: &mut Hits) {
             .map(|l| l.text.trim())
             .filter(|t| !t.is_empty())
             .collect();
-        if lines.len() < 3 || in_code(page, block.node) {
+        if lines.len() < 3
+            || in_code(page, block.node)
+            || block.wrap.is_some_and(|w| w.moves_breaks())
+        {
             continue;
         }
         let width = |t: &str| {

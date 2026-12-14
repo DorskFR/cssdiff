@@ -197,8 +197,12 @@ pub fn diff_page(
                 .enumerate()
                 .map(|(i, e)| (e.key.as_str(), i))
                 .collect();
-            let before_blocks = crate::lines::blocks(&before);
-            let after_blocks = crate::lines::blocks(&after);
+            let mut before_blocks = crate::lines::blocks(&before);
+            let mut after_blocks = crate::lines::blocks(&after);
+            for (page, blocks) in [(&before, &mut before_blocks), (&after, &mut after_blocks)] {
+                let marked = crate::layout::unemulated_nodes(page);
+                crate::layout::mark_blocks(page, blocks, &marked);
+            }
             let after_blocks: HashMap<&str, &Block> =
                 after_blocks.iter().map(|b| (b.key.as_str(), b)).collect();
             for b in &before_blocks {
@@ -215,9 +219,10 @@ pub fn diff_page(
                     .copied()
                     .unwrap_or(usize::MAX);
                 let (bt, at) = (normalize(&b.text), normalize(&a.text));
+                let greedy = b.wrap.is_some() || a.wrap.is_some();
                 let (property, before_value, after_value) = if bt != at {
                     ("text", bt, at)
-                } else if breaks(b) != breaks(a) {
+                } else if !greedy && breaks(b) != breaks(a) {
                     ("lines", describe(b), describe(a))
                 } else {
                     continue;

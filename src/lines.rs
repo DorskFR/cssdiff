@@ -4,6 +4,7 @@ use blitz_dom::node::TextBrush;
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use parley::{BreakReason, PositionedLayoutItem};
 use serde::Serialize;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::geometry::Rect;
 use crate::page::Page;
@@ -55,6 +56,53 @@ pub struct Block {
     /// Some characters have no glyph in the fonts loaded.
     #[serde(skip)]
     pub missing_glyphs: bool,
+    /// Wrapping the layout engine does not implement, which it lays out greedily.
+    #[serde(skip)]
+    pub wrap: Option<Wrap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapStyle {
+    Balance,
+    Pretty,
+}
+
+/// `text-wrap: balance | pretty`, `hyphens: auto` and `line-clamp` on a block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wrap {
+    pub style: Option<WrapStyle>,
+    pub hyphens: bool,
+    /// The lines `line-clamp` shows; 1 when its value is not a number.
+    pub clamp: Option<usize>,
+    /// Lines past the clamp were dropped.
+    pub clamped: bool,
+}
+
+impl Wrap {
+    pub fn is_set(&self) -> bool {
+        self.style.is_some() || self.hyphens || self.clamp.is_some()
+    }
+
+    /// Chrome breaks the lines elsewhere than greedily.
+    pub fn moves_breaks(&self) -> bool {
+        self.style.is_some() || self.hyphens
+    }
+
+    pub fn reason(&self) -> String {
+        let mut out = Vec::new();
+        match self.style {
+            Some(WrapStyle::Balance) => out.push("text-wrap: balance"),
+            Some(WrapStyle::Pretty) => out.push("text-wrap: pretty"),
+            None => {}
+        }
+        if self.hyphens {
+            out.push("hyphens: auto");
+        }
+        if self.clamp.is_some() {
+            out.push("line-clamp");
+        }
+        out.join(", ")
+    }
 }
 
 impl Block {
@@ -111,6 +159,7 @@ fn block(
         origin.1 + box_.border.top + box_.padding.top + layout.block_offset,
     );
 
+    let contents = contents_text(doc, node, layout);
     let mut missing_glyphs = false;
     let mut lines: Vec<Line> = Vec::new();
     let mut previous_full_advance = None;
@@ -126,27 +175,34 @@ fn block(
             match item {
                 PositionedLayoutItem::GlyphRun(run) => {
                     missing_glyphs |= run.glyphs().any(|g| g.id == 0);
-                    let text = layout.text.get(run.run().text_range()).unwrap_or("");
+                    let range = run.run().text_range();
+                    let text = layout.text.get(range.clone()).unwrap_or("");
+                    let (start, end) = (run.offset(), run.offset() + run.advance());
+                    let parts =
+                        split_run(layout, range, (start, end), run.style().brush.id, &contents);
                     if !text.trim().is_empty() {
                         let font = run.run().font_metrics();
-                        let (start, end) = (run.offset(), run.offset() + run.advance());
-                        pieces.push((
-                            run.style().brush.id,
-                            Rect {
-                                x: origin.0 + start,
-                                y: origin.1 + run.baseline() - font.ascent,
-                                width: end - start,
-                                height: font.ascent + font.descent,
-                            },
-                        ));
+                        for &(brush, (a, b)) in &parts {
+                            pieces.push((
+                                brush,
+                                Rect {
+                                    x: origin.0 + a,
+                                    y: origin.1 + run.baseline() - font.ascent,
+                                    width: b - a,
+                                    height: font.ascent + font.descent,
+                                },
+                            ));
+                        }
                         left = left.min(start);
                         right = right.max(end);
                         top = top.min(run.baseline() - font.ascent);
                         bottom = bottom.max(run.baseline() + font.descent);
                     }
-                    for owner in ancestors(doc, run.style().brush.id, node.id) {
-                        if !owners.contains(&owner) {
-                            owners.push(owner);
+                    for &(brush, _) in &parts {
+                        for owner in ancestors(doc, brush, node.id) {
+                            if !owners.contains(&owner) {
+                                owners.push(owner);
+                            }
                         }
                     }
                 }
@@ -199,7 +255,98 @@ fn block(
         text: without_boxes(layout, 0..layout.text.len()),
         lines,
         missing_glyphs,
+        wrap: None,
     })
+}
+
+/// The parts of a glyph run each node draws, from `start` to `end` along the
+/// line: the engine runs the text of a `display: contents` element into the
+/// text around it.
+fn split_run(
+    layout: &blitz_dom::node::TextLayout,
+    range: std::ops::Range<usize>,
+    (start, end): (f32, f32),
+    brush: NodeId,
+    contents: &[(std::ops::Range<usize>, NodeId)],
+) -> Vec<(NodeId, (f32, f32))> {
+    let mut cuts = Vec::new();
+    let mut at = range.start;
+    for (r, owner) in contents {
+        let (s, e) = (r.start.max(range.start), r.end.min(range.end));
+        if s >= e {
+            continue;
+        }
+        if s > at {
+            cuts.push((at..s, brush));
+        }
+        cuts.push((s..e, *owner));
+        at = e;
+    }
+    if cuts.is_empty() {
+        return vec![(brush, (start, end))];
+    }
+    if at < range.end {
+        cuts.push((at..range.end, brush));
+    }
+    let edge = |byte: usize, after: bool| {
+        let c = parley::Cluster::from_byte_index(&layout.layout, byte)?;
+        let x = c.visual_offset()?;
+        Some(if after == c.is_rtl() {
+            x
+        } else {
+            x + c.advance()
+        })
+    };
+    cuts.into_iter()
+        .filter_map(|(r, owner)| {
+            let text = layout.text.get(r.clone())?;
+            let (last, _) = text.char_indices().last()?;
+            let a = edge(r.start, false).unwrap_or(start);
+            let b = edge(r.start + last, true).unwrap_or(end);
+            let (a, b) = (a.min(b).clamp(start, end), a.max(b).clamp(start, end));
+            (!text.trim().is_empty()).then_some((owner, (a, b)))
+        })
+        .collect()
+}
+
+/// The layout text of each text node whose parent is `display: contents`,
+/// with that parent: the engine draws it with the style of the box around
+/// it, Chrome with its parent's.
+fn contents_text(
+    doc: &BaseDocument,
+    root: &Node,
+    layout: &blitz_dom::node::TextLayout,
+) -> Vec<(std::ops::Range<usize>, NodeId)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<NodeId> = root.children.to_vec();
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if node.is_text_node() {
+            if let Some(parent) = node.parent.filter(|&p| p != root.id)
+                && doc
+                    .get_node(parent)
+                    .and_then(|p| p.display_style())
+                    .is_some_and(|d| d.is_contents())
+                && let Some(range) = layout.offset_map.layout_range(id)
+            {
+                out.push((range, parent));
+            }
+            continue;
+        }
+        let Some(display) = node.display_style() else {
+            continue;
+        };
+        if display.is_contents()
+            || (display.outside() == DisplayOutside::Inline
+                && display.inside() == DisplayInside::Flow)
+        {
+            stack.extend(node.children.iter().copied());
+        }
+    }
+    out.sort_by_key(|(r, _)| r.start);
+    out
 }
 
 /// The text of `range`, without the characters standing in for inline boxes.

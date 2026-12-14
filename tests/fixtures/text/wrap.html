@@ -1,0 +1,33 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.woff2"); }
+body { margin: 0; font: 16px/1.5 "Site"; }
+p, h2 { margin: 0 0 16px; width: calc(20% + 40px); }
+h2 { font-size: 20px; font-weight: normal; }
+.pretty { text-wrap: pretty; }
+.balance { text-wrap: balance; }
+.anywhere { overflow-wrap: anywhere; }
+.hyphens { hyphens: auto; }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.cut { height: 48px; overflow: hidden; }
+.cut p { margin: 0; }
+.wide { width: 480px; }
+</style></head><body>
+<p id="g-over">Supercalifragilisticexpialidocious and more</p>
+<p id="p-over" class="pretty">Supercalifragilisticexpialidocious and more</p>
+<h2 id="b-over" class="balance">Antidisestablishmentarianism today</h2>
+<p id="p-mid" class="pretty anywhere">A Supercalifragilisticexpialidocious word</p>
+<h2 id="b-mid" class="balance anywhere">The antidisestablishmentarianism debate</h2>
+<p id="g-orphan">Fees apply to every trade you make</p>
+<p id="p-orphan" class="pretty">Fees apply to every trade you make</p>
+<h2 id="b-title" class="balance">Short title</h2>
+<p id="p-fine" class="pretty">Every account keeps its own history of changes</p>
+<h2 id="b-fine" class="balance">Export your transactions in one click</h2>
+<p id="p-url" class="pretty anywhere">See https://example.com/a/very/long/path/to/the/report for details</p>
+<h2 id="b-url" class="balance">Read https://example.com/very-long-path-name first</h2>
+<p id="g-url" class="anywhere">See https://example.com/a/very/long/path/to/the/report for details</p>
+<h2 id="g-url2">Read https://example.com/very-long-path-name first</h2>
+<p id="h-over" class="hyphens">Incomprehensibilities everywhere</p>
+<p id="clamp" class="clamp">Each line past the second is hidden behind the clamp, so the last word of this text is never shown</p>
+<div class="cut"><p id="b-cut" class="balance">A balanced paragraph taller than the box that clips it at the bottom</p></div>
+<div class="pretty"><p id="reset" style="text-wrap: wrap">Fees apply to every trade you make</p></div>
+</body></html>

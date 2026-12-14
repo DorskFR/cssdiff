@@ -138,6 +138,7 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
         };
         if node.is_element()
             && let Some(styles) = node.primary_styles()
+            && !styles.get_box().display.is_contents()
         {
             let background = styles.get_background();
             let images = &background.background_image.0;
@@ -295,7 +296,12 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
                 continue;
             };
             let e = &model.elements[i];
-            let reachable = if fontless {
+            let boxless = page
+                .doc
+                .get_node(e.node)
+                .and_then(|n| n.display_style())
+                .is_some_and(|d| d.is_contents());
+            let reachable = if fontless || boxless {
                 e.painted && holder.is_some_and(|h| h.reachable)
             } else {
                 e.reachable

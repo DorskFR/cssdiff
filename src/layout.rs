@@ -13,7 +13,7 @@ use crate::checks;
 use crate::config::Constraints;
 use crate::geometry::{self, View};
 use crate::lang;
-use crate::lines::{self, Block, Break};
+use crate::lines::{self, Block, Break, Wrap, WrapStyle};
 use crate::page::{Device, Page, Size, Source, State};
 
 #[derive(
@@ -702,11 +702,22 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// A block laid out with greedy line breaking, checked by every rule but
+/// those that depend on where its lines break.
+#[derive(Debug, Serialize)]
+pub struct Partial {
+    pub element: String,
+    pub path: String,
+    pub reason: String,
+    pub unchecked: Vec<Rule>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PageLayout {
     pub page: String,
     pub findings: Vec<Finding>,
     pub skipped: Vec<Skipped>,
+    pub partial: Vec<Partial>,
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coverage: Vec<Coverage>,
@@ -776,8 +787,9 @@ pub fn check_page(
         css.contains(":focus") && contrast && options.states.contains(&State::Focus);
     let active = css.contains(":active") && contrast && options.states.contains(&State::Active);
 
-    let mut unemulated: Option<HashMap<NodeId, &'static str>> = None;
+    let mut unemulated: Option<HashMap<NodeId, Declared>> = None;
     let mut skipped: BTreeMap<String, Skipped> = BTreeMap::new();
+    let mut partial: BTreeMap<String, Partial> = BTreeMap::new();
     let mut fontless: BTreeSet<String> = BTreeSet::new();
     let mut hits: Vec<(usize, Option<String>, Hit)> = Vec::new();
     let page_hits = if options.on(Rule::ZoomBlocked) {
@@ -797,7 +809,8 @@ pub fn check_page(
             hits.extend(container_hits(&page).into_iter().map(|h| (index, None, h)));
         }
         let unemulated = unemulated.get_or_insert_with(|| unemulated_nodes(&page));
-        let blocks = lines::blocks(&page);
+        let mut blocks = lines::blocks(&page);
+        let unchecked_blocks = mark_blocks(&page, &mut blocks, unemulated);
         let all: Vec<&Block> = blocks.iter().collect();
         let mut model = geometry::Model::new(&page, size, &all);
         let mut checked: HashSet<String> = HashSet::new();
@@ -807,7 +820,7 @@ pub fn check_page(
         for block in &blocks {
             if block.has_no_font() {
                 fontless.insert(font_family(&page, block.node));
-                if inherited(&page, block.node, unemulated).is_none() {
+                if !unchecked_blocks.contains_key(&block.key) {
                     painted.insert(block.key.clone());
                 }
                 continue;
@@ -816,13 +829,26 @@ pub fn check_page(
                 unseen.insert(block.key.clone());
                 continue;
             };
-            if let Some(reason) = inherited(&page, block.node, unemulated) {
+            if let Some(reason) = unchecked_blocks.get(&block.key) {
                 skipped.entry(block.key.clone()).or_insert(Skipped {
                     element: block.label.clone(),
                     path: block.key.clone(),
                     reason: reason.to_string(),
                 });
                 continue;
+            }
+            if let Some(wrap) = &block.wrap {
+                let entry = partial.entry(block.key.clone()).or_insert(Partial {
+                    element: block.label.clone(),
+                    path: block.key.clone(),
+                    reason: wrap.reason(),
+                    unchecked: Vec::new(),
+                });
+                for rule in unchecked(wrap) {
+                    if !entry.unchecked.contains(&rule) {
+                        entry.unchecked.push(rule);
+                    }
+                }
             }
             base.extend(block_hits(&page, block, &view, options));
             checked.insert(block.key.clone());
@@ -1072,7 +1098,8 @@ pub fn check_page(
             };
             page.restyle();
             layouts += 1;
-            let blocks = lines::blocks(&page);
+            let mut blocks = lines::blocks(&page);
+            mark_blocks(&page, &mut blocks, unemulated);
             let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
             let mut model = geometry::Model::new(&page, size, &all);
             let mut found = Vec::new();
@@ -1099,8 +1126,10 @@ pub fn check_page(
     for &stress in options.stress.iter().filter(|s| s.rewrites_content()) {
         let mut copy = Page::load_as(source, relative, fonts, options.device)?;
         stress.apply(&mut copy);
+        let mut marked = None;
         for (index, &size) in viewports.iter().enumerate() {
             copy.resolve_at(size);
+            let marked = marked.get_or_insert_with(|| unemulated_nodes(&copy));
             layouts += 1;
             if stress == Stress::Cjk
                 && lines::blocks(&copy)
@@ -1112,7 +1141,7 @@ pub fn check_page(
                         .into(),
                 );
             }
-            for h in lost_content(&copy, size, options) {
+            for h in lost_content(&copy, size, options, marked) {
                 if !losses[index].contains(&(h.rule, h.key.clone(), h.subject.clone())) {
                     hits.push((index, Some(stress.name().to_string()), h));
                 }
@@ -1152,6 +1181,7 @@ pub fn check_page(
         warnings,
         layouts,
     );
+    out.partial = partial.into_values().collect();
     out.coverage = tally.finish(&exempt);
     Ok(out)
 }
@@ -1322,6 +1352,7 @@ pub(crate) fn finish(
         page: name,
         findings,
         skipped,
+        partial: Vec::new(),
         warnings,
         coverage: Vec::new(),
         layouts,
@@ -1459,9 +1490,18 @@ fn revert_theme(page: &mut Page, theme: &Theme, previous: Option<String>) {
     }
 }
 
-fn lost_content(page: &Page, size: Size, options: &Options) -> Vec<Hit> {
-    let blocks = lines::blocks(page);
-    let all: Vec<&Block> = blocks.iter().filter(|b| !b.has_no_font()).collect();
+fn lost_content(
+    page: &Page,
+    size: Size,
+    options: &Options,
+    marked: &HashMap<NodeId, Declared>,
+) -> Vec<Hit> {
+    let mut blocks = lines::blocks(page);
+    let skipped = mark_blocks(page, &mut blocks, marked);
+    let all: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| !b.has_no_font() && !skipped.contains_key(&b.key))
+        .collect();
     let mut model = geometry::Model::new(page, size, &all);
     let mut found = Vec::new();
     for block in &all {
@@ -1702,6 +1742,9 @@ fn block_hits(page: &Page, block: &Block, view: &View, options: &Options) -> Vec
         for subject in unbound_punctuation(&block.text) {
             hit(Rule::FrSpace, subject, None);
         }
+    }
+    if let Some(wrap) = &block.wrap {
+        adjust(wrap, &mut out);
     }
     out
 }
@@ -2066,7 +2109,7 @@ fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
 /// Properties that change where lines break but that the layout engine does
 /// not implement. Stylo drops them when parsing, so they are found in the
 /// stylesheet sources.
-fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
+pub(crate) fn unemulated_nodes(page: &Page) -> HashMap<NodeId, Declared> {
     let mut out = marked_nodes(page);
     for (id, value) in field_sizing(page) {
         let Some(node) = page.doc.get_node(id) else {
@@ -2087,7 +2130,7 @@ fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
                 .element_data()
                 .is_some_and(|d| d.inline_layout_data.is_some())
             {
-                out.entry(node.id).or_insert(reason);
+                out.entry(node.id).or_default().skip.get_or_insert(reason);
                 break;
             }
             current = node.layout_parent.get().or(node.parent);
@@ -2134,57 +2177,184 @@ pub(crate) fn field_sizing(page: &Page) -> HashMap<NodeId, String> {
     out
 }
 
-fn marked_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
-    let mut out = HashMap::new();
-    for (css, inline) in page.css_sources() {
-        if let Some(node) = inline {
-            if let Some(reason) = declarations(&css).find_map(unsupported) {
-                out.insert(node, reason);
+/// What an element's own rules set of the properties `unemulated_nodes` looks
+/// for; `Some(None)` resets an inherited value.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Declared {
+    skip: Option<&'static str>,
+    style: Option<Option<WrapStyle>>,
+    hyphens: Option<bool>,
+    clamp: Option<Option<usize>>,
+}
+
+impl Declared {
+    fn set(&mut self, (property, value): (String, String)) {
+        let value = value.to_ascii_lowercase();
+        match property.as_str() {
+            "hyphens" | "-webkit-hyphens" | "-ms-hyphens" => {
+                self.hyphens = Some(value.contains("auto"));
             }
+            "text-wrap" | "text-wrap-style" => {
+                self.style = Some(if value.contains("balance") {
+                    Some(WrapStyle::Balance)
+                } else if value.contains("pretty") {
+                    Some(WrapStyle::Pretty)
+                } else {
+                    None
+                });
+            }
+            "line-clamp" | "-webkit-line-clamp" => {
+                let value = value.trim_end_matches("!important").trim();
+                self.clamp = Some((value != "none").then(|| {
+                    value
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(1)
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    fn sets_any(&self) -> bool {
+        self.style.is_some() || self.hyphens.is_some() || self.clamp.is_some()
+    }
+}
+
+fn marked_nodes(page: &Page) -> HashMap<NodeId, Declared> {
+    let mut out: HashMap<NodeId, Declared> = HashMap::new();
+    let mut inline = Vec::new();
+    for (css, node) in page.css_sources() {
+        if !["hyphens", "text-wrap", "line-clamp"]
+            .iter()
+            .any(|p| css.contains(p))
+        {
+            continue;
+        }
+        if let Some(node) = node {
+            inline.push((node, css));
             continue;
         }
         for (selector, body) in style_rules(&css) {
-            let Some(reason) = declarations(&body).find_map(unsupported) else {
+            let mut declared = Declared::default();
+            declarations(&body).for_each(|d| declared.set(d));
+            if !declared.sets_any() {
                 continue;
-            };
+            }
             if let Ok(nodes) = page.doc.query_selector_all(&selector) {
                 for node in nodes {
-                    out.entry(node).or_insert(reason);
+                    let own = out.entry(node).or_default();
+                    own.style = declared.style.or(own.style);
+                    own.hyphens = declared.hyphens.or(own.hyphens);
+                    own.clamp = declared.clamp.or(own.clamp);
                 }
             }
         }
     }
+    for (node, css) in inline {
+        let own = out.entry(node).or_default();
+        declarations(&css).for_each(|d| own.set(d));
+    }
     out
 }
 
-/// The properties found by `unemulated_nodes` inherit, or (`field-sizing`)
-/// change the lines of the text around the control.
-fn inherited(
+/// A block whose lines the layout engine gets wrong: `Err` with why when
+/// nothing can be checked on it, else the wrapping it lays out greedily, which
+/// `text-wrap`, `hyphens` and `line-clamp` inherit or apply to from ancestors.
+fn unemulated(
     page: &Page,
     node: NodeId,
-    marked: &HashMap<NodeId, &'static str>,
-) -> Option<&'static str> {
+    marked: &HashMap<NodeId, Declared>,
+) -> Result<Option<Wrap>, &'static str> {
+    let mut style = None;
+    let mut hyphens = None;
+    let mut clamp = None;
     let mut current = Some(node);
     while let Some(id) = current {
-        if let Some(reason) = marked.get(&id) {
-            return Some(reason);
+        if let Some(d) = marked.get(&id) {
+            if let Some(reason) = d.skip {
+                return Err(reason);
+            }
+            style = style.or(d.style);
+            hyphens = hyphens.or(d.hyphens);
+            clamp = clamp.or(d.clamp);
         }
-        let node = page.doc.get_node(id)?;
+        let Some(node) = page.doc.get_node(id) else {
+            break;
+        };
         current = node.layout_parent.get().or(node.parent);
     }
-    None
+    let wrap = Wrap {
+        style: style.flatten(),
+        hyphens: hyphens.unwrap_or(false),
+        clamp: clamp.flatten(),
+        clamped: false,
+    };
+    Ok(wrap.is_set().then_some(wrap))
 }
 
-fn unsupported((property, value): (String, String)) -> Option<&'static str> {
-    let value = value.to_ascii_lowercase();
-    match property.as_str() {
-        "hyphens" | "-webkit-hyphens" | "-ms-hyphens" if value.contains("auto") => {
-            Some("hyphens: auto")
+/// Marks each block with the wrapping it was laid out without, and drops the
+/// lines past a `line-clamp`, which Chrome does not draw. Returns why, by key,
+/// for the blocks with nothing to check.
+pub(crate) fn mark_blocks(
+    page: &Page,
+    blocks: &mut [Block],
+    marked: &HashMap<NodeId, Declared>,
+) -> HashMap<String, &'static str> {
+    let mut skipped = HashMap::new();
+    if marked.is_empty() {
+        return skipped;
+    }
+    for block in blocks {
+        match unemulated(page, block.node, marked) {
+            Err(reason) => {
+                skipped.insert(block.key.clone(), reason);
+            }
+            Ok(wrap) => {
+                block.wrap = wrap;
+                if let Some(mut wrap) = wrap
+                    && let Some(n) = wrap.clamp
+                    && block.lines.len() > n
+                {
+                    block.lines.truncate(n);
+                    wrap.clamped = true;
+                    block.wrap = Some(wrap);
+                }
+            }
         }
-        "text-wrap" | "text-wrap-style" if value.contains("balance") => Some("text-wrap: balance"),
-        "text-wrap" | "text-wrap-style" if value.contains("pretty") => Some("text-wrap: pretty"),
-        "line-clamp" | "-webkit-line-clamp" if value != "none" => Some("line-clamp"),
-        _ => None,
+    }
+    skipped
+}
+
+/// The rules a block's wrapping leaves unchecked: those that depend on which
+/// break opportunities were taken, and `orphan` when a clamp hides the last line.
+pub(crate) fn unchecked(wrap: &Wrap) -> Vec<Rule> {
+    let mut out = Vec::new();
+    if wrap.moves_breaks() {
+        out.extend([Rule::Orphan, Rule::LinkSplit, Rule::LineLength]);
+    } else if wrap.clamped {
+        out.push(Rule::Orphan);
+    }
+    out
+}
+
+/// Drops what `wrap` leaves unchecked and marks `uncertain` what Chrome may
+/// avoid: a line starting with punctuation needs a break this engine chose,
+/// and hyphenation can split a long word another way.
+fn adjust(wrap: &Wrap, hits: &mut Vec<Hit>) {
+    let skip = unchecked(wrap);
+    hits.retain(|h| !skip.contains(&h.rule));
+    for h in hits {
+        let moved = match h.rule {
+            Rule::LineStartPunct => wrap.moves_breaks(),
+            Rule::Overflow | Rule::MidWord => wrap.hyphens,
+            _ => false,
+        };
+        if moved {
+            h.severity = Severity::Uncertain;
+        }
     }
 }
 
@@ -2284,6 +2454,23 @@ impl LayoutReport {
             }
             for s in &page.skipped {
                 writeln!(out, "  skipped {} ({})", s.element, s.reason).unwrap();
+            }
+            if !page.partial.is_empty() {
+                let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+                for p in &page.partial {
+                    *reasons.entry(&p.reason).or_default() += 1;
+                }
+                let reasons: Vec<String> = reasons
+                    .into_iter()
+                    .map(|(reason, n)| format!("{reason} {n}"))
+                    .collect();
+                writeln!(
+                    out,
+                    "  partially checked: {} block(s) ({}), without the rules that depend on where lines break",
+                    page.partial.len(),
+                    reasons.join(", ")
+                )
+                .unwrap();
             }
         }
         for e in &self.fixed {
