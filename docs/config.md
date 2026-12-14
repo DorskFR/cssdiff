@@ -162,7 +162,7 @@ They are errors, take `--rule`, `--ignore-rule` and `--fail-on`, and are recorde
 | Reason | The text is drawn over |
 |---|---|
 | `background-image` | a `url()` or other image background |
-| `gradient` | a gradient background |
+| `gradient` | a gradient whose colours pass against some and fail against others (stops and 7 mixes per span, composited over the layers beneath; a tile that may leave the box bare adds the colour beneath, a zero-size tile paints nothing), more than 4,096 colour combinations, or a gradient layered with a `url()` image |
 | `positioned-overlap` | whatever lies under an `absolute` or `fixed` box with a see-through background |
 | `text-shadow` | a `text-shadow`, and the ratio without it fails |
 | `blend` | a `mix-blend-mode`, `filter` or `backdrop-filter` on it or an ancestor |

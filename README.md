@@ -137,7 +137,7 @@ fr.html
 | `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
 | `group-spacing` | a heading, `legend`, `dt` or `label` closer to the content above it than to the content it introduces | warning |
 | `line-length` | a paragraph of three or more lines averaging over `--max-line-chars` (80) characters per line (CJK characters count double) | warning |
-| `contrast` | text under 4.5:1 against its background, or 3:1 when large (24 px, or 18.66 px bold), WCAG 1.4.3; disabled controls are exempt; `unverified` over a background image or gradient, over positioned content, under a blend mode or filter, or with a `text-shadow`, each with its `reason` | error |
+| `contrast` | text under 4.5:1 against its background, or 3:1 when large (24 px, or 18.66 px bold), WCAG 1.4.3; disabled controls are exempt; text over a gradient is checked against every colour it can paint (its stops and the mixes between them, over the layers beneath): an error when it fails against all of them, `unverified` when it fails against some; `unverified` over a background image, over positioned content, under a blend mode or filter, or with a `text-shadow`, each with its `reason` | error |
 | `hover-only` | content that `:hover` shows and neither `:focus`, `:focus-visible` nor `:focus-within` shows: out of reach of keyboards and touch screens | warning |
 | `sticky-space` | fixed and sticky bars across at least half the width that cover over `--sticky-max` (25) % of the viewport height together; `unverified` when only transformed bars (often closed drawers) cross the line | warning |
 | `zoom-blocked` | a `<meta name=viewport>` with `user-scalable=no` or `maximum-scale` under 2 | error |

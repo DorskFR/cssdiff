@@ -312,7 +312,7 @@ fn an_unverified_contrast_that_becomes_measurable_and_fails_is_new() {
     let site = Site::new();
     let b = site.baseline();
     site.page(
-        ".hero { color: #999; background: linear-gradient(#fff, #eee) }",
+        ".hero { color: #999; background: linear-gradient(#fff, #000) }",
         "<p class=hero>Title</p>",
     );
     let args = ["--rule", "contrast", "--state", "none"];

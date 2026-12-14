@@ -120,8 +120,11 @@ fn hex([r, g, b]: [f32; 3]) -> String {
 
 struct Layer {
     background: [f32; 4],
+    /// A background image other than a gradient.
     image: bool,
     gradient: bool,
+    /// The colours each gradient may show under the text, top image first.
+    gradients: Vec<Vec<[f32; 4]>>,
     /// `mix-blend-mode`, `filter` or `backdrop-filter`: the colours drawn are not the ones declared.
     blend: bool,
     opacity: f32,
@@ -143,10 +146,21 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
             let background = styles.get_background();
             let images = &background.background_image.0;
             let effects = styles.get_effects();
+            let mut gradients = Vec::new();
+            for (i, image) in images.iter().enumerate() {
+                if let Image::Gradient(g) = image
+                    && let Some(colours) = gradient_colours(&styles, background, i, g)
+                {
+                    gradients.push(colours);
+                }
+            }
             out.push(Layer {
                 background: rgba(styles.resolve_color(&background.background_color)),
-                image: images.iter().any(|i| !matches!(i, Image::None)),
+                image: images
+                    .iter()
+                    .any(|i| !matches!(i, Image::None | Image::Gradient(_))),
                 gradient: images.iter().any(|i| matches!(i, Image::Gradient(_))),
+                gradients,
                 blend: effects.mix_blend_mode != MixBlendMode::Normal
                     || !effects.filter.0.is_empty()
                     || !effects.backdrop_filter.0.is_empty(),
@@ -163,25 +177,178 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
     out
 }
 
-/// `(background, text)` pixels.
-fn paint(layers: &[Layer], canvas: Pixel, text: [f32; 4]) -> (Pixel, Pixel) {
-    fn walk(layers: &[Layer], under: Pixel, text: Option<[f32; 4]>) -> Pixel {
+/// Points sampled inside each span between two stops, where the mix can be
+/// darker or lighter than either end.
+const SPAN_SAMPLES: usize = 7;
+
+/// The colours the `index`th background image, a gradient, can paint, `None`
+/// when its tile is empty. Transparent is one of them when the tile may leave
+/// part of the box bare.
+fn gradient_colours(
+    styles: &ComputedValues,
+    background: &style_structs::Background,
+    index: usize,
+    gradient: &style::values::computed::Gradient,
+) -> Option<Vec<[f32; 4]>> {
+    use style::values::computed::{LengthPercentage, NonNegativeLengthPercentage};
+    use style::values::generics::background::BackgroundSize;
+    use style::values::generics::image::{Gradient, GradientItem};
+    use style::values::generics::length::LengthPercentageOrAuto;
+    use style::values::specified::background::BackgroundRepeatKeyword as Repeat;
+
+    fn stops<T>(
+        items: &[GradientItem<style::values::computed::Color, T>],
+    ) -> Vec<&style::values::computed::Color> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                GradientItem::SimpleColorStop(c)
+                | GradientItem::ComplexColorStop { color: c, .. } => Some(c),
+                GradientItem::InterpolationHint(_) => None,
+            })
+            .collect()
+    }
+    fn nth<T>(list: &[T], i: usize) -> Option<&T> {
+        (!list.is_empty()).then(|| &list[i % list.len()])
+    }
+    let zero = |lp: &LengthPercentage| {
+        lp.to_length().is_some_and(|l| l.px() <= 0.0)
+            || lp.to_percentage().is_some_and(|p| p.0 <= 0.0)
+    };
+    let fills = |size: &LengthPercentageOrAuto<NonNegativeLengthPercentage>,
+                 position: Option<&LengthPercentage>| {
+        let full = match size {
+            LengthPercentageOrAuto::Auto => true,
+            LengthPercentageOrAuto::LengthPercentage(lp) => {
+                let lp: &LengthPercentage = &lp.0;
+                lp.to_percentage().is_some_and(|p| p.0 >= 1.0)
+            }
+        };
+        full && position.is_none_or(|p| p.to_percentage().is_some() || zero(p))
+    };
+
+    let size = nth(&background.background_size.0, index);
+    if let Some(BackgroundSize::ExplicitSize { width, height }) = size
+        && [width, height]
+            .into_iter()
+            .any(|s| matches!(s, LengthPercentageOrAuto::LengthPercentage(lp) if zero(&lp.0)))
+    {
+        return None;
+    }
+    let repeat = nth(&background.background_repeat.0, index);
+    let tiles = |k: Repeat| matches!(k, Repeat::Repeat | Repeat::Round);
+    let x = nth(&background.background_position_x.0, index);
+    let y = nth(&background.background_position_y.0, index);
+    let covers = match size {
+        Some(BackgroundSize::Contain) => repeat.is_some_and(|r| tiles(r.0) && tiles(r.1)),
+        Some(BackgroundSize::Cover) => [x, y]
+            .into_iter()
+            .all(|p| p.is_none_or(|p| p.to_percentage().is_some() || zero(p))),
+        Some(BackgroundSize::ExplicitSize { width, height }) => {
+            (repeat.is_some_and(|r| tiles(r.0)) || fills(width, x))
+                && (repeat.is_some_and(|r| tiles(r.1)) || fills(height, y))
+        }
+        None => true,
+    };
+
+    let colours: Vec<[f32; 4]> = match gradient {
+        Gradient::Linear { items, .. } | Gradient::Radial { items, .. } => stops(items),
+        Gradient::Conic { items, .. } => stops(items),
+    }
+    .into_iter()
+    .map(|c| rgba(styles.resolve_color(c)))
+    .collect();
+    let premultiplied = |[r, g, b, a]: [f32; 4]| [r * a, g * a, b * a, a];
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    for (i, &stop) in colours.iter().enumerate() {
+        out.push(stop);
+        let Some(&next) = colours.get(i + 1) else {
+            break;
+        };
+        let (from, to) = (premultiplied(stop), premultiplied(next));
+        for k in 1..=SPAN_SAMPLES {
+            let t = k as f32 / (SPAN_SAMPLES + 1) as f32;
+            let mixed: [f32; 4] = std::array::from_fn(|c| from[c] * (1.0 - t) + to[c] * t);
+            let a = mixed[3];
+            out.push(if a <= 0.0 {
+                [0.0; 4]
+            } else {
+                [mixed[0] / a, mixed[1] / a, mixed[2] / a, a]
+            });
+        }
+    }
+    if !covers {
+        out.push([0.0; 4]);
+    }
+    out.dedup();
+    (!out.is_empty()).then_some(out)
+}
+
+/// `(background, text)` pixels, with `picks[i]` the colours layer `i`'s
+/// gradients paint, top image first.
+fn paint(
+    layers: &[Layer],
+    picks: &[Vec<[f32; 4]>],
+    canvas: Pixel,
+    text: [f32; 4],
+) -> (Pixel, Pixel) {
+    fn walk(
+        layers: &[Layer],
+        picks: &[Vec<[f32; 4]>],
+        under: Pixel,
+        text: Option<[f32; 4]>,
+    ) -> Pixel {
         let Some((layer, inner)) = layers.split_first() else {
             return match text {
                 Some(t) => under.under(t),
                 None => under,
             };
         };
+        let (picked, picks) = picks
+            .split_first()
+            .map_or((&[][..], picks), |(p, rest)| (&p[..], rest));
         let base = if layer.layered { Pixel::UNKNOWN } else { under };
-        let own = if layer.image || layer.blend {
+        let own = if layer.image || layer.blend || picked.len() < layer.gradients.len() {
             Pixel::UNKNOWN
         } else {
-            base.under(layer.background)
+            picked
+                .iter()
+                .rev()
+                .fold(base.under(layer.background), |p, &c| p.under(c))
         };
-        let group = walk(inner, own, text);
+        let group = walk(inner, picks, own, text);
         under.mix(group, layer.opacity)
     }
-    (walk(layers, canvas, None), walk(layers, canvas, Some(text)))
+    (
+        walk(layers, picks, canvas, None),
+        walk(layers, picks, canvas, Some(text)),
+    )
+}
+
+/// The most gradient-colour combinations painted for one text.
+const MAX_COMBINATIONS: usize = 4096;
+
+/// Every combination of the gradients' colours, `None` past [`MAX_COMBINATIONS`].
+fn combinations(layers: &[Layer]) -> Option<Vec<Vec<Vec<[f32; 4]>>>> {
+    let mut out = vec![vec![Vec::new(); layers.len()]];
+    for (i, layer) in layers.iter().enumerate() {
+        for colours in &layer.gradients {
+            if out.len() * colours.len() > MAX_COMBINATIONS {
+                return None;
+            }
+            out = out
+                .into_iter()
+                .flat_map(|picks| {
+                    colours.iter().map(move |&c| {
+                        let mut picks = picks.clone();
+                        picks[i].push(c);
+                        picks
+                    })
+                })
+                .collect();
+        }
+    }
+    Some(out)
 }
 
 fn disabled(page: &Page, element: NodeId) -> bool {
@@ -351,6 +518,8 @@ struct Measure {
     ratio: f32,
     needed: f32,
     unknown: bool,
+    /// Over a gradient, passing against some of its colours only: the lowest ratio.
+    partial: Option<f32>,
     shadow: bool,
     over: Pixel,
     under: Pixel,
@@ -440,18 +609,64 @@ fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
     if text[3] == 0.0 {
         return None;
     }
+    let needed = needed(&styles);
+    let shadow = !styles.slow_clone_text_shadow().0.is_empty();
     let layers = layers(page, node);
-    let (under, over) = paint(&layers, canvas, text);
-    let unknown = under.unknown.max(over.unknown) > 0.01;
+    let Some(combinations) = combinations(&layers) else {
+        let (under, over) = paint(&layers, &[], canvas, text);
+        return Some(Measure {
+            ratio: contrast_ratio(over.known(), under.known()),
+            needed,
+            unknown: true,
+            partial: None,
+            shadow,
+            over,
+            under,
+            reason: Reason::Gradient,
+        });
+    };
+    let painted: Vec<(f32, Pixel, Pixel, bool)> = combinations
+        .iter()
+        .map(|picks| {
+            let (under, over) = paint(&layers, picks, canvas, text);
+            let unknown = under.unknown.max(over.unknown) > 0.01;
+            (
+                contrast_ratio(over.known(), under.known()),
+                under,
+                over,
+                unknown,
+            )
+        })
+        .collect();
+    let unknown = painted.iter().any(|p| p.3);
+    let passes = |r: f32| r + 0.005 >= needed;
+    let all_pass = painted.iter().all(|p| passes(p.0));
+    let all_fail = painted.iter().all(|p| !passes(p.0));
+    let by_ratio =
+        |a: &&(f32, Pixel, Pixel, bool), b: &&(f32, Pixel, Pixel, bool)| a.0.total_cmp(&b.0);
+    let lowest = painted.iter().min_by(by_ratio)?;
+    let (ratio, under, over, _) = if all_fail {
+        *painted.iter().max_by(by_ratio)?
+    } else {
+        *lowest
+    };
+    let partial = (!unknown && !all_pass && !all_fail).then_some(lowest.0);
     Some(Measure {
-        ratio: contrast_ratio(over.known(), under.known()),
-        needed: needed(&styles),
+        ratio: if partial.is_some() {
+            painted.iter().max_by(by_ratio)?.0
+        } else {
+            ratio
+        },
+        needed,
         unknown,
-        shadow: !styles.slow_clone_text_shadow().0.is_empty(),
+        partial,
+        shadow,
         over,
         under,
         reason: if unknown {
             unknown_reason(&layers)
+        } else if partial.is_some() {
+            Reason::Gradient
         } else {
             Reason::TextShadow
         },
@@ -470,7 +685,9 @@ fn needed(styles: &ComputedValues) -> f32 {
 }
 
 fn outcome(m: &Measure) -> Outcome {
-    if m.ratio + 0.005 >= m.needed && !m.unknown {
+    if m.partial.is_some() {
+        Outcome::Unverified(Reason::Gradient)
+    } else if m.ratio + 0.005 >= m.needed && !m.unknown {
         Outcome::Passed
     } else if m.unknown || m.shadow {
         Outcome::Unverified(m.reason)
@@ -485,12 +702,18 @@ fn contrast_hit(e: &Text, m: &Measure) -> Option<Hit> {
     if outcome == Outcome::Passed {
         return None;
     }
-    let severity = if m.unknown || m.shadow {
+    let severity = if m.unknown || m.shadow || m.partial.is_some() {
         Severity::Unverified
     } else {
         Severity::Error
     };
-    let subject = if m.unknown {
+    let subject = if let Some(low) = m.partial {
+        format!(
+            "{} text over a gradient, {low:.2}:1 to {:.2}:1, needs {needed}:1",
+            hex(m.over.known()),
+            m.ratio
+        )
+    } else if m.unknown {
         format!(
             "{} text over an image or other content, needs {needed}:1",
             hex(m.over.known())
@@ -528,7 +751,7 @@ pub fn contrast_ratios(page: &Page, size: Size, dark: bool) -> Vec<(String, f32,
         .into_iter()
         .filter_map(|e| {
             let m = measure(page, e.node, canvas)?;
-            Some((e.key, m.ratio, m.needed, m.unknown))
+            Some((e.key, m.ratio, m.needed, m.unknown || m.partial.is_some()))
         })
         .collect()
 }
@@ -906,6 +1129,7 @@ mod tests {
             background: bg,
             image: false,
             gradient: false,
+            gradients: Vec::new(),
             blend: false,
             opacity,
             layered: false,
@@ -915,6 +1139,7 @@ mod tests {
                 layer([1.0, 1.0, 1.0, 1.0], 1.0),
                 layer([0.0, 0.0, 0.0, 0.5], 1.0),
             ],
+            &[],
             Pixel::WHITE,
             [1.0, 1.0, 1.0, 1.0],
         );
@@ -922,10 +1147,38 @@ mod tests {
         assert_eq!(over.known(), [1.0; 3]);
         let (_, faded) = paint(
             &[layer([1.0; 4], 1.0), layer([0.0, 0.0, 0.0, 0.0], 0.5)],
+            &[],
             Pixel::WHITE,
             [0.0, 0.0, 0.0, 1.0],
         );
         assert_eq!(faded.known(), [0.5; 3]);
+    }
+
+    #[test]
+    fn each_gradient_colour_is_painted_over_the_layers_beneath() {
+        let layer = |background: [f32; 4], gradients: Vec<Vec<[f32; 4]>>| Layer {
+            background,
+            image: false,
+            gradient: !gradients.is_empty(),
+            gradients,
+            blend: false,
+            opacity: 1.0,
+            layered: false,
+        };
+        let layers = [
+            layer([0.0, 0.0, 0.0, 1.0], Vec::new()),
+            layer([0.0; 4], vec![vec![[1.0, 1.0, 1.0, 0.5], [0.0; 4]]]),
+        ];
+        let under: Vec<[f32; 3]> = combinations(&layers)
+            .unwrap()
+            .iter()
+            .map(|picks| paint(&layers, picks, Pixel::WHITE, [0.0; 4]).0.known())
+            .collect();
+        assert_eq!(under, vec![[0.5; 3], [0.0; 3]]);
+        assert!(paint(&layers, &[], Pixel::WHITE, [0.0; 4]).0.unknown > 0.0);
+
+        let many = layer([0.0; 4], vec![vec![[0.0; 4]; 17]; 3]);
+        assert!(combinations(&[many]).is_none());
     }
 
     #[test]
@@ -934,6 +1187,7 @@ mod tests {
             background,
             image,
             gradient: false,
+            gradients: Vec::new(),
             blend: false,
             opacity: 1.0,
             layered,
@@ -1322,7 +1576,7 @@ pub(crate) struct Focusable {
 }
 
 fn fill(page: &Page, node: NodeId) -> Pixel {
-    paint(&layers(page, node), Pixel::WHITE, [0.0; 4]).0
+    paint(&layers(page, node), &[], Pixel::WHITE, [0.0; 4]).0
 }
 
 pub(crate) fn focusables(page: &Page, model: &Model) -> Vec<Focusable> {
