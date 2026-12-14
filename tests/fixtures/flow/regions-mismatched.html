@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button { font: inherit; color: inherit; }
+.bar { display: flex; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.bar button { padding: 0 12px; border: 1px solid #888; border-radius: 6px; background: #fff; }
+.tier { display: flex; gap: 8px; margin-top: 24px; }
+.seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: #eee; }
+.seg button { height: 32px; padding: 0 10px; border: 0; border-radius: 6px; background: #fff; }
+</style></head><body><main>
+<ul class="bar"><li><button style="height: 40px">Save</button></li><li><button id="short" style="height: 32px">Cancel</button></li></ul>
+<div class="tier"><button style="height: 40px">Filter</button><div class="seg"><button id="day">Day</button><button>Week</button></div></div>
+</main></body></html>

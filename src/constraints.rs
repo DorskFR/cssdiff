@@ -5,7 +5,7 @@ use style::properties::{LonghandId, PropertyDeclarationId};
 
 use crate::a11y::Tree;
 use crate::config::{Side, Target};
-use crate::geometry::{Element, Kind, Model, Rect, intentional_cut, related, within};
+use crate::geometry::{Element, Kind, Model, Rect, intentional_cut, out_of_flow, related, within};
 use crate::layout::{Detail, Hit, Options, Rule, Severity, normalize};
 use crate::page::Page;
 
@@ -77,8 +77,14 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
     };
     if options.on(Rule::ActionRows) {
         for rows in &c.action_rows {
+            let chosen = rows.controls.as_deref().map(&mut matched);
+            let ignored = rows.ignore.as_deref().map(&mut matched).unwrap_or_default();
             for scope in matched(&rows.target.scope) {
-                action_rows(page, model, scope, rows.max, &rows.target, &mut out);
+                let picked = Picked {
+                    controls: chosen.as_deref(),
+                    ignored: &ignored,
+                };
+                action_rows(page, model, scope, rows, &picked, &mut out);
             }
         }
     }
@@ -172,19 +178,47 @@ fn owns_text(page: &Page, node: NodeId) -> bool {
     })
 }
 
+/// Elements an action-rows constraint counts, as indices into the model.
+struct Picked<'p> {
+    /// `None`: every target.
+    controls: Option<&'p [usize]>,
+    ignored: &'p [usize],
+}
+
 fn action_rows(
     page: &Page,
     model: &Model,
     scope: usize,
-    max: usize,
-    target: &Target,
+    rows: &crate::config::ActionRows,
+    picked: &Picked,
     out: &mut Out,
 ) {
+    let (max, target) = (rows.max, &rows.target);
     let s = &model.elements[scope];
     if !s.visible {
         return;
     }
-    let mut controls = controls(model, s);
+    let ignored = |e: &Element| {
+        picked
+            .ignored
+            .iter()
+            .any(|&i| within(&model.elements[i].key, &e.key))
+    };
+    let mut controls: Vec<&Element> = match picked.controls {
+        None => controls(model, s),
+        Some(chosen) => {
+            let all: Vec<&Element> = chosen
+                .iter()
+                .map(|&i| &model.elements[i])
+                .filter(|e| e.visible && inside(s, e))
+                .collect();
+            all.iter()
+                .filter(|e| !all.iter().any(|o| inside(o, e)))
+                .copied()
+                .collect()
+        }
+    };
+    controls.retain(|c| !ignored(c));
     if controls.len() <= max {
         return;
     }
@@ -194,6 +228,7 @@ fn action_rows(
         .filter(|e| {
             e.visible
                 && inside(s, e)
+                && !ignored(e)
                 && (e.kind == Kind::Media || owns_text(page, e.node))
                 && !controls.iter().any(|c| within(&c.key, &e.key))
         })
@@ -386,6 +421,16 @@ fn inset(
     }
 }
 
+/// The element drawing `node`: itself or its nearest ancestor in the model.
+fn holder(page: &Page, model: &Model, mut node: NodeId) -> Option<usize> {
+    loop {
+        if let Some(&i) = model.index.get(&node) {
+            return Some(i);
+        }
+        node = page.doc.get_node(node)?.parent?;
+    }
+}
+
 fn holds(page: &Page, ancestor: NodeId, mut node: NodeId) -> bool {
     loop {
         if node == ancestor {
@@ -431,20 +476,21 @@ fn single_line(
     if !e.visible {
         return;
     }
-    let mut inks: Vec<Rect> = Vec::new();
+    let mut inks: Vec<(Rect, usize)> = Vec::new();
     let mut lines: Vec<(usize, Rect)> = Vec::new();
     for (b, (block, _)) in model.blocks().iter().enumerate() {
         if !related(&block.key, &e.key) {
             continue;
         }
         for line in &block.lines {
-            let own: Vec<Rect> = line
+            let own: Vec<(Rect, usize)> = line
                 .pieces
                 .iter()
                 .filter(|(brush, ink)| ink.width > 0.5 && holds(page, e.node, *brush))
-                .map(|&(_, ink)| ink)
+                .filter_map(|&(brush, ink)| Some((ink, holder(page, model, brush)?)))
+                .filter(|&(_, i)| !out_of_flow(model, element, i))
                 .collect();
-            if let Some(extent) = own.iter().copied().reduce(|a, b| a.union(&b)) {
+            if let Some(extent) = own.iter().map(|o| o.0).reduce(|a, b| a.union(&b)) {
                 lines.push((b, extent));
                 inks.extend(own);
             }
@@ -472,23 +518,27 @@ fn single_line(
             },
         );
     }
+    let past = |ink: &Rect, area: &Rect| {
+        (area.x - ink.x)
+            .max(ink.right() - area.right())
+            .max(area.y - ink.y)
+            .max(ink.bottom() - area.bottom())
+    };
     let beyond = |area: &Rect| {
         inks.iter()
-            .map(|ink| {
-                (area.x - ink.x)
-                    .max(ink.right() - area.right())
-                    .max(area.y - ink.y)
-                    .max(ink.bottom() - area.bottom())
-            })
+            .map(|(ink, _)| past(ink, area))
             .fold(f32::NEG_INFINITY, f32::max)
     };
-    let clip = e.hard_clip.filter(|&(_, c)| {
-        let c = &model.elements[c].rect;
-        c.width > 2.0 && c.height > 2.0
-    });
-    let cut = clip.map(|(area, c)| (beyond(&area), c));
-    if let Some((cut, clipper)) = cut.filter(|(cut, _)| *cut > 0.5) {
-        let truncated = intentional_cut(page, model, element, clipper);
+    let cut = inks
+        .iter()
+        .filter_map(|&(ink, i)| {
+            let (area, c) = model.elements[i].hard_clip?;
+            let r = &model.elements[c].rect;
+            (r.width > 2.0 && r.height > 2.0).then(|| (past(&ink, &area), c, i))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((cut, clipper, holder)) = cut.filter(|(cut, _, _)| *cut > 0.5) {
+        let truncated = intentional_cut(page, model, holder, clipper);
         if !truncated || !single.truncate {
             let by = &model.elements[clipper].label;
             let (subject, fingerprint) = if truncated {
@@ -547,6 +597,10 @@ fn single_line(
         }
         let over = inks
             .iter()
+            .filter_map(|&(ink, i)| match model.elements[i].hard_clip {
+                Some((area, _)) => ink.intersect(&area),
+                None => Some(ink),
+            })
             .filter_map(|ink| ink.intersect(&icon.rect))
             .filter(|r| r.width > 0.5 && r.height > 0.5)
             .map(|r| r.width.min(r.height))

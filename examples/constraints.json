@@ -1,7 +1,13 @@
 {
   "constraints": {
     "action-rows": [
-      { "name": "album actions", "scope": "main", "max": 2 }
+      {
+        "name": "album actions",
+        "scope": "main",
+        "max": 2,
+        "controls": "button, [role=button]",
+        "ignore": "nav, [role=navigation], [role=menu], [role=tablist]"
+      }
     ],
     "repeated-actions": [
       { "name": "album actions", "scope": "main", "max": 1, "item": "li, tr, [role=row], .track" }

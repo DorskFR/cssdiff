@@ -93,6 +93,10 @@ pub(crate) struct Element {
     pub(crate) painted: bool,
     /// `position: absolute | fixed`, itself or an ancestor: drawn over the flow on purpose.
     pub(crate) layered: bool,
+    /// `position: absolute | fixed` itself: out of its parent's flow.
+    pub(crate) positioned: bool,
+    /// Where the element can be seen through the scroll containers and clips around it.
+    pub(crate) frame: Option<Rect>,
     pub(crate) in_table: bool,
     pub(crate) inline: bool,
     pub(crate) content_clip: Option<Rect>,
@@ -106,6 +110,14 @@ pub(crate) struct Element {
 }
 
 impl Element {
+    /// The part of the hit area a pointer can reach: not scrolled or clipped away.
+    fn seen_hit(&self) -> Option<Rect> {
+        match self.frame {
+            Some(f) => self.hit.intersect(&f),
+            None => Some(self.hit),
+        }
+    }
+
     fn is_button_like(&self) -> bool {
         self.kind == Kind::Target
             && !self.inline
@@ -356,11 +368,11 @@ impl<'a> Model<'a> {
                     height: r.height as f32,
                 });
             let transparent = state.transparent || styles.get_effects().opacity == 0.0;
-            let layered = state.layered
-                || matches!(
-                    *styles.get_box().get_position(),
-                    Position::Absolute | Position::Fixed
-                );
+            let positioned = matches!(
+                *styles.get_box().get_position(),
+                Position::Absolute | Position::Fixed
+            );
+            let layered = state.layered || positioned;
             let own_clip = clip_region(&styles, rect);
             let clip = match (state.clip, own_clip) {
                 (Some(a), Some(b)) => Some(a.intersect(&b).unwrap_or_default()),
@@ -443,6 +455,8 @@ impl<'a> Model<'a> {
                 reachable,
                 painted: styles.clone_visibility() == Visibility::Visible && !transparent,
                 layered,
+                positioned,
+                frame: clip,
                 in_table: state.in_table,
                 inline: node.inline_fragment_boxes().is_some(),
                 content_clip,
@@ -582,8 +596,24 @@ pub fn hit_areas(page: &Page, size: Size) -> Vec<(String, Rect)> {
         .elements
         .into_iter()
         .filter(|e| e.kind == Kind::Target && e.visible)
-        .map(|e| (e.key, e.hit))
+        .filter_map(|e| {
+            let hit = e.seen_hit()?;
+            Some((e.key, hit))
+        })
         .collect()
+}
+
+/// A box with `position: absolute | fixed` between `inner` and `outer`, or
+/// `inner` itself: it takes no room in `outer`'s flow.
+pub(crate) fn out_of_flow(model: &Model, outer: usize, inner: usize) -> bool {
+    let mut current = Some(inner);
+    while let Some(i) = current.filter(|&i| i != outer) {
+        if model.elements[i].positioned {
+            return true;
+        }
+        current = model.elements[i].parent;
+    }
+    false
 }
 
 pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
@@ -597,7 +627,7 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
     overlap(page, model, &mut hits);
     clipped(page, model, &mut hits);
     tap_targets(page, model, &mut hits);
-    rows(model, &mut hits);
+    rows(page, model, &mut hits);
     near_align(page, model, &mut hits);
     uneven_gaps(page, model, &mut hits);
     asym_padding(model, &mut hits);
@@ -825,7 +855,11 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
             if (t.hit == t.rect && u.hit == u.rect) || related(&t.key, &u.key) {
                 continue;
             }
-            let Some(common) = t.hit.intersect(&u.hit) else {
+            let Some(common) = t
+                .seen_hit()
+                .zip(u.seen_hit())
+                .and_then(|(a, b)| a.intersect(&b))
+            else {
                 continue;
             };
             if common.width <= 0.5 || common.height <= 0.5 {
@@ -886,34 +920,85 @@ fn in_sentence(page: &Page, model: &Model, target: &Element) -> bool {
         .any(|(b, _)| within(&b.key, &target.key) && normalize(&b.text).len() > own.len())
 }
 
-/// First text baseline inside the element.
-fn baseline(model: &Model, e: &Element) -> Option<f32> {
+/// First baseline of the element's own text, leaving out badges and other
+/// boxes taken out of its flow.
+fn baseline(model: &Model, element: usize) -> Option<f32> {
+    let e = model.element(element);
     model
         .blocks
         .iter()
-        .find(|(b, _)| within(&e.key, &b.key))
+        .find(|&&(b, i)| within(&e.key, &b.key) && !out_of_flow(model, element, i))
         .and_then(|(b, _)| b.lines.iter().find(|l| l.ink.width > 0.5))
         .map(|l| l.baseline)
 }
 
-fn rows(model: &Model, hits: &mut Hits) {
-    let controls: Vec<&Element> = model
+/// `parent` lays `child` out beside its siblings: a flex row, a grid, or an
+/// inline-level box in a line of text.
+fn side_by_side(page: &Page, parent: NodeId, child: NodeId) -> bool {
+    let display = |n| page.computed(n).map(|s| value(&s, LonghandId::Display));
+    match display(parent).as_deref() {
+        Some("flex" | "inline-flex") => page
+            .computed(parent)
+            .is_some_and(|s| value(&s, LonghandId::FlexDirection).starts_with("row")),
+        Some("grid" | "inline-grid" | "contents") => true,
+        _ => display(child).is_some_and(|d| d.starts_with("inline")),
+    }
+}
+
+/// Paths from `a` and `b` up to their common ancestor, which lays both out in
+/// one line, through boxes that are wrappers or lines themselves.
+fn one_line(page: &Page, model: &Model, children: &[usize], a: usize, b: usize) -> bool {
+    let up = |mut i: usize| {
+        let mut chain = vec![i];
+        while let Some(p) = model.element(i).parent {
+            chain.push(p);
+            i = p;
+        }
+        chain
+    };
+    let (ua, ub) = (up(a), up(b));
+    let Some(&common) = ua.iter().find(|i| ub.contains(i)) else {
+        return false;
+    };
+    [ua, ub].iter().all(|chain| {
+        chain.iter().take_while(|&&i| i != common).all(|&i| {
+            let e = model.element(i);
+            let Some(p) = e.parent else {
+                return false;
+            };
+            !e.positioned
+                && ((p != common && children[p] == 1)
+                    || side_by_side(page, model.element(p).node, e.node))
+        })
+    })
+}
+
+fn rows(page: &Page, model: &Model, hits: &mut Hits) {
+    let mut children = vec![0usize; model.elements.len()];
+    for e in &model.elements {
+        if let Some(p) = e.parent.filter(|_| !e.positioned) {
+            children[p] += 1;
+        }
+    }
+    let controls: Vec<(usize, &Element)> = model
         .elements
         .iter()
-        .filter(|e| e.visible && !e.in_table && e.is_button_like())
+        .enumerate()
+        .filter(|(_, e)| e.visible && !e.in_table && e.is_button_like())
         .collect();
-    for a in &controls {
+    for &(ai, a) in &controls {
         let neighbour = controls
             .iter()
-            .filter(|b| {
+            .filter(|(bi, b)| {
                 let gap = b.rect.x - a.rect.right();
                 let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
                 (-0.5..=32.0).contains(&gap)
                     && shared >= 0.5 * a.rect.height.min(b.rect.height)
                     && !related(&a.key, &b.key)
+                    && one_line(page, model, &children, ai, *bi)
             })
-            .min_by(|x, y| x.rect.x.total_cmp(&y.rect.x));
-        let Some(b) = neighbour else {
+            .min_by(|x, y| x.1.rect.x.total_cmp(&y.1.rect.x));
+        let Some(&(bi, b)) = neighbour else {
             continue;
         };
         let height = (a.rect.height - b.rect.height).abs();
@@ -926,7 +1011,7 @@ fn rows(model: &Model, hits: &mut Hits) {
                 true,
             );
         }
-        if let (Some(x), Some(y)) = (baseline(model, a), baseline(model, b)) {
+        if let (Some(x), Some(y)) = (baseline(model, ai), baseline(model, bi)) {
             let off = (x - y).abs();
             if off >= 1.0 {
                 hits.push(

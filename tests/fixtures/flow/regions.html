@@ -1,0 +1,20 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button { font: inherit; color: inherit; }
+.shell { display: grid; grid-template-columns: 160px 1fr; column-gap: 16px; }
+.side { display: flex; flex-direction: column; gap: 4px; }
+.side button { height: 40px; border: 0; border-radius: 6px; background: #eee; text-align: left; padding: 0 12px; }
+.main { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding-top: 4px; }
+.main button { height: 32px; padding: 0 12px; border: 1px solid #888; border-radius: 6px; background: #fff; }
+.bar { position: relative; display: flex; gap: 8px; width: 300px; margin-top: 32px; }
+.bar button { width: 80px; height: 40px; border: 0; background: #eee; }
+.raised { position: absolute; left: 176px; top: -8px; }
+.raised button { width: 56px; height: 56px; border-radius: 28px; background: #0052cc; color: #fff; }
+</style></head><body>
+<div class="shell">
+<nav class="side"><button>Home</button><button>Search</button><button>Library</button></nav>
+<main class="main"><button>New playlist</button><p>Your playlists appear here.</p></main>
+</div>
+<nav class="bar"><button>Home</button><button>Search</button><div class="raised"><button aria-label="New">+</button></div></nav>
+</body></html>
