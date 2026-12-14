@@ -137,6 +137,10 @@ struct A11yArgs {
     /// Skip these rules (repeatable or comma separated)
     #[arg(long = "ignore-rule", value_enum, value_delimiter = ',')]
     ignore_rules: Vec<Rule>,
+    /// Only errors of these rules fail the run; errors of the others are still
+    /// reported (repeatable or comma separated) [default: every rule]
+    #[arg(long = "fail-on", value_enum, value_delimiter = ',')]
+    fail_on: Vec<Rule>,
     /// Print every rule, its severity and the document it implements, and exit
     #[arg(long)]
     list_rules: bool,
@@ -244,10 +248,15 @@ struct LayoutArgs {
     /// Skip these rules (repeatable or comma separated)
     #[arg(long = "ignore-rule", value_enum, value_delimiter = ',')]
     ignore_rules: Vec<Rule>,
+    /// Only errors of these rules fail the run; errors of the others are still
+    /// reported (repeatable or comma separated) [default: every rule]
+    #[arg(long = "fail-on", value_enum, value_delimiter = ',')]
+    fail_on: Vec<Rule>,
     /// Print every rule, its severity and the document it implements, and exit
     #[arg(long)]
     list_rules: bool,
-    /// Also check contrast in these themes: `dark` (prefers-color-scheme), or
+    /// Also check contrast (and the --state states), focus-visible and
+    /// focus-obscured in these themes: `dark` (prefers-color-scheme), or
     /// NAME:ATTRIBUTE=VALUE set on <html> (`dark:data-theme=dark`,
     /// `dark:class=dark`) (repeatable or comma separated)
     #[arg(long = "theme", value_delimiter = ',')]
@@ -602,15 +611,29 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
 }
 
 fn list_rules(a11y: bool) {
+    println!(
+        "{:<16} {:<8} {:<7} DESCRIPTION",
+        "RULE", "SEVERITY", "CHROME"
+    );
     for rule in Rule::ALL.into_iter().filter(|r| r.is_a11y() == a11y) {
+        let agreement = rule.agreement();
         println!(
-            "{:<16} {:<8} {}\n{:<25} {}",
+            "{:<16} {:<8} {:<7} {}\n{:<33} {}",
             rule.name(),
             rule.severity().name(),
+            agreement.as_ref().map_or("-".into(), |a| a.percent()),
             rule.help(),
             "",
             rule.source().unwrap_or("heuristic: no standard defines it")
         );
+        let chrome = match &agreement {
+            Some(a) => format!(
+                "agrees with Chrome on {} of {} {}",
+                a.agreed, a.of, a.measure
+            ),
+            None => "not benchmarked against Chrome".into(),
+        };
+        println!("{:<33} {chrome}", "");
     }
     if !a11y {
         for stress in Stress::ALL {
@@ -619,11 +642,27 @@ fn list_rules(a11y: bool) {
     }
 }
 
+fn check_fail_on(fail_on: &[Rule], a11y: bool) -> Result<()> {
+    if let Some(rule) = fail_on.iter().find(|r| r.is_a11y() != a11y) {
+        let (owner, this) = if a11y {
+            ("layout", "a11y")
+        } else {
+            ("a11y", "layout")
+        };
+        bail!(
+            "--fail-on {}: `cssdiff {owner}` checks this rule, not `cssdiff {this}`",
+            rule.name()
+        );
+    }
+    Ok(())
+}
+
 fn run_layout(args: LayoutArgs) -> Result<bool> {
     if args.list_rules {
         list_rules(false);
         return Ok(false);
     }
+    check_fail_on(&args.fail_on, false)?;
     let start = Instant::now();
     let site = args.site.as_deref().expect("clap requires the site");
     let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
@@ -697,6 +736,7 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let output = Output {
         baseline: args.baseline.as_deref(),
         write_baseline: args.write_baseline.as_deref(),
+        fail_on: &args.fail_on,
         json: args.json,
     };
     output.report(checked, &viewports, start)
@@ -705,6 +745,7 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
 struct Output<'a> {
     baseline: Option<&'a Path>,
     write_baseline: Option<&'a Path>,
+    fail_on: &'a [Rule],
     json: bool,
 }
 
@@ -739,13 +780,26 @@ impl Output<'_> {
             print!("{}", report.to_text());
         }
         let errors = report.count(Severity::Error);
+        let blocking = report
+            .pages
+            .iter()
+            .flat_map(|p| &p.findings)
+            .filter(|f| f.severity == Severity::Error)
+            .filter(|f| self.fail_on.is_empty() || self.fail_on.contains(&f.rule))
+            .count();
+        let non_blocking = if self.fail_on.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} non-blocking)", errors - blocking)
+        };
         let skipped: usize = report.pages.iter().map(|p| p.skipped.len()).sum();
         let layouts: usize = report.pages.iter().map(|p| p.layouts).sum();
         eprintln!(
-            "{} page(s) × {} viewport(s): {} error(s), {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
+            "{} page(s) × {} viewport(s): {} error(s){}, {} warning(s), {} uncertain, {} unverified, {} skipped, {} fixed; {} layouts in {:.0?}",
             report.pages.len(),
             viewports.len(),
             errors,
+            non_blocking,
             report.count(Severity::Warning),
             report.count(Severity::Uncertain),
             report.count(Severity::Unverified),
@@ -754,7 +808,7 @@ impl Output<'_> {
             layouts,
             start.elapsed()
         );
-        Ok(self.write_baseline.is_none() && errors > 0)
+        Ok(self.write_baseline.is_none() && blocking > 0)
     }
 }
 
@@ -763,6 +817,7 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
         list_rules(true);
         return Ok(false);
     }
+    check_fail_on(&args.fail_on, true)?;
     let start = Instant::now();
     let site = args.site.as_deref().expect("clap requires the site");
     let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
@@ -786,6 +841,7 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
     let output = Output {
         baseline: args.baseline.as_deref(),
         write_baseline: args.write_baseline.as_deref(),
+        fail_on: &args.fail_on,
         json: args.json,
     };
     output.report(checked, &viewports, start)
