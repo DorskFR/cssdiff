@@ -5,7 +5,10 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
+use cssdiff::baseline::RunRecord;
+use cssdiff::config::Constraints;
 use cssdiff::diff::{Options, Sources, diff_page};
+use cssdiff::hashes::Hashes;
 use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity, Stress, Theme};
 use cssdiff::page::{Source, base_prefix};
 use cssdiff::report::{PageError, Report};
@@ -150,12 +153,24 @@ struct A11yArgs {
     /// of every element a screen reader lists
     #[arg(long, conflicts_with_all = ["baseline", "write_baseline"])]
     tree: bool,
-    /// Ignore the findings recorded in this file; report the ones that are gone
+    /// Ignore the findings recorded in this file unless they got worse;
+    /// report the ones that are gone or better
     #[arg(long, conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
-    /// Record the current findings in this file and exit 0
+    /// With --baseline: rewrite it with this run's findings. Refused (exit 2)
+    /// on a new or worse finding, or when this run checks less than the one
+    /// that wrote it
+    #[arg(long, requires = "baseline")]
+    baseline_write: bool,
+    /// Record the current findings in this file and exit 0; onto an existing
+    /// file, refused like --baseline-write
     #[arg(long)]
     write_baseline: Option<PathBuf>,
+    /// Scoped-style hash in class or `data-` attribute names, left out of
+    /// baseline keys: `#` is the hash, `*` a kept part, e.g. `css-#`
+    /// (repeatable or comma separated; added to the defaults)
+    #[arg(long = "hash-class", value_delimiter = ',')]
+    hash_classes: Vec<String>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -197,10 +212,17 @@ struct TokensArgs {
     /// Values listed per category in the text report (0: all)
     #[arg(long, default_value_t = 12)]
     top: usize,
-    /// Ignore the findings recorded in this file; report the ones that are gone
+    /// Ignore the findings recorded in this file unless they got worse;
+    /// report the ones that are gone or better
     #[arg(long, conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
-    /// Record the current findings in this file and exit 0
+    /// With --baseline: rewrite it with this run's findings. Refused (exit 2)
+    /// on a new or worse finding, or when this run checks less than the one
+    /// that wrote it
+    #[arg(long, requires = "baseline")]
+    baseline_write: bool,
+    /// Record the current findings in this file and exit 0; onto an existing
+    /// file, refused like --baseline-write
     #[arg(long)]
     write_baseline: Option<PathBuf>,
     /// Print the report as JSON
@@ -291,16 +313,37 @@ struct LayoutArgs {
     /// Share of the viewport height that fixed and sticky bars may cover, in percent
     #[arg(long, default_value_t = 25.0)]
     sticky_max: f32,
+    /// JSON file of the constraints the site declares: action rows, repeated
+    /// actions, insets, single-line text, unique text, contrast exceptions
+    /// (docs/config.md)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Fail when contrast verified less than this percentage of the text it
+    /// checked, on any page, theme and viewport class; also prints the coverage
+    #[arg(long, value_parser = percent)]
+    require_contrast_coverage: Option<f32>,
     /// Directory of font files (ttf, otf, woff, woff2) used when a page's own
     /// fonts are missing (repeatable)
     #[arg(long = "font-dir")]
     font_dirs: Vec<PathBuf>,
-    /// Ignore the findings recorded in this file; report the ones that are gone
+    /// Ignore the findings recorded in this file unless they got worse;
+    /// report the ones that are gone or better
     #[arg(long, conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
-    /// Record the current findings in this file and exit 0
+    /// With --baseline: rewrite it with this run's findings. Refused (exit 2)
+    /// on a new or worse finding, or when this run checks less than the one
+    /// that wrote it
+    #[arg(long, requires = "baseline")]
+    baseline_write: bool,
+    /// Record the current findings in this file and exit 0; onto an existing
+    /// file, refused like --baseline-write
     #[arg(long)]
     write_baseline: Option<PathBuf>,
+    /// Scoped-style hash in class or `data-` attribute names, left out of
+    /// baseline keys: `#` is the hash, `*` a kept part, e.g. `css-#`
+    /// (repeatable or comma separated; added to the defaults)
+    #[arg(long = "hash-class", value_delimiter = ',')]
+    hash_classes: Vec<String>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -345,6 +388,14 @@ impl std::str::FromStr for WidthRange {
         }
         Ok(WidthRange { min, max, step })
     }
+}
+
+fn percent(s: &str) -> Result<f32, String> {
+    s.trim_end_matches('%')
+        .parse::<f32>()
+        .ok()
+        .filter(|p| (0.0..=100.0).contains(p))
+        .ok_or_else(|| format!("expected a percentage from 0 to 100, got {s:?}"))
 }
 
 fn jobs(jobs: Option<usize>) -> usize {
@@ -635,13 +686,24 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
         &categories,
         scale.as_ref(),
     );
+    let run = RunRecord {
+        command: "tokens".into(),
+        rules: categories.iter().map(|c| c.name().to_string()).collect(),
+        viewports: args.viewports.iter().map(Size::to_string).collect(),
+        ..RunRecord::default()
+    };
     if let Some(path) = &args.write_baseline
         && errors.is_empty()
     {
-        tokens::Baseline::of(&report).write(path)?;
+        tokens::Baseline::update(path, &report, &run)?;
     }
     if let Some(path) = &args.baseline {
-        tokens::Baseline::read(path)?.apply(&mut report);
+        let baseline = tokens::Baseline::read(path)?;
+        refuse_dropped(path, &baseline.dropped(&run))?;
+        if args.baseline_write && errors.is_empty() {
+            tokens::Baseline::update(path, &report, &run)?;
+        }
+        baseline.apply(&mut report);
     }
     if args.json {
         let out = WithErrors {
@@ -684,7 +746,11 @@ fn list_rules(a11y: bool) {
             agreement.as_ref().map_or("-".into(), |a| a.percent()),
             rule.help(),
             "",
-            rule.source().unwrap_or("heuristic: no standard defines it")
+            if rule.from_config() {
+                "declared in --config: see docs/config.md"
+            } else {
+                rule.source().unwrap_or("heuristic: no standard defines it")
+            }
         );
         let chrome = match &agreement {
             Some(a) => format!(
@@ -788,6 +854,36 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
         })
         .collect();
     options.stress = args.stress.clone();
+    if let Some(path) = &args.config {
+        options.constraints = Constraints::read(path)?;
+        options.constraints.check_selectors()?;
+    }
+    if args.require_contrast_coverage.is_some() && !options.rules.contains(&Rule::Contrast) {
+        bail!("--require-contrast-coverage needs the contrast rule");
+    }
+    let run = RunRecord {
+        command: "layout".into(),
+        rules: names(&options.rules),
+        fail_on: names(&args.fail_on),
+        themes: options
+            .themes
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect(),
+        states: options
+            .states
+            .iter()
+            .map(|s| s.name().to_string())
+            .collect(),
+        stress: options
+            .stress
+            .iter()
+            .map(|s| s.name().to_string())
+            .collect(),
+        device: device_name(args.device),
+        viewports: viewports.iter().map(Size::to_string).collect(),
+        constraints: options.constraints.ids(),
+    };
     let fonts = font_context(&args.font_dirs)?;
     let weights: Vec<u64> = pages.iter().map(|p| source.weight(p)).collect();
     let results = parallel_heaviest_first(&weights, jobs(args.jobs), |i| {
@@ -796,18 +892,50 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
     let output = Output {
         baseline: args.baseline.as_deref(),
+        baseline_write: args.baseline_write,
         write_baseline: args.write_baseline.as_deref(),
         fail_on: &args.fail_on,
         json: args.json,
+        run,
+        coverage: args.require_contrast_coverage,
+        hash_classes: &args.hash_classes,
     };
     output.report(checked, errors, &viewports, start)
 }
 
+fn names(rules: &[Rule]) -> Vec<String> {
+    rules.iter().map(|r| r.name().to_string()).collect()
+}
+
+fn device_name(device: Device) -> String {
+    use clap::ValueEnum;
+    device
+        .to_possible_value()
+        .map(|v| v.get_name().to_string())
+        .unwrap_or_default()
+}
+
+fn refuse_dropped(path: &Path, dropped: &[String]) -> Result<()> {
+    if !dropped.is_empty() {
+        bail!(
+            "baseline {} was written by a run that checked more: this run drops {}",
+            path.display(),
+            dropped.join("; ")
+        );
+    }
+    Ok(())
+}
+
 struct Output<'a> {
     baseline: Option<&'a Path>,
+    baseline_write: bool,
     write_baseline: Option<&'a Path>,
     fail_on: &'a [Rule],
     json: bool,
+    run: RunRecord,
+    /// `--require-contrast-coverage`
+    coverage: Option<f32>,
+    hash_classes: &'a [String],
 }
 
 impl Output<'_> {
@@ -819,19 +947,58 @@ impl Output<'_> {
         start: Instant,
     ) -> Result<bool> {
         layout::resolve_widths(&mut checked, viewports);
+        let mut hashes = Hashes::new(self.hash_classes)?;
+        let baseline = match self.baseline {
+            Some(path) => {
+                let baseline = Baseline::read(path, &hashes)?;
+                hashes = baseline.hashes().clone();
+                Some((path, baseline))
+            }
+            None => None,
+        };
+        if let Some(path) = self.write_baseline.filter(|p| p.exists()) {
+            hashes = Baseline::read(path, &hashes)?.hashes().clone();
+        }
+        for f in checked.iter_mut().flat_map(|p| p.findings.iter_mut()) {
+            f.anchor = hashes.normalise(&f.anchor);
+            f.fingerprint = hashes.normalise(&f.fingerprint);
+        }
         if let Some(path) = self.write_baseline
             && failed.is_empty()
         {
-            Baseline::of(&checked).write(path)?;
+            Baseline::update(path, &checked, self.run.clone(), &hashes)?;
         }
-        let fixed = match self.baseline {
-            Some(path) => Baseline::read(path)?.apply(&mut checked),
-            None => Vec::new(),
+        let comparison = match baseline {
+            Some((path, baseline)) => {
+                refuse_dropped(path, &baseline.dropped(&self.run))?;
+                if !baseline.measured() {
+                    eprintln!(
+                        "warning: baseline {} records no measures: worse findings are not caught until it is rewritten with --baseline-write",
+                        path.display()
+                    );
+                }
+                let unanchored = baseline.unanchored();
+                if unanchored > 0 && !self.baseline_write {
+                    eprintln!(
+                        "note: baseline {} knows {unanchored} finding(s) by structural path, which moves with unrelated edits: rewrite it with --baseline-write",
+                        path.display()
+                    );
+                }
+                if self.baseline_write && failed.is_empty() {
+                    Baseline::update(path, &checked, self.run.clone(), &hashes)?;
+                }
+                Some(baseline.apply(&mut checked))
+            }
+            None => None,
         };
         let report = LayoutReport {
             viewports: viewports.iter().map(Size::to_string).collect(),
             pages: checked,
-            fixed,
+            fixed: comparison
+                .as_ref()
+                .map(|c| c.fixed.clone())
+                .unwrap_or_default(),
+            baseline: comparison,
         };
         for page in &report.pages {
             for w in &page.warnings {
@@ -847,6 +1014,35 @@ impl Output<'_> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
             print!("{}{}", report.to_text(), PageError::to_text(&failed));
+            if self.coverage.is_some() {
+                print!("{}", coverage_text(&report));
+            }
+        }
+        let short: Vec<String> = match self.coverage {
+            Some(min) => report
+                .pages
+                .iter()
+                .flat_map(|p| p.coverage.iter().map(move |c| (p, c)))
+                .filter(|(_, c)| c.percent() + 0.001 < min)
+                .map(|(p, c)| {
+                    format!(
+                        "{}{} {}: {:.1}%",
+                        p.page,
+                        c.theme
+                            .as_deref()
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default(),
+                        c.viewport_class,
+                        c.percent()
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(min) = self.coverage
+            && !short.is_empty()
+        {
+            eprintln!("contrast coverage under {min}%: {}", short.join(", "));
         }
         let errors = report.count(Severity::Error);
         let blocking = report
@@ -878,8 +1074,53 @@ impl Output<'_> {
             start.elapsed()
         );
         fail_on_errors(&failed)?;
-        Ok(self.write_baseline.is_none() && blocking > 0)
+        Ok(self.write_baseline.is_none() && (blocking > 0 || !short.is_empty()))
     }
+}
+
+fn coverage_text(report: &LayoutReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for page in &report.pages {
+        for c in &page.coverage {
+            let reasons: Vec<String> = c
+                .reasons
+                .iter()
+                .filter(|(_, n)| **n > 0)
+                .map(|(r, n)| format!("{r} {n}"))
+                .collect();
+            writeln!(
+                out,
+                "coverage: {}{} {}: {} of {} verified ({:.1}%){}{}{}",
+                page.page,
+                c.theme
+                    .as_deref()
+                    .map(|t| format!(" [{t}]"))
+                    .unwrap_or_default(),
+                c.viewport_class,
+                c.verified,
+                c.checked,
+                c.percent(),
+                if reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!(", unverified: {}", reasons.join(", "))
+                },
+                if c.exceptions.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} by exception", c.exceptions.len())
+                },
+                if c.skipped == 0 {
+                    String::new()
+                } else {
+                    format!(", {} skipped", c.skipped)
+                }
+            )
+            .unwrap();
+        }
+    }
+    out
 }
 
 fn run_a11y(args: A11yArgs) -> Result<bool> {
@@ -904,15 +1145,27 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
             .collect(),
     );
     options.device = args.device;
+    let run = RunRecord {
+        command: "a11y".into(),
+        rules: names(&options.rules),
+        fail_on: names(&args.fail_on),
+        device: device_name(args.device),
+        viewports: viewports.iter().map(Size::to_string).collect(),
+        ..RunRecord::default()
+    };
     let results = parallel(pages.len(), jobs(args.jobs), |i| {
         cssdiff::a11y::check_page(&source, &pages[i], &viewports, &options)
     });
     let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
     let output = Output {
         baseline: args.baseline.as_deref(),
+        baseline_write: args.baseline_write,
         write_baseline: args.write_baseline.as_deref(),
         fail_on: &args.fail_on,
         json: args.json,
+        run,
+        coverage: None,
+        hash_classes: &args.hash_classes,
     };
     output.report(checked, errors, &viewports, start)
 }

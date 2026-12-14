@@ -9,6 +9,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use serde::{Deserialize, Serialize};
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 
+use crate::baseline::RunRecord;
 use crate::page::{Page, Size, Source};
 
 #[derive(
@@ -380,6 +381,10 @@ pub struct BaselineEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Baseline {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRecord>,
     pub findings: Vec<BaselineEntry>,
 }
 
@@ -623,10 +628,55 @@ impl Baseline {
         serde_json::from_str(&text).with_context(|| format!("parsing baseline {}", path.display()))
     }
 
-    pub fn of(report: &TokensReport) -> Baseline {
+    pub fn of(report: &TokensReport, run: &RunRecord) -> Baseline {
         let mut findings: Vec<BaselineEntry> = report.findings.iter().map(entry).collect();
         findings.sort();
-        Baseline { findings }
+        findings.dedup();
+        Baseline {
+            version: crate::baseline::VERSION,
+            run: Some(run.clone()),
+            findings,
+        }
+    }
+
+    pub fn dropped(&self, run: &RunRecord) -> Vec<String> {
+        self.run
+            .as_ref()
+            .map(|was| run.dropped_from(was))
+            .unwrap_or_default()
+    }
+
+    /// Writes the findings of `report` to `path`. Onto an existing baseline,
+    /// a new finding or a run checking less than the one that wrote it is refused.
+    pub fn update(path: &Path, report: &TokensReport, run: &RunRecord) -> Result<()> {
+        let fresh = Baseline::of(report, run);
+        if path.exists() {
+            let old = Baseline::read(path)?;
+            let dropped = old.dropped(run);
+            if !dropped.is_empty() {
+                bail!(
+                    "refusing to rewrite baseline {}: this run checks less than the one that wrote it (drops {})",
+                    path.display(),
+                    dropped.join("; ")
+                );
+            }
+            let known: BTreeSet<&BaselineEntry> = old.findings.iter().collect();
+            let new: Vec<String> = fresh
+                .findings
+                .iter()
+                .filter(|e| !known.contains(e))
+                .map(|e| format!("\n  new: {} {} {:?}", e.category.name(), e.value, e.kind))
+                .collect();
+            if !new.is_empty() {
+                bail!(
+                    "refusing to grow baseline {}: {} new finding(s); fix them instead{}",
+                    path.display(),
+                    new.len(),
+                    new.concat()
+                );
+            }
+        }
+        fresh.write(path)
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {

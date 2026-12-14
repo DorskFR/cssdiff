@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Container queries</title>
+<style>
+body { margin: 0; font: 16px/1.4 sans-serif; }
+main { padding: 8px; }
+section { margin: 0 0 8px; }
+.t { display: block; height: 4px; width: 10px; background: #333; }
+
+.a { container-type: inline-size; width: 50%; }
+@container (min-width: 300px) { .a .t { width: 40px; } }
+
+.outer { container: outer / inline-size; }
+.mid { container-type: inline-size; width: 200px; }
+@container outer (min-width: 500px) { .mid .t { width: 50px; } }
+
+.n1 { container-type: inline-size; }
+.n2 { container-type: inline-size; width: 60%; }
+@container (min-width: 400px) { .n1 > .n2 { padding-left: 50px; } }
+@container (min-width: 300px) { .n2 .t { width: 60px; } }
+
+.s { container-type: size; width: 200px; height: 120px; }
+@container (min-height: 100px) and (orientation: landscape) { .s .t { width: 70px; } }
+.s2 { container-type: size; width: 300px; }
+.s2 p { margin: 0; }
+@container (min-height: 1px) { .s2 .t { width: 75px; } }
+
+.i { container-type: inline-size; }
+@container (min-height: 0px) { .i .t { width: 80px; } }
+
+.p { container-type: inline-size; width: 250px; }
+@container (min-width: 200px) { .p::before { content: ""; display: block; width: 90px; height: 5px; background: #333; } }
+
+.e { container-type: inline-size; font-size: 20px; width: 30%; }
+@container (min-width: 16em) { .e .t { width: 33px; } }
+
+.row { display: flex; }
+.f { container-type: inline-size; }
+.g { flex: 1; }
+@container (max-width: 10px) { .f .t { width: 15px; } }
+
+.r { container: range / inline-size; width: 40%; }
+@container range (250px < width <= 400px) { .r .t { width: 44px; } }
+@container range not (width < 450px) { .r .t { width: 55px; } }
+@container range (width < 150px) or (width > 1000px) { .r .t { width: 66px; } }
+
+.v { container-type: inline-size; width: 45%; }
+@container (min-width: 25vw) { .v .t { width: 77px; } }
+
+.h { container-type: inline-size; width: 50%; }
+@container (min-width: 300px) { .h .t { height: 20px; } }
+</style>
+</head>
+<body>
+<main>
+<section class="a"><span class="t"></span></section>
+<section class="outer"><div class="mid"><span class="t"></span></div></section>
+<section class="n1"><div class="n2"><span class="t"></span></div></section>
+<section class="s"><span class="t"></span></section>
+<section class="s2"><p>Size containers ignore their content height.</p><span class="t"></span></section>
+<section class="i"><span class="t"></span></section>
+<section class="p"></section>
+<section class="e"><span class="t"></span></section>
+<section class="row"><div class="f"><span class="t"></span><p>content wider than nothing</p></div><div class="g">rest</div></section>
+<section class="r"><span class="t"></span></section>
+<section class="v"><span class="t"></span></section>
+<section class="h"><span class="t"></span><p>After a block whose height follows a query.</p></section>
+</main>
+</body>
+</html>

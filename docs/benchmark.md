@@ -158,6 +158,26 @@ Elements Chrome renders, except SVG content and `<br>`, per (page, width, elemen
 
 The 4 are one code line's right edge: 1 px from its frame header's in cssdiff, 9.4 px in Chrome, past `--align-tolerance`. The site had no `overlap`, `clipped` or `tap-target` findings: its small header links are spaced more than 24 px apart, which WCAG 2.5.8 accepts. Those rules are checked by fixture tests.
 
+### Hit areas and text rows
+
+`tap-target` measures a target by its hit area: the border box and the `::before`/`::after` boxes that take pointer events, cut by `overflow: hidden` ancestors. `single-line` counts visual rows. `bench/chrome-targets.mjs` measures both in Chrome: each target's hit area is the box of the 1 px samples where `elementFromPoint` lands on it, every other target taking no pointer events so that overlapping areas stay whole, and the rows are the text's client rects grouped by vertical centre. `bench/targets-check.py` compares them with `examples/hits.rs` and with the `single-line` findings:
+
+```sh
+cargo build --release --bin cssdiff --example hits
+node bench/chrome-targets.mjs SITE 390x844 button chrome.json mobile   # mobile: pointer coarse, hover none
+target/release/examples/hits SITE 390x844 mobile > hits.json
+target/release/cssdiff layout --json --device mobile -v 390x844 --config CONFIG --rule single-line SITE > layout.json
+python3 -I bench/targets-check.py chrome.json --hits hits.json --layout layout.json
+```
+
+| Corpus | Hit areas within 1 px | Overlapping pairs | Rows |
+|---|---|---|---|
+| `tests/fixtures/targets`, mobile and desktop | 18 of 18, both | same | |
+| `tests/fixtures/rows` | | | 6 of 6 (2 of 6 before rows) |
+| Six Tsumikit component pages (toggles, segmented controls, button groups, icon, option and split buttons), mobile | 26 of 49; the rest within 1.4 px but one | 18 in both, 1 only in cssdiff (a 0.5 px overlap), 6 only in Chrome (1 px, touching buttons) | 49 of 49 |
+
+Chrome's areas are whole sampled pixels, so fractional edges differ by up to 1.4 px; touching buttons share one sampled pixel. The one larger difference is a segment running past the viewport's right edge, where `elementFromPoint` cannot sample.
+
 ### Speed
 
 Same copy, every 4 px from 320 to 1440 (281 widths × 29 pages), one thread, CPU time:
@@ -193,6 +213,8 @@ FONT_DIR=FONTS bench/contrast.sh SITES.tsv      # writes bench/work/contrast/, S
 | generated (`bench/budget.py`) | 30 | `light,dark,night:data-theme=night` |
 
 The columns: true fail and true pass where both are definite (Chrome finds one flat background, cssdiff no image, gradient or positioned layer under the text) and agree; false positive where cssdiff fails text Chrome passes, false negative the reverse; unverified where cssdiff cannot tell and Chrome can (with how many of those fail in Chrome); uncertain where Chrome cannot tell (a gradient, an overlapping box, an image or `opacity` its API ignores). Precision and recall are for fails; the false-positive rate is false positives over everything passing in Chrome.
+
+Control labels (`tests/fixtures/contrast`: buttons in the browser's own font, nested spans, `summary`, `[role=button]`, links styled as buttons, disabled controls): the 8 elements both report agree, 5 failing and 3 passing. Button input values have no text node for Chrome's API; their computed colours in Chrome give the same ratios (2.81:1 and 6.62:1), and the disabled one is skipped by both.
 
 #### Clean corpus
 

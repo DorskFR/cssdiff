@@ -1,10 +1,15 @@
 pub mod a11y;
+pub mod baseline;
 pub mod checks;
+pub mod config;
+pub mod constraints;
+pub mod container;
 pub mod content;
 pub mod diff;
 pub mod emulate;
 pub mod fonts;
 pub mod geometry;
+pub mod hashes;
 pub mod lang;
 pub mod layout;
 pub mod lines;

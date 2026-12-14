@@ -255,7 +255,8 @@ fn missing_font_is_a_warning_not_a_pass() {
     assert_eq!(run.code, 0);
     assert!(findings(&run).is_empty());
     assert!(
-        run.stderr.contains("text with no font was not checked"),
+        run.stderr
+            .contains("text with no font was only checked for contrast"),
         "{}",
         run.stderr
     );
@@ -457,11 +458,21 @@ fn baseline_fails_only_on_new_findings() {
 
     let run = layout(
         site.path(),
-        &["--widths", "250..350", "--baseline", baseline],
+        &["--widths", "200..350", "--baseline", baseline],
     );
     assert_eq!(
         run.code, 0,
-        "a width shift keeps the finding known: {}",
+        "more widths keep the finding known: {}",
+        run.stderr
+    );
+    let run = layout(
+        site.path(),
+        &["--widths", "250..350", "--baseline", baseline],
+    );
+    assert_eq!(run.code, 2, "fewer widths check less: {}", run.stderr);
+    assert!(
+        run.stderr.contains("drops viewport 200x900"),
+        "{}",
         run.stderr
     );
 
@@ -1035,6 +1046,12 @@ fn controls_side_by_side_must_share_height_and_baseline() {
                 "error",
                 "html > body > div > button#c[2]",
                 "height differs from html > body > div > button"
+            ),
+            found(
+                "height.html",
+                "error",
+                "html > body > div > button#c[2]",
+                "text baseline differs from html > body > div > button"
             ),
         ]
     );

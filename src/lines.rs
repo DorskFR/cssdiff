@@ -108,7 +108,7 @@ fn block(
         .map_or((0.0, 0.0), |r| (r.x as f32, r.y as f32));
     let origin = (
         origin.0 + box_.border.left + box_.padding.left,
-        origin.1 + box_.border.top + box_.padding.top,
+        origin.1 + box_.border.top + box_.padding.top + layout.block_offset,
     );
 
     let mut missing_glyphs = false;

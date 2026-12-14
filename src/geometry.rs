@@ -7,7 +7,7 @@ use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::values::computed::Image;
 
-use crate::layout::{Hit, Options, Rule, Severity, in_code, normalize};
+use crate::layout::{Detail, Hit, Options, Rule, Severity, in_code, normalize};
 use crate::lines::{Block, is_cjk};
 use crate::page::{Page, Size};
 
@@ -42,7 +42,7 @@ impl Rect {
         })
     }
 
-    fn union(&self, other: &Rect) -> Rect {
+    pub(crate) fn union(&self, other: &Rect) -> Rect {
         let (x, y) = (self.x.min(other.x), self.y.min(other.y));
         Rect {
             x,
@@ -80,6 +80,9 @@ pub(crate) struct Element {
     pub(crate) label: String,
     pub(crate) tag: String,
     pub(crate) rect: Rect,
+    /// Where a pointer lands on the element: its border box and the visible
+    /// parts of `::before`/`::after` boxes that take pointer events.
+    pub(crate) hit: Rect,
     pub(crate) kind: Kind,
     /// Has a background, border or shadow: its edges are seen.
     pub(crate) panel: bool,
@@ -114,13 +117,13 @@ impl Element {
     }
 }
 
-fn within(outer: &str, inner: &str) -> bool {
+pub(crate) fn within(outer: &str, inner: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn related(a: &str, b: &str) -> bool {
+pub(crate) fn related(a: &str, b: &str) -> bool {
     within(a, b) || within(b, a)
 }
 
@@ -158,6 +161,37 @@ fn is_target(page: &Page, id: NodeId, tag: &str) -> bool {
 }
 
 const FAR: f32 = 1.0e7;
+
+fn hit_area(page: &Page, id: NodeId, rect: Rect, clip: Option<Rect>) -> Rect {
+    let Some(node) = page.doc.get_node(id) else {
+        return rect;
+    };
+    [node.before(), node.after()]
+        .into_iter()
+        .flatten()
+        .filter_map(|pseudo| {
+            let styles = page.doc.get_node(pseudo)?.primary_styles()?;
+            if styles.get_box().display.is_none()
+                || styles.clone_visibility() != Visibility::Visible
+                || value(&styles, LonghandId::PointerEvents) == "none"
+            {
+                return None;
+            }
+            let r = page.doc.get_client_bounding_rect(pseudo)?;
+            let r = Rect {
+                x: r.x as f32,
+                y: r.y as f32,
+                width: r.width as f32,
+                height: r.height as f32,
+            };
+            let r = match clip {
+                Some(c) => r.intersect(&c)?,
+                None => r,
+            };
+            (r.width >= 1.0 && r.height >= 1.0).then_some(r)
+        })
+        .fold(rect, |area, r| area.union(&r))
+}
 
 fn narrow(clip: Option<(Rect, usize)>, cut: Rect) -> Rect {
     match clip {
@@ -392,11 +426,17 @@ impl<'a> Model<'a> {
             if let Some(c) = own_clip {
                 hard_clip = Some((narrow(hard_clip, c), index));
             }
+            let hit = if kind == Kind::Target {
+                hit_area(page, id, rect, content_clip)
+            } else {
+                rect
+            };
             self.elements.push(Element {
                 node: id,
                 key: key.clone(),
                 label: label.clone(),
                 rect,
+                hit,
                 kind,
                 panel: has_panel(&styles),
                 visible,
@@ -474,6 +514,10 @@ impl<'a> Model<'a> {
         })
     }
 
+    pub(crate) fn blocks(&self) -> &[(&'a Block, usize)] {
+        &self.blocks
+    }
+
     pub(crate) fn keep_blocks(&mut self, keep: impl Fn(&Block) -> bool) {
         self.blocks.retain(|(b, _)| keep(b));
     }
@@ -525,8 +569,20 @@ impl Hits<'_> {
             label: label.to_string(),
             subject,
             margin,
+            detail: Detail::default(),
         });
     }
+}
+
+/// Every visible target's hit area at the resolved `size`, for benchmarks:
+/// `(path, area)`.
+pub fn hit_areas(page: &Page, size: Size) -> Vec<(String, Rect)> {
+    Model::new(page, size, &[])
+        .elements
+        .into_iter()
+        .filter(|e| e.kind == Kind::Target && e.visible)
+        .map(|e| (e.key, e.hit))
+        .collect()
 }
 
 pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
@@ -546,6 +602,8 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
     asym_padding(model, &mut hits);
     group_spacing(model, &mut hits);
     line_length(page, model, &mut hits);
+    hits.out
+        .extend(crate::constraints::hits(page, model, options));
     hits.out
 }
 
@@ -676,7 +734,7 @@ fn clipped(page: &Page, model: &Model, hits: &mut Hits) {
 }
 
 /// Truncation the author asked for: an ellipsis, or a clip that hides on purpose.
-fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -> bool {
+pub(crate) fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -> bool {
     let mut current = Some(element);
     while let Some(i) = current {
         let e = model.element(i);
@@ -699,7 +757,7 @@ fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -
 const WCAG_MINIMUM: f32 = 24.0;
 
 fn small_for(e: &Element, size: f32) -> bool {
-    e.rect.width < size || e.rect.height < size
+    e.hit.width < size || e.hit.height < size
 }
 
 fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
@@ -710,16 +768,38 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
         .filter(|e| e.kind == Kind::Target && e.visible)
         .collect();
     let small = |e: &Element| small_for(e, size);
+    let mut ambiguous: HashSet<&str> = HashSet::new();
+    for (i, t) in targets.iter().enumerate() {
+        for u in &targets[i + 1..] {
+            if (t.hit == t.rect && u.hit == u.rect) || related(&t.key, &u.key) {
+                continue;
+            }
+            let Some(common) = t.hit.intersect(&u.hit) else {
+                continue;
+            };
+            if common.width <= 0.5 || common.height <= 0.5 {
+                continue;
+            }
+            ambiguous.insert(&u.key);
+            hits.push(
+                Rule::TapTarget,
+                (&u.key, &u.label),
+                format!("hit area overlaps {}", t.label),
+                Some(-common.width.min(common.height)),
+                true,
+            );
+        }
+    }
     for t in &targets {
-        if !small(t) || in_sentence(page, model, t) {
+        if !small(t) || ambiguous.contains(t.key.as_str()) || in_sentence(page, model, t) {
             continue;
         }
-        let center = t.rect.center();
+        let center = t.hit.center();
         let crowded = targets.iter().any(|u| {
             !related(&t.key, &u.key)
-                && (u.rect.distance_to(center) < size / 2.0
+                && (u.hit.distance_to(center) < size / 2.0
                     || (small(u) && {
-                        let (x, y) = u.rect.center();
+                        let (x, y) = u.hit.center();
                         (x - center.0).hypot(y - center.1) < size
                     }))
         });
@@ -728,7 +808,7 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
                 Rule::TapTarget,
                 (&t.key, &t.label),
                 format!("smaller than {size}px"),
-                Some(t.rect.width.min(t.rect.height) - size),
+                Some(t.hit.width.min(t.hit.height) - size),
                 true,
             );
             if !small_for(t, WCAG_MINIMUM)

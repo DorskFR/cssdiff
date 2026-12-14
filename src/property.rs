@@ -38,12 +38,13 @@ pub fn all() -> Vec<Property> {
         .collect()
 }
 
-/// Stylo prefs Blitz leaves off for CSS Chrome supports: `:has()`, and
-/// properties Blitz parses without laying out. Set before any stylesheet is parsed.
+/// Stylo prefs Blitz leaves off for CSS Chrome supports: `:has()`, container
+/// queries, and properties Blitz parses without laying out. Set before any stylesheet is parsed.
 pub(crate) fn prefs() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
     });
 }
