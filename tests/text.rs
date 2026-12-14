@@ -431,3 +431,32 @@ span { display: contents; color: #999; }
     assert!((edges[1].1 - edges[2].0).abs() < 5.0, "{edges:?}");
     assert_eq!(edges[2].1, line.ink.right());
 }
+
+// Agrees with Chrome (bench/chrome-wrap.mjs, 300..1000:10).
+#[test]
+fn breaks_inside_hashes_paths_and_at_wbr_are_not_mid_word() {
+    let dir = site("deliberate.html");
+    let run = layout(
+        dir.path(),
+        &["-v", "500x900", "--rule", "overflow,mid-word"],
+    );
+    assert_eq!(
+        ids(&run),
+        vec![("error".into(), "mid-word".into(), "word".into())]
+    );
+}
+
+#[test]
+fn wbr_is_a_break_opportunity() {
+    let dir = site("deliberate.html");
+    let page = page_at(dir.path(), 500);
+    let blocks = blocks(&page);
+    let digits = lines(block(&blocks, "html > body > p#digits[3]"));
+    assert!(digits.len() > 1, "{digits:?}");
+    assert!(
+        digits[..digits.len() - 1]
+            .iter()
+            .all(|l| l.trim_end_matches('\u{200b}').ends_with(',')),
+        "{digits:?}"
+    );
+}

@@ -10,7 +10,8 @@ Chrome's verdicts, from its measurements:
   tap-target   "overlaps" on the later of two targets whose hit areas share
                more than 1 px each way (Chrome's areas are sampled on a 1 px
                grid: touching neighbours share a sampled row).
-  row-mismatch on the right one of two buttons side by side (0 to 32 px apart,
+  row-mismatch on the right one of two buttons or composite controls, members
+               of the same composite or of none, side by side (0 to 32 px apart,
                sharing half the shorter height) in one line: their common
                ancestor lays both branches side by side, and each box on the way
                down is in flow and a lone child or laid out side by side too:
@@ -84,7 +85,8 @@ def chrome_verdicts(page):
             bx, by, bw, bh = cb["box"]
             gap = bx - (ax + aw)
             shared = min(ay + ah, by + bh) - max(ay, by)
-            if -0.5 <= gap <= 32 and shared >= 0.5 * min(ah, bh) and not related(a, b) and one_line(ca, cb):
+            same = ca.get("group") == cb.get("group")
+            if -0.5 <= gap <= 32 and shared >= 0.5 * min(ah, bh) and same and not related(a, b) and one_line(ca, cb):
                 near.append((bx, b, cb))
         if not near:
             continue

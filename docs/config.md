@@ -18,7 +18,8 @@ A complete file: [examples/constraints.json](../examples/constraints.json).
     "insets": [{ "selector": "main > *", "min": 16, "max": 24 }],
     "single-line": [{ "scope": "nav", "selector": "a" }],
     "unique-text": [{ "selector": "header .title, h1" }],
-    "contrast-exceptions": [{ "selector": ".hero h2", "reason": "scrim reviewed" }]
+    "contrast-exceptions": [{ "selector": ".hero h2", "reason": "scrim reviewed" }],
+    "composites": [{ "selector": ".chip-field" }]
   }
 }
 ```
@@ -113,6 +114,14 @@ Two matching elements showing the same text fail, like a header title that repea
 | `reason` | required | Why: kept in the coverage report |
 
 Text that `contrast` reports `unverified` (over an image, a gradient, positioned content…) inside a matching element is verified by exception: its `unverified` finding is dropped, and it counts as verified in the coverage, listed with the reason. Text `contrast` can measure is still checked.
+
+### `composites`
+
+| Key | | Meaning |
+|---|---|---|
+| `selector` | required | Controls made of members, on top of `[role=radiogroup], [role=listbox], [role=toolbar], [role=tablist], [role=group]` |
+
+`row-mismatch` compares a composite control as one box with the controls beside it, and its members only with each other: a segmented control's 28 px segments are not compared with the 36 px button next to the control. Without a background, border or shadow the composite's box is the box around its controls.
 
 ## Findings
 

@@ -12,6 +12,8 @@ pub struct Constraints {
     pub single_line: Vec<SingleLine>,
     pub unique_text: Vec<UniqueText>,
     pub contrast_exceptions: Vec<ContrastException>,
+    /// Controls made of members, counted as one box by `row-mismatch`, on top of [`DEFAULT_COMPOSITE`].
+    pub composites: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,8 @@ pub struct ContrastException {
 pub const DEFAULT_SCOPE: &str = "html";
 pub const DEFAULT_ITEM: &str = "li, tr, [role=row], [role=listitem]";
 pub const DEFAULT_ICON: &str = "svg, img, [role=img]";
+pub const DEFAULT_COMPOSITE: &str =
+    "[role=radiogroup], [role=listbox], [role=toolbar], [role=tablist], [role=group]";
 
 impl Constraints {
     pub fn is_empty(&self) -> bool {
@@ -92,6 +96,7 @@ impl Constraints {
             && self.single_line.is_empty()
             && self.unique_text.is_empty()
             && self.contrast_exceptions.is_empty()
+            && self.composites.is_empty()
     }
 
     pub fn read(path: &Path) -> Result<Constraints> {
@@ -117,6 +122,7 @@ impl Constraints {
                 "single-line",
                 "unique-text",
                 "contrast-exceptions",
+                "composites",
             ],
         )?;
         for (key, list) in c {
@@ -197,6 +203,10 @@ impl Constraints {
                             selector: required_selector(o, &path)?,
                         });
                     }
+                    "composites" => {
+                        let o = object(item, &path, &["selector"])?;
+                        out.composites.push(required_selector(o, &path)?);
+                    }
                     _ => {
                         let o = object(item, &path, &["selector", "reason"])?;
                         let reason = string(o, &path, "reason")?
@@ -258,6 +268,9 @@ impl Constraints {
                 c.selector
             ));
         }
+        for c in &self.composites {
+            out.push(format!("composites selector {c}"));
+        }
         out.sort();
         out
     }
@@ -312,6 +325,9 @@ impl Constraints {
                 format!("constraints.contrast-exceptions[{i}].selector"),
                 &c.selector,
             ));
+        }
+        for (i, c) in self.composites.iter().enumerate() {
+            out.push((format!("constraints.composites[{i}].selector"), c));
         }
         out
     }
@@ -490,11 +506,12 @@ mod tests {
                 "insets": [{{"scope": "section{h}", "selector": "{l}", "max": 8}}],
                 "single-line": [{{"scope": "nav{h}", "selector": "{l}", "icon": "{n}"}}],
                 "unique-text": [{{"scope": "main{h}", "selector": "{n}"}}],
-                "contrast-exceptions": [{{"selector": "{l}", "reason": "r"}}]
+                "contrast-exceptions": [{{"selector": "{l}", "reason": "r"}}],
+                "composites": [{{"selector": "{l}"}}]
             }}}}"#
         ))
         .unwrap();
-        assert_eq!(c.selectors().len(), 13);
+        assert_eq!(c.selectors().len(), 14);
         assert!(c.selectors().iter().all(|(_, s)| s.contains(":has(")));
         c.check_selectors().unwrap();
         let bad = Constraints::parse(

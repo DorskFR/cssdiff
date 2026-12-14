@@ -7,6 +7,7 @@ use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::values::computed::Image;
 
+use crate::config::{Constraints, DEFAULT_COMPOSITE};
 use crate::layout::{Detail, Hit, Options, Rule, Severity, in_code, normalize};
 use crate::lines::{Block, is_cjk};
 use crate::page::{Page, Size};
@@ -84,6 +85,8 @@ pub(crate) struct Element {
     /// parts of `::before`/`::after` boxes that take pointer events.
     pub(crate) hit: Rect,
     pub(crate) kind: Kind,
+    /// `pointer-events` other than `none`: a pointer can land on it.
+    pub(crate) pointer: bool,
     /// Has a background, border or shadow: its edges are seen.
     pub(crate) panel: bool,
     pub(crate) visible: bool,
@@ -450,6 +453,7 @@ impl<'a> Model<'a> {
                 rect,
                 hit,
                 kind,
+                pointer: value(&styles, LonghandId::PointerEvents) != "none",
                 panel: has_panel(&styles),
                 visible,
                 reachable,
@@ -846,7 +850,7 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
     let targets: Vec<&Element> = model
         .elements
         .iter()
-        .filter(|e| e.kind == Kind::Target && e.visible)
+        .filter(|e| e.kind == Kind::Target && e.visible && e.pointer)
         .collect();
     let small = |e: &Element| small_for(e, size);
     let mut ambiguous: HashSet<&str> = HashSet::new();
@@ -980,28 +984,59 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
             children[p] += 1;
         }
     }
-    let controls: Vec<(usize, &Element)> = model
+    let composites: HashSet<usize> = composites(page, model, &hits.options.constraints);
+    let group = |mut i: usize| {
+        while let Some(p) = model.element(i).parent {
+            if composites.contains(&p) {
+                return Some(p);
+            }
+            i = p;
+        }
+        None
+    };
+    let visible = |(_, e): &(usize, &Element)| e.visible && !e.in_table;
+    let mut members: HashMap<usize, Rect> = HashMap::new();
+    for (i, e) in model.elements.iter().enumerate().filter(visible) {
+        if let Some(g) = group(i).filter(|_| e.is_button_like()) {
+            members
+                .entry(g)
+                .and_modify(|r| *r = r.union(&e.rect))
+                .or_insert(e.rect);
+        }
+    }
+    let controls: Vec<(usize, &Element, Rect, Option<usize>)> = model
         .elements
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.visible && !e.in_table && e.is_button_like())
+        .filter(visible)
+        .filter_map(|(i, e)| {
+            let rect = if !composites.contains(&i) {
+                e.is_button_like().then_some(e.rect)
+            } else if e.panel {
+                Some(e.rect)
+            } else {
+                members.get(&i).copied()
+            }?;
+            Some((i, e, rect, group(i)))
+        })
         .collect();
-    for &(ai, a) in &controls {
+    for &(ai, a, ar, ag) in &controls {
         let neighbour = controls
             .iter()
-            .filter(|(bi, b)| {
-                let gap = b.rect.x - a.rect.right();
-                let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
+            .filter(|(bi, b, br, bg)| {
+                let gap = br.x - ar.right();
+                let shared = ar.bottom().min(br.bottom()) - ar.y.max(br.y);
                 (-0.5..=32.0).contains(&gap)
-                    && shared >= 0.5 * a.rect.height.min(b.rect.height)
+                    && shared >= 0.5 * ar.height.min(br.height)
+                    && ag == *bg
                     && !related(&a.key, &b.key)
                     && one_line(page, model, &children, ai, *bi)
             })
-            .min_by(|x, y| x.1.rect.x.total_cmp(&y.1.rect.x));
-        let Some(&(bi, b)) = neighbour else {
+            .min_by(|x, y| x.2.x.total_cmp(&y.2.x));
+        let Some(&(bi, b, br, _)) = neighbour else {
             continue;
         };
-        let height = (a.rect.height - b.rect.height).abs();
+        let height = (ar.height - br.height).abs();
         if height >= 1.0 {
             hits.push(
                 Rule::RowMismatch,
@@ -1024,6 +1059,16 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
             }
         }
     }
+}
+
+/// Controls made of members: one box towards their neighbours.
+fn composites(page: &Page, model: &Model, constraints: &Constraints) -> HashSet<usize> {
+    std::iter::once(DEFAULT_COMPOSITE)
+        .chain(constraints.composites.iter().map(String::as_str))
+        .filter_map(|selector| page.doc.query_selector_all(selector).ok())
+        .flatten()
+        .filter_map(|n| model.index.get(&n).copied())
+        .collect()
 }
 
 fn left_aligned(page: &Page, block: &Block) -> bool {

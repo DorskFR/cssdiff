@@ -9,6 +9,10 @@ fn fixtures() -> PathBuf {
 
 /// `(rule, element, subject)` of every error on the `flow/` fixture page.
 fn errors(page: &str, rules: &str) -> Vec<(String, String, String)> {
+    errors_with(page, rules, &fixtures().join("flow/single-line.json"))
+}
+
+fn errors_with(page: &str, rules: &str, config: &Path) -> Vec<(String, String, String)> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("fonts")).unwrap();
     std::fs::copy(
@@ -18,10 +22,9 @@ fn errors(page: &str, rules: &str) -> Vec<(String, String, String)> {
     .unwrap();
     let file = dir.path().join(page);
     std::fs::copy(fixtures().join("flow").join(page), &file).unwrap();
-    let config = fixtures().join("flow/single-line.json");
     let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
         .args(["layout", "--json", "--rule", rules, "--config"])
-        .arg(&config)
+        .arg(config)
         .args(["-v", "390x844,1024x768"])
         .arg(&file)
         .output()
@@ -152,6 +155,78 @@ fn controls_of_one_row_through_wrappers_and_groups_still_fail() {
                 "row-mismatch",
                 short,
                 &format!("text baseline differs from {first}")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_composite_control_is_one_box_towards_its_neighbours() {
+    let row = "html > body > main > div.row";
+    assert_eq!(
+        errors("composite.html", "row-mismatch"),
+        [
+            error(
+                "row-mismatch",
+                &format!("{row}[2] > div#low.seg.low"),
+                &format!("height differs from {row}[2] > button")
+            ),
+            error(
+                "row-mismatch",
+                &format!("{row}[3] > div.seg > button#two[2]"),
+                &format!("height differs from {row}[3] > div.seg > button")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_composite_without_a_box_of_its_own_is_the_box_of_its_controls() {
+    let row = "html > body > main > div.row[4]";
+    assert_eq!(
+        errors("composite-strip.html", "row-mismatch"),
+        [error(
+            "row-mismatch",
+            &format!("{row} > button#next.primary"),
+            &format!("height differs from {row} > div.set")
+        )]
+    );
+}
+
+#[test]
+fn a_selector_from_the_config_makes_a_composite() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(&config, r#"{"constraints": {}}"#).unwrap();
+    let row = "html > body > main > div.row[4]";
+    assert!(
+        errors_with("composite.html", "row-mismatch", &config).contains(&error(
+            "row-mismatch",
+            &format!("{row} > div.chips > button"),
+            &format!("height differs from {row} > button")
+        ))
+    );
+    assert!(
+        !errors("composite.html", "row-mismatch")
+            .iter()
+            .any(|(_, element, _)| element.contains("chips"))
+    );
+}
+
+#[test]
+fn targets_without_pointer_events_are_not_tap_targets() {
+    assert_eq!(
+        errors("pointer.html", "tap-target"),
+        [
+            error(
+                "tap-target",
+                "html > body > main > div.stack.live[2] > span.cell > button",
+                "smaller than 24px"
+            ),
+            error(
+                "tap-target",
+                "html > body > main > div.stack.live[2] > span.cell[2] > button#e",
+                "smaller than 24px"
             ),
         ]
     );
