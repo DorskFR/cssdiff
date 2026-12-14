@@ -1,0 +1,85 @@
+name: artifacts
+
+on:
+  workflow_call:
+    inputs:
+      measure:
+        description: "runs per command: print the medians instead of checking the limits"
+        type: string
+        default: ""
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cssdiff-x86_64-linux-gnu
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64:2026.12.11-1
+          - name: cssdiff-aarch64-linux-gnu
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64:2026.12.11-1
+          - name: cssdiff-x86_64-linux-musl
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - name: cssdiff-aarch64-linux-musl
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - name: cssdiff-darwin-arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: bench/build-artifact.sh ${{ matrix.target }} ${{ matrix.name }}
+        env:
+          GLIBC_MAX: "2.28"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  budget:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cssdiff-x86_64-linux-gnu
+            os: ubuntu-24.04
+          - name: cssdiff-aarch64-linux-gnu
+            os: ubuntu-24.04-arm
+          - name: cssdiff-x86_64-linux-musl
+            os: ubuntu-24.04
+          - name: cssdiff-aarch64-linux-musl
+            os: ubuntu-24.04-arm
+          - name: cssdiff-darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.name }}
+          path: dist
+      - run: chmod +x dist/${{ matrix.name }}
+      - run: bench/budget.sh
+        env:
+          CSSDIFF: dist/${{ matrix.name }}
+          ARTIFACT: ${{ matrix.name }}
+          MEASURE: ${{ inputs.measure }}

@@ -1,0 +1,16 @@
+[
+  {
+    "name": "WCAG luminance exponent",
+    "file": "src/checks.rs",
+    "find": "((c + 0.055) / 1.055).powf(2.4)",
+    "replace": "((c + 0.055) / 1.055).powf(2.2)",
+    "test": "--lib checks::tests::wcag_ratios"
+  },
+  {
+    "name": "contrast ratio flare term",
+    "file": "src/checks.rs",
+    "find": "(la.max(lb) + 0.05) / (la.min(lb) + 0.05)",
+    "replace": "(la.max(lb) + 0.05) / (la.min(lb) + 0.1)",
+    "test": "--lib checks::tests::wcag_ratios"
+  }
+]

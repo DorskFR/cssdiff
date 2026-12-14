@@ -1,10 +1,9 @@
-FROM rust:1.99.1-alpine AS build
-RUN apk add --no-cache musl-dev python3
+FROM rust:1.99.1-slim-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-RUN cargo build --release
+RUN cargo build --release --locked
 
-FROM scratch
+FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /app/target/release/cssdiff /cssdiff
-USER 65532:65532
 ENTRYPOINT ["/cssdiff"]

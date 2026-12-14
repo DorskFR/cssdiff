@@ -1,0 +1,10 @@
+command	cssdiff-x86_64-linux-gnu	cssdiff-aarch64-linux-gnu	cssdiff-x86_64-linux-musl	cssdiff-aarch64-linux-musl	cssdiff-darwin-arm64
+layout	0.15	-	0.80	-	-
+layout-conditions	0.40	-	2.15	-	-
+layout-mobile	0.30	-	1.45	-	-
+layout-content	0.55	-	3.50	-	-
+a11y	0.10	-	0.30	-	-
+a11y-tree	0.10	-	0.35	-	-
+diff	0.55	-	3.90	-	-
+sweep	5.50	-	32.15	-	-
+sweep-dark-hover-focus	9.20	-	53.25	-	-

@@ -16,43 +16,20 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            name: cssdiff-linux-amd64
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            name: cssdiff-linux-arm64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            name: cssdiff-darwin-arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
-      - run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/cssdiff dist/${{ matrix.name }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.name }}
-          path: dist/${{ matrix.name }}
+  artifacts:
+    uses: ./.github/workflows/artifacts.yml
 
   release:
-    needs: build
-    runs-on: ubuntu-latest
+    needs: artifacts
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      - run: |
+          cp dist/cssdiff-x86_64-linux-musl dist/cssdiff-linux-amd64
+          cp dist/cssdiff-aarch64-linux-musl dist/cssdiff-linux-arm64
       - run: cd dist && sha256sum cssdiff-* > SHA256SUMS
       - run: |
           TAG="${{ inputs.tag }}"

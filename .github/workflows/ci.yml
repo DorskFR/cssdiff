@@ -2,19 +2,32 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      measure:
+        description: "runs per command: print the budget medians instead of checking the limits"
+        default: "5"
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release
-      - run: bench/budget.sh
+      - run: python3 -I bench/revert-proof.py --self-test
+
+  artifacts:
+    if: github.event.action != 'labeled' || github.event.label.name == 'measure-budget'
+    uses: ./.github/workflows/artifacts.yml
+    with:
+      measure: ${{ github.event.action == 'labeled' && '5' || inputs.measure || '' }}
