@@ -14,6 +14,22 @@ pub struct Report {
     pub pages: Vec<PageReport>,
     pub only_before: Vec<String>,
     pub only_after: Vec<String>,
+    pub errors: Vec<PageError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PageError {
+    pub page: String,
+    pub error: String,
+}
+
+impl PageError {
+    pub fn to_text(errors: &[PageError]) -> String {
+        errors
+            .iter()
+            .map(|e| format!("{}\n  error: {}\n", e.page, e.error))
+            .collect()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +187,7 @@ impl Report {
                 .unwrap();
             }
         }
+        out.push_str(&PageError::to_text(&self.errors));
         out
     }
 }

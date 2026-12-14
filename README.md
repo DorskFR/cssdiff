@@ -51,6 +51,8 @@ pricing.html
 
 Exit status: `0` identical, `1` differences, `2` error.
 
+A page that cannot be read or fetched, or that loads none of the stylesheets it links, is an error entry in the report (`errors` in JSON). Every other page is still reported, and the run exits `2`.
+
 ## Usage
 
 ### Gate a pull request
@@ -73,7 +75,7 @@ Sites rendered per request (Next.js, Remix, Rails) have no HTML on disk. Run bot
 cssdiff --routes /,/pricing,/blog/hello http://localhost:3001 http://localhost:3002
 ```
 
-`--routes` takes `/path` values or a file of routes, one per line. An HTTP status change counts as a difference. `url()` values on the server itself are compared by path.
+`--routes` takes `/path` values or a file of routes, one per line. A route is a path on the server: one that starts with `//` or holds a scheme is rejected. A server given with a path, `http://localhost:3001/app/`, prefixes every route: `/about` fetches `/app/about`. An HTTP status change counts as a difference. `url()` values on the server itself are compared by path.
 
 ### Compare layout values too
 
@@ -347,7 +349,7 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | Option | Default | Effect |
 |---|---|---|
 | `-v, --viewport` | `375x812,768x1024,1440x900` | Viewports compared |
-| `-b, --base` | none | URL prefix stripped from root-relative links |
+| `-b, --base` | none | URL path prefix the site is served under, stripped from root-relative links: `docs`, `/docs/` and `/docs` are the same; a scheme, `?` or `#` is rejected |
 | `-r, --routes` | none | Routes fetched from two `http://` servers |
 | `--timeout` | `30` | Seconds allowed per HTTP request |
 | `-p, --property` / `-i, --ignore` | all 249 physical longhands | Properties compared |
@@ -368,7 +370,7 @@ The full list is in `cssdiff --help`.
 
 ## How it works
 
-Each page is parsed into Blitz's headless DOM. `<link>` and `@import` load from disk. Stylo computes the cascade per viewport: specificity, `!important`, `@layer`, `@media`, `@supports`, custom properties, inheritance, `::before` and `::after`. Elements pair by structural path (`/html[1]/body[1]/main[1]`), not class names, so renamed classes with unchanged styles produce no diff.
+Each page is decoded by its BOM, then its `<meta charset>`, else as UTF-8, the same on disk and over HTTP, and parsed into Blitz's headless DOM. `<link>` and `@import` load from disk. Stylo computes the cascade per viewport: specificity, `!important`, `@layer`, `@media`, `@supports`, custom properties, inheritance, `::before` and `::after`. Elements pair by structural path (`/html[1]/body[1]/main[1]`), not class names, so renamed classes with unchanged styles produce no diff.
 
 On 24 random CSS edits to a real 28-page site, cssdiff found all 549 non-layout computed-style changes Chrome's `getComputedStyle()` found, and none it did not, in 0.42 s per comparison against 71 s per version for Chrome: [docs/benchmark.md](docs/benchmark.md).
 

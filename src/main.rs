@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 
 use cssdiff::diff::{Options, Sources, diff_page};
 use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity, Stress, Theme};
-use cssdiff::page::Source;
-use cssdiff::report::Report;
+use cssdiff::page::{Source, base_prefix};
+use cssdiff::report::{PageError, Report};
 use cssdiff::tokens::{self, Category};
 use cssdiff::{
     Device, Mode, Size, State, fonts, parallel, parallel_heaviest_first, property, site,
@@ -59,7 +59,7 @@ struct Cli {
     ignore: Vec<String>,
     /// URL path prefix the site is served under (e.g. `/docs` when pages link
     /// `/docs/assets/app.css`)
-    #[arg(short, long, default_value = "")]
+    #[arg(short, long, default_value = "", value_parser = base_prefix)]
     base: String,
     /// Which values to compare
     #[arg(short, long, value_enum, default_value_t = Mode::Computed)]
@@ -124,7 +124,7 @@ struct A11yArgs {
     #[arg(long, default_value_t = 30)]
     timeout: u64,
     /// URL path prefix the site is served under
-    #[arg(short, long, default_value = "")]
+    #[arg(short, long, default_value = "", value_parser = base_prefix)]
     base: String,
     /// The device the page is checked on
     #[arg(long, value_enum, default_value_t = Device::Desktop)]
@@ -176,7 +176,7 @@ struct TokensArgs {
     #[arg(long, default_value_t = 30)]
     timeout: u64,
     /// URL path prefix the site is served under
-    #[arg(short, long, default_value = "")]
+    #[arg(short, long, default_value = "", value_parser = base_prefix)]
     base: String,
     /// Viewport sizes, WIDTHxHEIGHT (repeatable or comma separated)
     #[arg(
@@ -224,7 +224,7 @@ struct LayoutArgs {
     #[arg(long, default_value_t = 30)]
     timeout: u64,
     /// URL path prefix the site is served under
-    #[arg(short, long, default_value = "")]
+    #[arg(short, long, default_value = "", value_parser = base_prefix)]
     base: String,
     /// The device the page is checked on
     #[arg(long, value_enum, default_value_t = Device::Desktop)]
@@ -464,16 +464,19 @@ fn run(cli: Cli) -> Result<bool> {
         lines: cli.lines,
         a11y: cli.a11y,
     };
-    let results = parallel(plan.pairs.len(), jobs(cli.jobs), |i| {
+    let name = |i: usize| {
         let (b, a) = &plan.pairs[i];
-        let name = if b == a {
+        if b == a {
             b.display().to_string()
         } else {
             format!("{} → {}", b.display(), a.display())
-        };
-        diff_page(&sources, b, a, &options).map(|d| Report::page(name, d))
+        }
+    };
+    let results = parallel(plan.pairs.len(), jobs(cli.jobs), |i| {
+        let (b, a) = &plan.pairs[i];
+        diff_page(&sources, b, a, &options).map(|d| Report::page(name(i), d))
     });
-    let pages = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let (pages, errors) = split_errors(results, name);
     let report = Report {
         viewports: cli.viewports.iter().map(Size::to_string).collect(),
         pages,
@@ -487,6 +490,7 @@ fn run(cli: Cli) -> Result<bool> {
             .iter()
             .map(|p| p.display().to_string())
             .collect(),
+        errors,
     };
 
     for page in &report.pages {
@@ -494,6 +498,7 @@ fn run(cli: Cli) -> Result<bool> {
             eprintln!("warning: {}: {w}", page.page);
         }
     }
+    print_errors(&report.errors);
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -510,12 +515,53 @@ fn run(cli: Cli) -> Result<bool> {
         elements,
         if report.has_differences() {
             format!("{changed} computed-style difference(s)")
-        } else {
+        } else if report.errors.is_empty() {
             "identical".to_string()
+        } else {
+            "no difference in the pages checked".to_string()
         },
         start.elapsed()
     );
+    fail_on_errors(&report.errors)?;
     Ok(report.has_differences())
+}
+
+fn split_errors<T>(
+    results: Vec<Result<T>>,
+    name: impl Fn(usize) -> String,
+) -> (Vec<T>, Vec<PageError>) {
+    let mut ok = Vec::new();
+    let mut errors = Vec::new();
+    for (i, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(value) => ok.push(value),
+            Err(e) => errors.push(PageError {
+                page: name(i),
+                error: format!("{e:#}"),
+            }),
+        }
+    }
+    (ok, errors)
+}
+
+fn print_errors(errors: &[PageError]) {
+    for e in errors {
+        eprintln!("error: {}: {}", e.page, e.error);
+    }
+}
+
+fn fail_on_errors(errors: &[PageError]) -> Result<()> {
+    if !errors.is_empty() {
+        bail!("{} page(s) could not be checked", errors.len());
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct WithErrors<'a, T> {
+    #[serde(flatten)]
+    report: &'a T,
+    errors: &'a [PageError],
 }
 
 /// The pages of one site: a directory, a file or a server's routes.
@@ -564,14 +610,15 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
         tokens::census_page(&source, &pages[i], &args.viewports, None)
             .map(|(c, w)| (pages[i].display().to_string(), c, w))
     });
+    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
     let mut census = tokens::Census::default();
-    for result in results {
-        let (page, c, warnings) = result?;
+    for (page, c, warnings) in checked {
         for w in warnings {
             eprintln!("warning: {page}: {w}");
         }
         census.merge(c);
     }
+    print_errors(&errors);
     let scale = match (&args.scale, &scale_file) {
         (_, Some(file)) => Some(tokens::file_scale(&census, file)?),
         (Some(_), None) => Some(tokens::site_scale(&census)),
@@ -584,20 +631,30 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
     let mut report = tokens::report(
         &census,
         &args.viewports,
-        pages.len(),
+        pages.len() - errors.len(),
         &categories,
         scale.as_ref(),
     );
-    if let Some(path) = &args.write_baseline {
+    if let Some(path) = &args.write_baseline
+        && errors.is_empty()
+    {
         tokens::Baseline::of(&report).write(path)?;
     }
     if let Some(path) = &args.baseline {
         tokens::Baseline::read(path)?.apply(&mut report);
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let out = WithErrors {
+            report: &report,
+            errors: &errors,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        print!("{}", report.to_text(args.top));
+        print!(
+            "{}{}",
+            report.to_text(args.top),
+            PageError::to_text(&errors)
+        );
     }
     let off = report.count(tokens::Kind::OffScale);
     eprintln!(
@@ -609,6 +666,7 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
         report.fixed.len(),
         start.elapsed()
     );
+    fail_on_errors(&errors)?;
     Ok(args.write_baseline.is_none() && off > 0)
 }
 
@@ -735,14 +793,14 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let results = parallel_heaviest_first(&weights, jobs(args.jobs), |i| {
         layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
     });
-    let checked = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
     let output = Output {
         baseline: args.baseline.as_deref(),
         write_baseline: args.write_baseline.as_deref(),
         fail_on: &args.fail_on,
         json: args.json,
     };
-    output.report(checked, &viewports, start)
+    output.report(checked, errors, &viewports, start)
 }
 
 struct Output<'a> {
@@ -756,11 +814,14 @@ impl Output<'_> {
     fn report(
         &self,
         mut checked: Vec<layout::PageLayout>,
+        failed: Vec<PageError>,
         viewports: &[Size],
         start: Instant,
     ) -> Result<bool> {
         layout::resolve_widths(&mut checked, viewports);
-        if let Some(path) = self.write_baseline {
+        if let Some(path) = self.write_baseline
+            && failed.is_empty()
+        {
             Baseline::of(&checked).write(path)?;
         }
         let fixed = match self.baseline {
@@ -777,10 +838,15 @@ impl Output<'_> {
                 eprintln!("warning: {}: {w}", page.page);
             }
         }
+        print_errors(&failed);
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let out = WithErrors {
+                report: &report,
+                errors: &failed,
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
-            print!("{}", report.to_text());
+            print!("{}{}", report.to_text(), PageError::to_text(&failed));
         }
         let errors = report.count(Severity::Error);
         let blocking = report
@@ -811,6 +877,7 @@ impl Output<'_> {
             layouts,
             start.elapsed()
         );
+        fail_on_errors(&failed)?;
         Ok(self.write_baseline.is_none() && blocking > 0)
     }
 }
@@ -840,14 +907,14 @@ fn run_a11y(args: A11yArgs) -> Result<bool> {
     let results = parallel(pages.len(), jobs(args.jobs), |i| {
         cssdiff::a11y::check_page(&source, &pages[i], &viewports, &options)
     });
-    let checked = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
     let output = Output {
         baseline: args.baseline.as_deref(),
         write_baseline: args.write_baseline.as_deref(),
         fail_on: &args.fail_on,
         json: args.json,
     };
-    output.report(checked, &viewports, start)
+    output.report(checked, errors, &viewports, start)
 }
 
 #[derive(serde::Serialize)]
@@ -876,14 +943,12 @@ fn print_trees(
         }
         anyhow::Ok(out)
     });
-    let trees: Vec<PageTree> = results
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let (trees, errors) = split_errors(results, |i| pages[i].display().to_string());
+    let trees: Vec<PageTree> = trees.into_iter().flatten().collect();
+    print_errors(&errors);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&trees)?);
+        fail_on_errors(&errors)?;
         return Ok(false);
     }
     for t in &trees {
@@ -903,6 +968,8 @@ fn print_trees(
             );
         }
     }
+    print!("{}", PageError::to_text(&errors));
+    fail_on_errors(&errors)?;
     Ok(false)
 }
 

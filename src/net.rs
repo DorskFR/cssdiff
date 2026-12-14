@@ -87,7 +87,7 @@ impl FileNetProvider {
         (
             Self {
                 root,
-                base: base.trim_end_matches('/').to_string(),
+                base: crate::page::path_prefix(base),
                 fetched: fetched.clone(),
             },
             fetched,
