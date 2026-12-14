@@ -34,3 +34,9 @@ body:focus,
 iframe:focus {
     outline-style: none;
 }
+
+input:is(:not([type]), [type="text" i], [type="search" i], [type="email" i], [type="url" i], [type="tel" i], [type="password" i]) {
+    padding-inline: 2px;
+    border-width: 2px;
+    width: var(--cssdiff-field-width, auto);
+}

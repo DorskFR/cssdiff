@@ -1,0 +1,42 @@
+[
+  {
+    "name": "clamp removed",
+    "file": "src/lib.rs",
+    "find": "width.max(320)",
+    "replace": "width",
+    "test": "narrow_widths_are_clamped",
+    "expect": "proven"
+  },
+  {
+    "name": "pattern no longer in the source",
+    "file": "src/lib.rs",
+    "find": "width.min(320)",
+    "replace": "width",
+    "test": "narrow_widths_are_clamped",
+    "expect": "not applied"
+  },
+  {
+    "name": "pattern found twice",
+    "file": "src/lib.rs",
+    "find": "pub fn",
+    "replace": "fn",
+    "test": "narrow_widths_are_clamped",
+    "expect": "not applied"
+  },
+  {
+    "name": "test does not cover the change",
+    "file": "src/lib.rs",
+    "find": "\"{pages} page(s)\"",
+    "replace": "\"{pages} pages\"",
+    "test": "narrow_widths_are_clamped",
+    "expect": "test still passes"
+  },
+  {
+    "name": "revert does not compile",
+    "file": "src/lib.rs",
+    "find": "width.max(320)",
+    "replace": "width.max(\"320\")",
+    "test": "narrow_widths_are_clamped",
+    "expect": "revert does not build"
+  }
+]

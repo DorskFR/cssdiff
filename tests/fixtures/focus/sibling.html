@@ -1,0 +1,10 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Focus sibling</title><style>
+body { margin: 0; font: 16px/1.4 "DejaVu Sans" }
+a { outline: none }
+.peer:focus + span { outline: 2px solid #005fcc }
+.later:focus ~ em { outline: 2px solid #005fcc }
+</style></head><body>
+<p><a href=/a class=peer>Peer</a> <span>hint</span></p>
+<p><a href=/b class=later>Later</a> <span>gap</span> <em>note</em></p>
+<p><a href=/c>Plain</a> <span>other</span></p>
+</body></html>

@@ -7,8 +7,8 @@
 //!
 //! It never matches `:focus-visible` and `:focus-within`. cssdiff focuses as a
 //! keyboard does, where `:focus-visible` matches wherever `:focus` does, so it
-//! becomes `:focus`. `:focus-within` becomes `:is(:focus, [FOCUS_WITHIN])`, of
-//! the same specificity, with the attribute set on the focused element's ancestors.
+//! becomes `:focus`. `:focus-within` becomes `:is(:focus, [FOCUS_WITHIN=on])`, of
+//! the same specificity, with the attribute `on` on the focused element's ancestors.
 
 use std::borrow::Cow;
 
@@ -111,7 +111,7 @@ pub fn focus(css: &str) -> Cow<'_, str> {
         } else {
             out.push_str(":is(:focus, [");
             out.push_str(FOCUS_WITHIN);
-            out.push_str("])");
+            out.push_str("=on])");
         }
         copied = end;
     }
@@ -146,7 +146,7 @@ mod tests {
     fn focus_pseudo_classes_become_matchable() {
         assert_eq!(
             focus("a:FOCUS-VISIBLE, .m:focus-within > ul, b:focus, c:focus-visibleish {}"),
-            "a:focus, .m:is(:focus, [data-cssdiff-focus-within]) > ul, b:focus, c:focus-visibleish {}"
+            "a:focus, .m:is(:focus, [data-cssdiff-focus-within=on]) > ul, b:focus, c:focus-visibleish {}"
         );
     }
 

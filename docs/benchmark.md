@@ -95,6 +95,23 @@ The 36 disagreements:
 | `<picture>` | Blitz's user-agent stylesheet makes `<picture>` `display: contents`, so its `<img>` becomes a flex or grid item even when the `<picture>` is `position: absolute`; Chrome's leaves it inline. cssdiff restores Chrome's rule. Not on this corpus: in a flex hero, the heading broke into 4 lines instead of Chrome's 2 |
 | `:lang()` selectors | Blitz never matches them; cssdiff rewrites `:lang(x)` to a match on the inherited `lang`. Without it, `word-break: keep-all` set through `:lang(ko)` is lost and Korean agreement drops to 72.8% |
 
+### Inline inputs and nowrap icons
+
+Two fixtures, same font, Chrome and settings as above. Before 0.12.0, blocks holding a `field-sizing: content` input or an icon in a `nowrap` run were skipped, and a default-width input was `min(available, 300px)` wide.
+
+| Fixture | Widths | Blocks | Same breaks |
+|---|---|---|---|
+| [`inline-inputs.html`](../tests/fixtures/text/inline-inputs.html): `field-sizing: content` inputs (value, placeholder, `min-width`, `max-width`, inside `pre-wrap`), default-width inputs (`size`, `border-box`, author `width`) | 200 to 600 every 4 px | 707 | 707 (100.0%) |
+| [`nowrap-icon.html`](../tests/fixtures/text/nowrap-icon.html): "Learn more" + icon in a `white-space: nowrap` run, icon at the start or end of the run, centred, indented, and the same text without the icon | 280 to 420 every 2 px | 497 | 497 (100.0%) |
+
+| | |
+|---|---|
+| Input widths | Blitz has no `field-sizing` and gives a text input `min(available, 300px)`. cssdiff sets Chrome's width: under `field-sizing: content` the value (else the placeholder) shaped in the input's font, 1 px when empty; otherwise `ceil(c × size + round(xMax − xMin) − c)` with `c = max(avg, round(avg))`, `avg` the OS/2 average character width and `xMin`/`xMax` the `head` bounding box. That formula matches Chrome's width for all 750 inputs measured: DejaVu Sans, DejaVu Sans Mono, Liberation Serif, Liberation Sans and Noto Sans, 8 to 32 px, `size` 1 to 33. Every input of the fixture is within 0.05 px of Chrome's width in DejaVu Sans, Liberation Serif and DejaVu Sans Mono |
+| Inputs wider than their line | With Liberation Serif or DejaVu Sans Mono, 2 of 707 blocks per font differ at 200 and 204 px, where a 208 px default input is wider than the line: the text after it breaks one word apart |
+| Nowrap runs holding an icon | Parley takes an inline box's wrap mode from the text before it, so it breaks between the icon and the rest of a `nowrap` run, or lets the run overflow instead of moving it down. cssdiff breaks such blocks again, ending the line before the run. Where that adds a line, Blitz's boxes are one line short and the block is skipped (`#end` at 286, 288 and 368 to 378 px); the icon's own box keeps Blitz's position |
+
+To reproduce, copy a fixture to `index.html` next to `fonts/DejaVuSans-Latin.woff2`, then run `examples/lines` and `bench/chrome-lines.mjs` on that directory and compare with `bench/lines-agreement.py`.
+
 ### Speed
 
 | | Wall time |
@@ -154,41 +171,146 @@ Same copy, every 4 px from 320 to 1440 (281 widths × 29 pages), one thread, CPU
 
 ### Contrast
 
-`bench/chrome-contrast.mjs` takes Chrome's own background colours for every text element Chrome shows, with DevTools' `CSS.getBackgroundColors` (the API behind its contrast picker): each element is scrolled into view, each of its text nodes is measured in an unstyled wrapper, then the element itself, and transitions are stopped before a theme is switched. `examples/contrast.rs` dumps cssdiff's ratio, threshold and certainty for the same elements. `bench/contrast-check.py` compares them element by element, failing or not.
+`bench/chrome-contrast.mjs` takes Chrome's own background colours for every text element Chrome shows, with DevTools' `CSS.getBackgroundColors` (the API behind its contrast picker): each element is scrolled into view, each of its text nodes is measured in an unstyled wrapper, then the element itself. Transitions and animations are stopped on every page, since Chrome otherwise reads some colours mid-transition from the UA style at load. With a state argument it forces `:hover` on every element at once, or `:focus` (with `:focus-visible`, and `:focus-within` on the ancestors) on each focusable control alone, as cssdiff does. `examples/contrast.rs` dumps cssdiff's ratio, threshold and certainty for the same elements; `bench/contrast-check.py` compares them element by element, with Chrome as the reference and "fails" as the positive class.
+
+`bench/contrast-break.py` then writes a broken copy of each site, and `bench/contrast-recall.py` scores what `cssdiff layout --rule contrast` reports on it. `bench/contrast.sh` runs all of it and prints the three tables below:
 
 ```sh
 (cd bench && npm ci)
-node bench/chrome-contrast.mjs SITE BASE 1280x800 light,dark,NAME:ATTR=VALUE bench/work/chrome-contrast.json
-cargo run --release --example contrast -- SITE BASE 1280x800 light,dark,NAME:ATTR=VALUE [FONT_DIR] > bench/work/contrast.json
-python3 -I bench/contrast-check.py bench/work/chrome-contrast.json bench/work/contrast.json
+cargo build --release --bin cssdiff --example contrast
+FONT_DIR=FONTS bench/contrast.sh SITES.tsv      # writes bench/work/contrast/, SEED=7 PAGES=6 PER_PAGE=12 SIZE=1280x800
 ```
 
-Where both are definite (Chrome finds one flat background, cssdiff no image, gradient or positioned layer under the text), at 1280x800:
+`SITES.tsv` has one line per site: name, directory, base path (`-` for none) and themes, the default first. `FONTS` held Noto Sans Regular, Bold and Italic and Noto Sans Mono Regular. The run below:
 
-| Site | Themes | Elements | Same verdict | Ratio within 0.05 | Opposite verdict | Failing in both |
-|---|---|---|---|---|---|---|
-| cctui documentation (Starlight, 29 pages) | 2 | 6,722 | 6,722 | 6,722 | 0 | 1 |
-| Tsumikit design system (SvelteKit, 119 pages) | 4 | 171,104 | 171,095 | 170,854 | 9 | 2,256 |
-| coverage.py HTML report (18 pages) | 2 | 57,512 | 57,498 | 57,484 | 14 | 9,432 |
-| generated spec reports (15 pages) | 2 | 5,348 | 5,348 | 5,338 | 0 | 0 |
-| three slide decks | 2 | 48 | 48 | 48 | 0 | 0 |
-| generated (`bench/budget.py`, 30 pages) | 3 | 5,490 | 5,490 | 5,490 | 0 | 390 |
+| Site | Pages | Themes |
+|---|---|---|
+| cctui documentation (Starlight) | 29 | `light,paper:data-theme=light` |
+| Tsumikit design system (SvelteKit) | 119 | `light,dark:data-theme=dark,solarized:data-theme=solarized,sepia:data-theme=sepia` |
+| coverage.py HTML report | 18 | `light,dark` |
+| generated spec reports (specs) | 15 | `light,dark` |
+| three slide decks | 1 each | `light,dark` |
+| generated (`bench/budget.py`) | 30 | `light,dark,night:data-theme=night` |
 
-The opposite verdicts, checked against Chrome's own `getComputedStyle()`:
+The columns: true fail and true pass where both are definite (Chrome finds one flat background, cssdiff no image, gradient or positioned layer under the text) and agree; false positive where cssdiff fails text Chrome passes, false negative the reverse; unverified where cssdiff cannot tell and Chrome can (with how many of those fail in Chrome); uncertain where Chrome cannot tell (a gradient, an overlapping box, an image or `opacity` its API ignores). Precision and recall are for fails; the false-positive rate is false positives over everything passing in Chrome.
 
-- coverage.py (14) and a Tsumikit attachment badge (2): Chrome's computed colours give cssdiff's ratio (`#eee` on `#351b1b` is 13.6:1, where Chrome's API says 1.16:1; `#939caa` on `#1f232c` is 5.6:1, where it says 1.92:1).
-- Tsumikit list items on one page (6: 4.27:1 in Chrome, 5.19:1 in cssdiff) and a field label (1) are not explained yet.
+#### Clean corpus
 
-Where only one side is definite:
+| Site | True fail | True pass | False positive | False negative | Unverified | Uncertain | Precision | Recall | False-positive rate |
+|---|---|---|---|---|---|---|---|---|---|
+| cctui | 1 | 6,721 | 0 | 0 | 246 (0 failing in Chrome) | 62 | 100.00% | 100.00% | 0.00% (0 of 6,721) |
+| tsumikit | 3,024 | 164,368 | 0 | 8 | 64 (24 failing in Chrome) | 4,204 | 100.00% | 99.74% | 0.00% (0 of 164,368) |
+| coverage.py | 9,432 | 42,730 | 0 | 14 | 0 (0 failing in Chrome) | 38 | 100.00% | 99.85% | 0.00% (0 of 42,730) |
+| specs | 0 | 5,348 | 0 | 0 | 0 (0 failing in Chrome) | 16 | n/a | n/a | 0.00% (0 of 5,348) |
+| deck-recipes | 0 | 34 | 0 | 0 | 4 (0 failing in Chrome) | 0 | n/a | n/a | 0.00% (0 of 34) |
+| deck-clientip | 0 | 44 | 0 | 0 | 4 (0 failing in Chrome) | 0 | n/a | n/a | 0.00% (0 of 44) |
+| deck-gantelet | 0 | 26 | 0 | 0 | 4 (0 failing in Chrome) | 0 | n/a | n/a | 0.00% (0 of 26) |
+| generated | 390 | 5,100 | 0 | 0 | 0 (0 failing in Chrome) | 0 | 100.00% | 100.00% | 0.00% (0 of 5,100) |
+| total | 12,847 | 224,371 | 0 | 22 | 322 (24 failing in Chrome) | 4,320 | 100.00% | 99.83% | 0.00% (0 of 224,371) |
 
-| | cctui | Tsumikit (per theme) | coverage.py | decks |
-|---|---|---|---|---|
-| cssdiff `unknown` (`unverified`), Chrome definite: text in a `position: fixed` or `absolute` box, whose backdrop cssdiff does not know | 123 | 16 | 0 | 1 |
-| Chrome cannot tell (an overlapping box), cssdiff definite | 31 | 284 | 19 | 0 |
-| Chrome's API ignores the image or `opacity` under the text, cssdiff measures it | 0 | 25 | 0 | 28 |
-| Both uncertain (text over an image) | 0 | 742 | 0 | 3 |
+```text
+Not paired, per site: named on a container of the text / only Chrome (failing in Chrome) / only cssdiff
+  cctui: 0 / 0 (0) / 0
+  tsumikit: 3,708 / 272 (2) / 224
+  coverage.py: 5,336 / 0 (0) / 1,920
+  specs: 0 / 0 (0) / 0
+  deck-recipes: 0 / 0 (0) / 0
+  deck-clientip: 0 / 0 (0) / 0
+  deck-gantelet: 0 / 0 (0) / 0
+  generated: 0 / 0 (0) / 0
+  total: 9,044 / 272 (2) / 2,144
+```
 
-Elements only one side lists: Tsumikit 56–62 cssdiff, 68 Chrome per theme; coverage.py 960 cssdiff (containers of links, none failing). cssdiff names the element whose style draws a run of text; when that is a container of Chrome's text node (a `<button>` holding a `<span>`), the pair is compared as one and counted with the same verdicts above.
+False-positive rate on the clean corpus: **0.00%** (0 of 224,371 readings passing in Chrome).
+
+The 22 false negatives, each checked against Chrome's `getComputedStyle()` and `elementsFromPoint()`:
+
+| Site | Readings | Cause | Right |
+|---|---|---|---|
+| coverage.py | 14 | Chrome's API puts white under `#eee` text that sits on `#351b1b` (1.16:1; the computed colours give 13.6:1) | cssdiff |
+| Tsumikit | 3 | an attachment badge (light, dark, solarized): the API says 1.92:1 (2.27:1 in solarized); `#939caa` on the badge's own `#1f232c` is cssdiff's 5.68:1 | cssdiff |
+| Tsumikit | 2 | a floating label made `position: absolute` by a `:has()` rule, over a `#3b3b3b` textarea: the rule does not apply in cssdiff, which reads the label in flow over `#0f1115` (6.82:1 instead of 4.04:1) | Chrome |
+| Tsumikit | 3 | sepia list items: the API's background (`#d6d9cd`) is not painted under the text once it is scrolled to the centre, only the body's `#f4ecd8` (5.19:1, cssdiff's value) | cssdiff |
+
+Unverified is mostly text in a `position: fixed` or `absolute` box, whose backdrop cssdiff does not know. "Not paired" counts elements one side names and the other does not: cssdiff names the element whose style draws a run of text, and when that is a container of Chrome's text node (a `<button>` holding a `<span>`), the pair is compared as one; every element coverage.py lists only in cssdiff holds text Chrome lists, and none fails.
+
+#### Broken corpus
+
+For each site, `bench/contrast-break.py` picks up to 6 pages and 12 targets per page with seed 7: leaf text elements on one flat background that pass in Chrome. Each gets one defect, an `!important` rule on its structural path:
+
+| Defect | What changes | Planted ratio |
+|---|---|---|
+| `step:R` | the text colour, moved toward or away from the background | R = 4.6, 4.4, 3.1, 2.9, 2.0 (4.6, and 4.4 or 3.1 on large text, must still pass) |
+| `alpha` | semi-transparent text | 2.5:1 once blended |
+| `hover`, `focus` | the colour under `:hover`, or `:focus` on a focusable control | 2.5:1 in that state only |
+| `theme` | the colour under one non-default theme | 2.5:1 in that theme only |
+| `gradient` | a `linear-gradient` behind the text | stops at 2.2:1 and 1.8:1 |
+| `image` | a `data:` SVG image behind the text | 1.5:1 |
+
+The same seed and clean Chrome readings give the same copy. Chrome's reading of each target, in the defect's theme or state, is the reference; the planted verdict must agree with it (it did for all 359 Chrome could read). Chrome reads gradients from their stops but cannot read the image, so image defects are left out of recall. cssdiff's verdict is a finding at the target's path in `cssdiff layout --rule contrast --state hover,focus --theme …`, under the defect's condition.
+
+| Site | Defects | Failing in Chrome | Caught (error) | Unverified | Missed | Recall | Recall, unverified counted | Must pass | False positive |
+|---|---|---|---|---|---|---|---|---|---|
+| cctui | 72 | 59 | 51 | 8 | 0 | 86.4% | 100.0% | 7 | 0 |
+| tsumikit | 72 | 60 | 48 | 7 | 5 | 80.0% | 91.7% | 6 | 0 |
+| coverage.py | 72 | 59 | 53 | 6 | 0 | 89.8% | 100.0% | 6 | 0 |
+| specs | 72 | 57 | 50 | 6 | 1 | 87.7% | 98.2% | 9 | 0 |
+| deck-recipes | 12 | 6 | 5 | 1 | 0 | 83.3% | 100.0% | 3 | 0 |
+| deck-clientip | 12 | 9 | 8 | 1 | 0 | 88.9% | 100.0% | 2 | 0 |
+| deck-gantelet | 12 | 9 | 7 | 2 | 0 | 77.8% | 100.0% | 1 | 0 |
+| generated | 72 | 59 | 52 | 7 | 0 | 88.1% | 100.0% | 7 | 0 |
+| total | 396 | 318 | 274 | 38 | 6 | 86.2% | 98.1% | 41 | 0 |
+
+| Defect | Defects | Failing in Chrome | Caught (error) | Unverified | Missed | Recall | Recall, unverified counted | Must pass | False positive |
+|---|---|---|---|---|---|---|---|---|---|
+| alpha | 35 | 34 | 34 | 0 | 0 | 100.0% | 100.0% | 0 | 0 |
+| focus | 29 | 29 | 29 | 0 | 0 | 100.0% | 100.0% | 0 | 0 |
+| gradient | 35 | 35 | 0 | 35 | 0 | 0.0% | 100.0% | 0 | 0 |
+| hover | 43 | 43 | 40 | 1 | 2 | 93.0% | 95.3% | 0 | 0 |
+| image | 36 | 0 | 0 | 0 | 0 | n/a | n/a | 0 | 0 |
+| step:2.0 | 38 | 38 | 37 | 1 | 0 | 97.4% | 100.0% | 0 | 0 |
+| step:2.9 | 36 | 36 | 36 | 0 | 0 | 100.0% | 100.0% | 0 | 0 |
+| step:3.1 | 38 | 36 | 35 | 1 | 0 | 97.2% | 100.0% | 2 | 0 |
+| step:4.4 | 35 | 32 | 32 | 0 | 0 | 100.0% | 100.0% | 3 | 0 |
+| step:4.6 | 36 | 0 | 0 | 0 | 0 | n/a | n/a | 36 | 0 |
+| theme | 35 | 35 | 31 | 0 | 4 | 88.6% | 88.6% | 0 | 0 |
+
+Recall on the broken corpus: **86.2%** (274 of 318 defects failing in Chrome reported as errors), 98.1% counting the 38 reported as unverified; no error on the 41 defects that must pass. cssdiff reports every gradient as unverified, since it does not read gradient stops; the other 3 are text whose backdrop cssdiff cannot tell (the Starlight table of contents twice, a slide paragraph). The 36 image defects, and one semi-transparent text for which Chrome returned no background, were all reported unverified.
+
+Every text element of the broken copies, by the same comparison as the clean corpus:
+
+| Site | True fail | True pass | False positive | False negative | Unverified | Uncertain | Precision | Recall | False-positive rate |
+|---|---|---|---|---|---|---|---|---|---|
+| cctui | 59 | 1,415 | 0 | 0 | 66 (2 failing in Chrome) | 42 | 100.00% | 100.00% | 0.00% (0 of 1,415) |
+| tsumikit | 207 | 8,407 | 0 | 2 | 0 (0 failing in Chrome) | 292 | 100.00% | 99.04% | 0.00% (0 of 8,407) |
+| coverage.py | 3,167 | 12,969 | 0 | 4 | 0 (0 failing in Chrome) | 44 | 100.00% | 99.87% | 0.00% (0 of 12,969) |
+| specs | 62 | 1,618 | 0 | 0 | 0 (0 failing in Chrome) | 24 | 100.00% | 100.00% | 0.00% (0 of 1,618) |
+| deck-recipes | 5 | 23 | 0 | 0 | 2 (0 failing in Chrome) | 8 | 100.00% | 100.00% | 0.00% (0 of 23) |
+| deck-clientip | 10 | 30 | 0 | 0 | 4 (0 failing in Chrome) | 4 | 100.00% | 100.00% | 0.00% (0 of 30) |
+| deck-gantelet | 9 | 9 | 0 | 0 | 4 (2 failing in Chrome) | 8 | 100.00% | 100.00% | 0.00% (0 of 9) |
+| generated | 134 | 925 | 0 | 0 | 0 (0 failing in Chrome) | 39 | 100.00% | 100.00% | 0.00% (0 of 925) |
+| total | 3,653 | 25,396 | 0 | 6 | 76 (4 failing in Chrome) | 461 | 100.00% | 99.84% | 0.00% (0 of 25,396) |
+
+```text
+Not paired, per site: named on a container of the text / only Chrome (failing in Chrome) / only cssdiff
+  cctui: 0 / 0 (0) / 0
+  tsumikit: 128 / 24 (0) / 16
+  coverage.py: 1,676 / 0 (0) / 682
+  specs: 0 / 0 (0) / 0
+  deck-recipes: 0 / 0 (0) / 0
+  deck-clientip: 0 / 0 (0) / 0
+  deck-gantelet: 0 / 0 (0) / 0
+  generated: 0 / 0 (0) / 0
+  total: 1,804 / 24 (0) / 698
+```
+
+The false negatives on the broken corpus, with their causes:
+
+| Where | Count | Cause |
+|---|---|---|
+| planted `theme` (3 Tsumikit nav badges, 1 specs list item) and `hover` (2 Tsumikit nav badges) | 6 | the text is in an anonymous block (an `inline-flex` badge, or inline text followed by a nested list). The theme and state passes restyle the page, which rebuilds the layout tree with new node ids for anonymous blocks, then keep only the blocks whose node id the base pass checked, so these are never judged. The base pass catches the same defects |
+| coverage.py | 4 | Chrome's API, as on the clean corpus |
+| Tsumikit floating label (light, dark) | 2 | the `:has()` rule, as on the clean corpus |
 
 The ratio formula is checked by unit tests against WCAG's own examples (`#777` on white is 4.48:1, `#767676` is 4.54:1).
 
@@ -204,7 +326,7 @@ The cctui documentation copy (29 pages × 3 viewports, fonts from `--font-dir`),
 | 0.8.0, `--theme dark --stress text-spacing,text-200` | 0.43 s | 2.24 s | 522 |
 | 0.8.0, `--device mobile` with the same (2 viewports) | 0.30 s | 1.45 s | 348 |
 
-`bench/budget.sh` runs every command and condition on the generated site (`layout` with themes, states, text and content stresses, `a11y`, `a11y --tree`, `cssdiff --a11y`) and fails when one takes over 3 s; CI runs it on every push.
+`bench/budget.sh` runs every command and condition on the generated site (`layout` with themes, states, text and content stresses, the 141-width sweep, `a11y`, `a11y --tree`, `cssdiff --a11y`), each against its own limit: see [the speed budget](#speed-budget).
 
 ### Accessible names
 
@@ -277,4 +399,104 @@ Where the time goes:
 - `focus-visible` focuses each control alone, one style pass per control (about 0.3 ms each, 1,524 controls here) instead of one layout for the whole page; with `--state focus` and a theme, again per theme. That is most of the difference.
 - Layout is no longer incremental: Blitz's incremental relayout kept lines from the previous viewport (0.1 to 0.3 s here).
 
-The published Linux binaries are built against musl, whose allocator makes them several times slower than these numbers on many threads.
+The musl release binaries are several times slower than these numbers: see [release binaries](#release-binaries).
+
+### Focus cost
+
+Focusing one control restyles only what depends on it: the `:focus-within` marker is set on its ancestors with a style snapshot, where Blitz's attribute setter restyled each ancestor's whole subtree, so the whole page, for every control.
+
+Forcing `:hover`, `:focus` or `:active` on every element keeps the width, so only what the restyle damaged is laid out again: a hover that changes colours keeps the layout, one that changes a size or a `display` lays out what it touched. Every resolve at a new width still lays out the whole page, where Blitz's incremental layout keeps stale lines. Pages start largest first: `integrate/` takes 6.3 s of the sweep on its own and was 27th of 29, so it held up the end.
+
+With `--font-dir`, the families of one `.ttc` file enter the `sans-serif` fallback list in file order. They came in hash order, so the Noto CJK fonts gave a different fallback face, and different findings, from one run to the next.
+
+On the cctui copy and the generated site (defaults, 141 widths, `--theme dark --state hover,focus`, `--theme dark,night:data-theme=night --state hover,focus,active`, the same with `--device mobile` and with `--stress text-spacing,text-200`), every finding is identical before and after.
+
+The cctui copy, 29 pages, `--font-dir` Noto CJK, glibc release builds, 10 threads, median of 5 runs alternating the two builds. The machine was otherwise idle for the 141-width sweep (load 6 to 8, from the runs themselves); another job used about a core during the other rows:
+
+| | before | after |
+|---|---|---|
+| `layout --widths 320..1440:8` (141 widths) | 11.31 s (55 s CPU) | 6.88 s (46 s CPU) |
+| `layout`, defaults | 0.43 s | 0.31 s |
+| `layout --theme dark --state hover,focus` | 0.54 s | 0.35 s |
+| `layout --theme dark,night:data-theme=night --state hover,focus,active` | 1.02 s | 0.61 s |
+| the same with `--device mobile` | 1.35 s | 1.06 s |
+| generated site, 141 widths | 3.12 s (25 s CPU) | 1.81 s (15 s CPU) |
+| generated site, 141 widths, `--theme dark --state hover,focus` | 5.75 s (44 s CPU) | 3.29 s (27 s CPU) |
+
+Where the sweep's CPU goes, summed over threads:
+
+| | before | after |
+|---|---|---|
+| style and layout at each width | 13 s | 15 s |
+| checks at each width | 8 s | 9 s |
+| `:hover` restyle and layout | 15 s | 5 s |
+| `:hover` checks | 4 s | 5 s |
+| focusing each control | 11 s | 12 s |
+
+The two profiles ran under different load, so the rows that did not change differ by a second or two.
+
+`--theme` judges `focus-visible` and `focus-obscured` again under each theme. At 141 widths, before this change (median of 3, load 4.5 to 5.7):
+
+| | no theme | `--theme dark` | the theme adds |
+|---|---|---|---|
+| `--rule focus-obscured` | 2.87 s (15 s CPU) | 8.27 s (40 s CPU) | its restyle and layout: 5.4 s (24 s CPU) |
+| `--rule focus-visible` | 3.83 s (21 s CPU) | 9.35 s (51 s CPU) | the same, plus focusing every control again: 5 s CPU |
+
+At the three default viewports, each theme adds about 0.1 s to `--rule focus-visible` (0.26 s, 0.35 s with `dark`, 0.52 s with `dark,paper:data-theme=light`).
+
+## Release binaries
+
+`bench/build-artifact.sh TARGET NAME` builds every release binary, in CI and in the release, through one reusable workflow (`.github/workflows/artifacts.yml`). The glibc binaries are built in `manylinux_2_28` (AlmaLinux 8) so they run on glibc 2.28 and newer; the script checks it with `objdump -T` and fails over `GLIBC_MAX`, and checks that the musl binaries are static.
+
+0.11.0, the generated site (`bench/budget.py`), median of 5, Intel i7-12700 with 10 threads, under other builds (load average 10 to 16):
+
+| | glibc (`manylinux_2_28` build) | musl (static) | musl / glibc |
+|---|---|---|---|
+| `layout`, defaults | 0.09 s | 0.50 s | 5.6× |
+| `layout -w 320..1440:8` (141 widths) | 3.65 s | 21.40 s | 5.9× |
+| `layout -w 320..1440:8 --theme dark --state hover,focus` | 6.12 s | 35.47 s | 5.8× |
+| `cssdiff --a11y --focus --hover` | 0.34 s | 2.57 s | 7.6× |
+
+The glibc binary built on glibc 2.28 runs as fast as one built on the host (141-width sweep 3.76 s, median of 5). The same table on the CI runners comes from the release artifacts: see the speed budget below.
+
+### Container image
+
+Both images built from 0.11.0, timed with `docker run` on the generated site, median of 5:
+
+| Image | Size | `layout` | 141-width sweep | `cssdiff --a11y` |
+|---|---|---|---|---|
+| musl on `scratch` (before 0.12.0) | 13.2 MB | 0.81 s | 25.46 s | 4.42 s |
+| glibc on `gcr.io/distroless/cc-debian12` (the `Dockerfile`) | 36.7 MB | 0.51 s | 6.58 s | 0.82 s |
+
+The same glibc binary on `debian:bookworm-slim` makes an 88.0 MB image.
+
+## Speed budget
+
+`bench/budget.sh` times nine commands on the generated 30-page site, each against its own limit in `bench/budget-limits.tsv`, one column per release binary. CI and the release run it on every Linux and macOS artifact before anything is published, and write a table per artifact to the job summary, with the runner's CPU.
+
+The gate is the previous release: CI downloads its binary of the same artifact and times both, alternating, on the same runner. A command more than 1.3× (+0.05 s) slower than the previous release fails, whatever the runner's hardware. GitHub's x86_64 runners differ in speed by up to 1.7× for the same binary (the 0.12.0 glibc sweep took 3.64 s on one run and 6.29 s on another), so absolute limits alone would fail at random. The absolute limits stay as a backstop, at 2.5× the CI median, for an artifact with no previous release. A command over either is rerun up to twice; the best time must fit.
+
+```sh
+bench/budget.sh                                              # target/release/cssdiff, this machine's glibc column
+CSSDIFF=dist/cssdiff-x86_64-linux-musl ARTIFACT=cssdiff-x86_64-linux-musl bench/budget.sh
+BASELINE=previous/cssdiff bench/budget.sh                    # also within 1.3× of a previous binary
+MEASURE=5 bench/budget.sh                                    # medians of 5 and 2.5× each, nothing checked
+```
+
+On the CI runners, `MEASURE=5` runs from the `measure-budget` label on a pull request or `gh workflow run ci.yml`. A limit is 2.5× the median of 5 on the CI runner.
+
+Limits (seconds), 2.5× the CI medians of 0.12.0 (`measure-budget` run on the release pull request):
+
+| command | x86_64 gnu | aarch64 gnu | x86_64 musl | aarch64 musl | darwin arm64 |
+|---|---|---|---|---|---|
+| `layout` | 0.30 | 0.35 | 0.75 | 1.40 | 0.35 |
+| `layout-conditions` (`--theme dark,night --state hover,focus,active --stress text-spacing,text-200`) | 1.00 | 1.10 | 2.20 | 4.20 | 1.10 |
+| `layout-mobile` (the same with `--device mobile`) | 0.70 | 0.75 | 1.70 | 3.05 | 0.85 |
+| `layout-content` (`--stress long,pseudo,numbers,no-media,none,one,many`) | 1.70 | 1.75 | 3.65 | 6.35 | 2.05 |
+| `a11y` | 0.15 | 0.15 | 0.40 | 0.75 | 0.20 |
+| `a11y-tree` | 0.15 | 0.15 | 0.45 | 0.70 | 0.20 |
+| `diff` (`cssdiff --a11y --focus --hover`) | 1.50 | 1.60 | 3.75 | 7.95 | 1.80 |
+| `sweep` (`-w 320..1440:8`, 141 widths) | 9.10 | 11.15 | 24.55 | 44.65 | 10.30 |
+| `sweep-dark-hover-focus` (the same with `--theme dark --state hover,focus`) | 15.60 | 18.60 | 40.95 | 81.95 | 18.90 |
+
+With limits taken from 0.10.0 the same way, the 0.11.0 glibc binary fails the sweep (4.05 s over 2.30 s) and the themed sweep (5.45 s over 3.00 s), the cost of judging focus one control at a time.

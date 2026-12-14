@@ -98,6 +98,18 @@ pub enum Source {
     },
 }
 
+impl Source {
+    /// Bytes of a page's HTML on disk, 0 over HTTP: a guess at how long it takes to check.
+    pub fn weight(&self, relative: &Path) -> u64 {
+        match self {
+            Source::Dir { root, .. } => {
+                std::fs::metadata(root.join(relative)).map_or(0, |m| m.len())
+            }
+            Source::Http { .. } => 0,
+        }
+    }
+}
+
 /// Chrome's user-agent rules where Blitz's differ.
 static CHROME_UA: std::sync::LazyLock<UserAgentStylesheet> =
     std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("chrome.css")));
@@ -115,7 +127,7 @@ pub struct Page {
     scheme: ColorScheme,
     size: Option<Size>,
     focused: Option<NodeId>,
-    focus_within: std::sync::OnceLock<bool>,
+    focus_within: Option<bool>,
     clock: f64,
 }
 
@@ -257,7 +269,7 @@ impl Page {
             scheme: ColorScheme::Light,
             size: None,
             focused: None,
-            focus_within: std::sync::OnceLock::new(),
+            focus_within: None,
             clock: 0.0,
         }
     }
@@ -267,6 +279,9 @@ impl Page {
         self.doc
             .set_viewport(Viewport::new(size.width, size.height, 1.0, self.scheme));
         self.settle(|doc, now| doc.resolve(now));
+        if crate::lines::size_fields(self) {
+            self.settle(|doc, now| doc.resolve(now));
+        }
         self.names = std::sync::OnceLock::new();
         let mut fetched = self.fetched.lock().unwrap();
         self.warnings.append(&mut fetched.stylesheet_warnings);
@@ -290,6 +305,14 @@ impl Page {
         if let Some(size) = self.size {
             self.resolve_at(size);
         }
+    }
+
+    /// Restyle at the same viewport, laying out again only what the restyle
+    /// damaged: a colour change keeps the layout.
+    pub fn restyle_damaged(&mut self) {
+        self.doc.set_incremental_layout(true);
+        self.restyle();
+        self.doc.set_incremental_layout(false);
     }
 
     pub fn set_root_attr(&mut self, name: &str, value: Option<&str>) {
@@ -366,29 +389,54 @@ impl Page {
 
     /// Focus `target` alone, as the keyboard would, and restyle without layout.
     pub(crate) fn focus_only(&mut self, target: Option<NodeId>) {
-        let within = *self.focus_within.get_or_init(|| {
-            self.css_sources()
-                .iter()
-                .any(|(css, _)| css.contains(crate::emulate::FOCUS_WITHIN))
-        });
-        let (old, new) = if within {
-            (self.ancestors(self.focused), self.ancestors(target))
-        } else {
-            (Vec::new(), Vec::new())
-        };
         let qual = blitz_dom::QualName::new(
             None,
             blitz_dom::Namespace::from(""),
             blitz_dom::LocalName::from(crate::emulate::FOCUS_WITHIN),
         );
-        {
-            let mut mutator = self.doc.mutate();
-            for &id in old.iter().filter(|id| !new.contains(id)) {
-                mutator.clear_attribute(id, qual.clone());
+        let within = match self.focus_within {
+            Some(within) => within,
+            None => {
+                let within = self
+                    .css_sources()
+                    .iter()
+                    .any(|(css, _)| css.contains(crate::emulate::FOCUS_WITHIN));
+                if within {
+                    let ids = self.elements();
+                    let mut mutator = self.doc.mutate();
+                    for id in ids {
+                        mutator.set_attribute(id, qual.clone(), "off");
+                    }
+                }
+                self.focus_within = Some(within);
+                within
             }
-            for &id in new.iter().filter(|id| !old.contains(id)) {
-                mutator.set_attribute(id, qual.clone(), "");
+        };
+        let (old, new) = if within {
+            (self.ancestors(self.focused), self.ancestors(target))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Toggled by hand: the mutator restyles the subtree of the node and of
+        // its parent. Stylo only sees a change to an attribute the element had.
+        let toggles = old
+            .iter()
+            .filter(|id| !new.contains(id))
+            .map(|&id| (id, false))
+            .chain(
+                new.iter()
+                    .filter(|id| !old.contains(id))
+                    .map(|&id| (id, true)),
+            );
+        for (id, on) in toggles {
+            self.doc.snapshot_node(id);
+            let Some(node) = self.doc.get_node_mut(id) else {
+                continue;
+            };
+            if let Some(data) = node.element_data_mut() {
+                data.attrs.set(qual.clone(), if on { "on" } else { "off" });
             }
+            node.mark_ancestors_dirty();
         }
         let focus = stylo_dom::ElementState::FOCUS;
         for (id, on) in [(self.focused, false), (target, true)] {
@@ -479,7 +527,7 @@ impl Page {
         styles_of(self.doc.get_node(node)?)
     }
 
-    pub(crate) fn set_flags(&mut self, flags: stylo_dom::ElementState, on: bool) {
+    fn elements(&self) -> Vec<NodeId> {
         let mut ids = Vec::new();
         let mut stack = vec![self.doc.root_node().id];
         while let Some(id) = stack.pop() {
@@ -491,7 +539,11 @@ impl Page {
             }
             stack.extend(node.children.iter().copied());
         }
-        for id in ids {
+        ids
+    }
+
+    pub(crate) fn set_flags(&mut self, flags: stylo_dom::ElementState, on: bool) {
+        for id in self.elements() {
             self.doc.snapshot_node_and(id, flags, |node| {
                 if let Some(data) = node.element_data_mut() {
                     data.element_state.set(flags, on);

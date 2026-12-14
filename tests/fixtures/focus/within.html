@@ -1,0 +1,10 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Focus within</title><style>
+body { margin: 0; font: 16px/1.4 "DejaVu Sans" }
+a, input { outline: none }
+.field { padding: 4px } .field:focus-within { outline: 2px solid #005fcc }
+.menu:focus-within .hint { outline: 2px solid #005fcc }
+</style></head><body>
+<div class=field><input aria-label=Search></div>
+<div class=menu><a href=/m>Menu</a><p class=hint>Hint</p></div>
+<p><a href=/a>After</a></p>
+</body></html>

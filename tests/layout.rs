@@ -1399,11 +1399,12 @@ fn breaks_the_engine_gets_wrong_are_skipped() {
         &[(
             "index.html",
             &page(
-                ".c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden} input{field-sizing:content}",
+                ".c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden} input, textarea{field-sizing:content}",
                 &format!(
                     "<p id=n>Read the <span style='white-space:nowrap'>{icon} changelog</span></p>\
                      <p id=s>Text <span style='position:absolute;white-space:nowrap'>{icon} label</span></p>\
                      <p id=f>Send <input value=1>, then confirm</p>\
+                     <p id=t>Note <textarea>1</textarea>, then confirm</p>\
                      <div id=c class=c>A summary clamped to two lines</div>"
                 ),
             ),
@@ -1416,12 +1417,8 @@ fn breaks_the_engine_gets_wrong_are_skipped() {
         vec![
             ("html > body > div#c.c".into(), "line-clamp".into()),
             (
-                "html > body > p#n".into(),
-                "white-space: nowrap around an inline box".into()
-            ),
-            (
-                "html > body > p#f[3]".into(),
-                "field-sizing: content".into()
+                "html > body > p#t[4]".into(),
+                "field-sizing: content on a <textarea>".into()
             ),
         ]
     );
@@ -1639,6 +1636,33 @@ fn contrast_is_checked_in_every_theme() {
 }
 
 #[test]
+fn text_in_an_anonymous_block_is_checked_in_themes_and_states() {
+    let site = one_page(
+        "body { background: #fff; color: #1f2328 }
+         @media (prefers-color-scheme: dark) { body { background: #151b23 } strong { color: #525457 } }
+         a { color: #0645ad } a:hover { color: #c8c8c8 }",
+        "<ol><li><strong>Bold lead</strong><ul><li>nested</li></ul></li>\
+         <li><a href=#x>Link lead</a><ul><li>nested</li></ul></li></ol>",
+    );
+    let run = layout(
+        site.path(),
+        &[
+            "-v", "600x800", "--rule", "contrast", "--theme", "dark", "--state", "hover",
+        ],
+    );
+    let found: Vec<(String, String)> = conditioned(&run).into_iter().map(|f| (f.3, f.4)).collect();
+    for (subject, condition) in [
+        ("2.28:1, needs 4.5:1 (#525457 on #151b23)", "dark"),
+        ("1.67:1, needs 4.5:1 (#c8c8c8 on #ffffff)", ":hover"),
+    ] {
+        assert!(
+            found.contains(&(subject.into(), condition.into())),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
 fn a_theme_the_css_ignores_is_skipped() {
     let site = one_page("", "<p>Plain</p>");
     let run = layout(site.path(), &["-v", "600x800", "--theme", "dark"]);
@@ -1690,6 +1714,27 @@ fn hover_only_content_is_reported_unless_focus_shows_it() {
             "warning".into(),
             "hover-only".into(),
             "html > body > div.card > div.actions".into(),
+            "shown on :hover, not on :focus or :focus-within".into(),
+            "".into()
+        )]
+    );
+}
+
+#[test]
+fn hover_that_only_resizes_a_box_is_laid_out_again() {
+    let site = one_page(
+        ".drawer .panel { height: 0; overflow: hidden } .drawer:hover .panel { height: 80px }
+         .note { color: #333 } .drawer:hover .note { color: #111 }",
+        "<div class=drawer><p class=note>Drawer</p><div class=panel><p>Inside</p></div></div>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "hover-only"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        conditioned(&run),
+        vec![(
+            "warning".into(),
+            "hover-only".into(),
+            "html > body > div.drawer > div.panel".into(),
             "shown on :hover, not on :focus or :focus-within".into(),
             "".into()
         )]

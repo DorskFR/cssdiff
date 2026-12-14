@@ -300,6 +300,41 @@ impl Rule {
             _ => Severity::Error,
         }
     }
+
+    /// Agreement with Chrome, from docs/benchmark.md.
+    pub fn agreement(self) -> Option<Agreement> {
+        let (agreed, of, measure) = match self {
+            Rule::MidWord
+            | Rule::LinkSplit
+            | Rule::ControlWrap
+            | Rule::LineStartPunct
+            | Rule::Orphan
+            | Rule::FrSpace => (8424, 8460, "text blocks' line breaks"),
+            Rule::Contrast => (246201, 246224, "text elements' contrast verdicts"),
+            Rule::RowMismatch => (216, 216, "findings, re-measured in Chrome's boxes"),
+            Rule::NearAlign => (275, 279, "findings, re-measured in Chrome's boxes"),
+            Rule::NoName | Rule::ImgAlt => (31, 31, "unnamed elements, and finds no other"),
+            _ => return None,
+        };
+        Some(Agreement {
+            agreed,
+            of,
+            measure,
+        })
+    }
+}
+
+pub struct Agreement {
+    pub agreed: u32,
+    pub of: u32,
+    pub measure: &'static str,
+}
+
+impl Agreement {
+    pub fn percent(&self) -> String {
+        let tenths = u64::from(self.agreed) * 1000 / u64::from(self.of);
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    }
 }
 
 /// No Apple or MDN document states it; WebKit zooms to `16 / font-size`.
@@ -644,7 +679,7 @@ pub fn check_page(
         let blocks = lines::blocks(&page);
         let all: Vec<&Block> = blocks.iter().collect();
         let mut model = geometry::Model::new(&page, size, &all);
-        let mut checked: Vec<NodeId> = Vec::new();
+        let mut checked: HashSet<String> = HashSet::new();
         let mut base: Vec<Hit> = Vec::new();
         for block in &blocks {
             if block.has_no_font() {
@@ -666,13 +701,10 @@ pub fn check_page(
                 continue;
             }
             base.extend(block_hits(&page, block, &view, options));
-            checked.push(block.node);
+            checked.insert(block.key.clone());
         }
-        model.keep_blocks(|b| checked.contains(&b.node));
-        let text: Vec<&Block> = blocks
-            .iter()
-            .filter(|b| checked.contains(&b.node))
-            .collect();
+        model.keep_blocks(|b| checked.contains(&b.key));
+        let text: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
         base.extend(geometry::hits(&page, &model, options));
         if options.on(Rule::Overflow) {
             base.extend(viewport_overflow(&page, size));
@@ -721,6 +753,11 @@ pub fn check_page(
             .filter(|h| h.rule.loses_content())
             .map(|h| (h.rule, h.key.clone(), h.subject.clone()))
             .collect();
+        let mut focus_base: BTreeSet<(Rule, String, String)> = base
+            .iter()
+            .filter(|h| h.rule == Rule::FocusObscured)
+            .map(|h| (h.rule, h.key.clone(), h.subject.clone()))
+            .collect();
         hits.extend(base.into_iter().map(|h| (index, None, h)));
         labels.extend(page.names().values().cloned());
         losses.push(loss.clone());
@@ -732,10 +769,7 @@ pub fn check_page(
                     name: &str,
                     hits: &mut Vec<(usize, Option<String>, Hit)>| {
             let blocks = lines::blocks(page);
-            let all: Vec<&Block> = blocks
-                .iter()
-                .filter(|b| checked.contains(&b.node))
-                .collect();
+            let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
             let model = geometry::Model::new(page, size, &all);
             if check {
                 for h in checks::contrast(page, &model, &all, dark) {
@@ -751,58 +785,58 @@ pub fn check_page(
                 .map(|e| e.key.clone())
                 .collect::<HashSet<String>>()
         };
-        let states_under =
-            |page: &mut Page,
-             theme: Option<&Theme>,
-             seen: &BTreeSet<(String, String)>,
-             layouts: &mut usize,
-             hits: &mut Vec<(usize, Option<String>, Hit)>| {
-                let prefix = theme.map_or(String::new(), |t| format!("{} ", t.name()));
-                let dark = matches!(theme, Some(Theme::Dark));
-                let visible = theme.is_none() && options.on(Rule::FocusVisible);
-                let focused = if visible || focus_contrast {
-                    checks::focus_each(
-                        page,
-                        &targets,
-                        &text,
-                        visible,
-                        focus_contrast.then_some(dark),
-                    )
-                } else {
-                    checks::Focused::default()
-                };
-                hits.extend(focused.visible.into_iter().map(|h| (index, None, h)));
-                for h in focused.contrast {
-                    if !seen.contains(&(h.key.clone(), h.subject.clone())) {
-                        hits.push((index, Some(format!("{prefix}:focus")), h));
-                    }
-                }
-                for state in [State::Hover, State::Active] {
-                    let wanted = match state {
-                        State::Hover => hover_contrast,
-                        _ => active,
-                    };
-                    if theme.is_none() || !wanted {
-                        continue;
-                    }
-                    page.set_flags(state.flags(), true);
-                    page.restyle();
-                    *layouts += 1;
-                    pass(
-                        page,
-                        true,
-                        dark,
-                        seen,
-                        &format!("{prefix}{}", state.name()),
-                        hits,
-                    );
-                    page.set_flags(state.flags(), false);
-                }
+        let states_under = |page: &mut Page,
+                            theme: Option<&Theme>,
+                            seen: &BTreeSet<(String, String)>,
+                            layouts: &mut usize,
+                            hits: &mut Vec<(usize, Option<String>, Hit)>|
+         -> Vec<Hit> {
+            let prefix = theme.map_or(String::new(), |t| format!("{} ", t.name()));
+            let dark = matches!(theme, Some(Theme::Dark));
+            let visible = options.on(Rule::FocusVisible);
+            let focused = if visible || focus_contrast {
+                checks::focus_each(
+                    page,
+                    &targets,
+                    &text,
+                    visible,
+                    focus_contrast.then_some(dark),
+                )
+            } else {
+                checks::Focused::default()
             };
+            for h in focused.contrast {
+                if !seen.contains(&(h.key.clone(), h.subject.clone())) {
+                    hits.push((index, Some(format!("{prefix}:focus")), h));
+                }
+            }
+            for state in [State::Hover, State::Active] {
+                let wanted = match state {
+                    State::Hover => hover_contrast,
+                    _ => active,
+                };
+                if theme.is_none() || !wanted {
+                    continue;
+                }
+                page.set_flags(state.flags(), true);
+                page.restyle_damaged();
+                *layouts += 1;
+                pass(
+                    page,
+                    true,
+                    dark,
+                    seen,
+                    &format!("{prefix}{}", state.name()),
+                    hits,
+                );
+                page.set_flags(state.flags(), false);
+            }
+            focused.visible
+        };
         let mut hover_only: Vec<Hit> = Vec::new();
         if hover {
             page.set_flags(State::Hover.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             let shown = pass(
                 &page,
@@ -818,11 +852,14 @@ pub fn check_page(
             page.set_flags(State::Hover.flags(), false);
         }
         if !targets.is_empty() {
-            states_under(&mut page, None, &contrast_base, &mut layouts, &mut hits);
+            for h in states_under(&mut page, None, &contrast_base, &mut layouts, &mut hits) {
+                focus_base.insert((h.rule, h.key.clone(), h.subject.clone()));
+                hits.push((index, None, h));
+            }
         }
         if !hover_only.is_empty() {
             page.set_flags(State::Focus.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             let focused = pass(&page, false, false, &contrast_base, ":focus", &mut hits);
             for h in hover_only.drain(..) {
@@ -834,7 +871,7 @@ pub fn check_page(
         }
         if active {
             page.set_flags(State::Active.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             pass(&page, true, false, &contrast_base, ":active", &mut hits);
             page.set_flags(State::Active.flags(), false);
@@ -843,23 +880,39 @@ pub fn check_page(
             let previous = apply_theme(&mut page, theme);
             page.restyle();
             layouts += 1;
-            if contrast {
+            let obscured = options.on(Rule::FocusObscured);
+            let mut seen = contrast_base.clone();
+            let mut focus_hits: Vec<Hit> = Vec::new();
+            if contrast || obscured {
                 let blocks = lines::blocks(&page);
-                let all: Vec<&Block> = blocks
-                    .iter()
-                    .filter(|b| checked.contains(&b.node))
-                    .collect();
+                let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
                 let model = geometry::Model::new(&page, size, &all);
-                let mut seen = contrast_base.clone();
-                for h in checks::contrast(&page, &model, &all, matches!(theme, Theme::Dark)) {
-                    seen.insert((h.key.clone(), h.subject.clone()));
-                    if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
-                        hits.push((index, Some(theme.name().to_string()), h));
+                if contrast {
+                    for h in checks::contrast(&page, &model, &all, matches!(theme, Theme::Dark)) {
+                        seen.insert((h.key.clone(), h.subject.clone()));
+                        if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
+                            hits.push((index, Some(theme.name().to_string()), h));
+                        }
                     }
                 }
-                drop(model);
-                if states {
-                    states_under(&mut page, Some(theme), &seen, &mut layouts, &mut hits);
+                if obscured {
+                    let bars = checks::bars(&page, &model, size);
+                    let padding = *padding.get_or_insert_with(|| scroll_padding(&page));
+                    focus_hits.extend(checks::focus_obscured(&page, &model, &bars, size, padding));
+                }
+            }
+            if states || !targets.is_empty() {
+                focus_hits.extend(states_under(
+                    &mut page,
+                    Some(theme),
+                    &seen,
+                    &mut layouts,
+                    &mut hits,
+                ));
+            }
+            for h in focus_hits {
+                if !focus_base.contains(&(h.rule, h.key.clone(), h.subject.clone())) {
+                    hits.push((index, Some(theme.name().to_string()), h));
                 }
             }
             revert_theme(&mut page, theme, previous);
@@ -872,10 +925,7 @@ pub fn check_page(
             page.restyle();
             layouts += 1;
             let blocks = lines::blocks(&page);
-            let all: Vec<&Block> = blocks
-                .iter()
-                .filter(|b| checked.contains(&b.node))
-                .collect();
+            let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
             let mut model = geometry::Model::new(&page, size, &all);
             let mut found = Vec::new();
             for block in &all {
@@ -1248,7 +1298,10 @@ fn block_hits(page: &Page, block: &Block, view: &View, options: &Options) -> Vec
     }
 
     let text_lines = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
-    if text_lines >= 2 && is_control(page, block.node) && !fills_its_line(page, block.node) {
+    if text_lines >= 2
+        && let Some(control) = owning_control(page, block.node)
+        && !fills_its_line(page, control)
+    {
         let full: f32 = lines.iter().map(|l| l.advance + l.hanging).sum::<f32>()
             - lines.last().map_or(0.0, |l| l.hanging);
         hit(
@@ -1325,27 +1378,106 @@ fn is_tag(page: &Page, node: NodeId, tag: &str) -> bool {
         .is_some_and(|d| &*d.name.local == tag)
 }
 
-/// The block is the control's own text, not a block nested inside it.
-fn is_control(page: &Page, node: NodeId) -> bool {
-    let Some(mut node) = page.doc.get_node(node) else {
-        return false;
-    };
-    if node.is_anonymous()
-        && let Some(parent) = node
-            .layout_parent
-            .get()
-            .or(node.parent)
-            .and_then(|id| page.doc.get_node(id))
-    {
-        node = parent;
+#[derive(PartialEq)]
+enum Control {
+    /// Labelled by the first block of text inside it, at any depth.
+    Button,
+    /// Labelled by its own text only.
+    Own,
+    /// Not labelled by the text inside it, like a link.
+    Other,
+}
+
+fn control(page: &Page, node: &blitz_dom::Node) -> Option<Control> {
+    let tag = &*node.element_data()?.name.local;
+    let role = node.attr(blitz_dom::local_name!("role"));
+    if matches!(tag, "button" | "summary") || matches!(role, Some("button" | "tab")) {
+        return Some(Control::Button);
     }
-    node.is_element()
-        && (node
-            .element_data()
-            .is_some_and(|d| matches!(&*d.name.local, "button" | "summary" | "label"))
-            || node
-                .attr(blitz_dom::local_name!("role"))
-                .is_some_and(|r| r == "button" || r == "tab"))
+    match tag {
+        "label" => Some(Control::Own),
+        "a" if page
+            .computed(node.id)
+            .is_some_and(|s| geometry::has_panel(&s))
+            && text_blocks(page, node.id, 2).len() == 1 =>
+        {
+            Some(Control::Button)
+        }
+        "a" | "input" | "select" | "textarea" => Some(Control::Other),
+        _ => None,
+    }
+}
+
+/// The control a block of text labels: its own text, or for a button the
+/// first block inside it, unless a paragraph, the button's description or
+/// another control holds the block.
+fn owning_control(page: &Page, block: NodeId) -> Option<NodeId> {
+    let doc = &page.doc;
+    let mut node = doc.get_node(block)?;
+    if node.is_anonymous() {
+        node = doc.get_node(node.layout_parent.get().or(node.parent)?)?;
+    }
+    match control(page, node) {
+        Some(Control::Button | Control::Own) => return Some(node.id),
+        Some(Control::Other) => return None,
+        None => {}
+    }
+    let mut between = vec![node];
+    let button = loop {
+        let parent = doc.get_node(between.last()?.parent?)?;
+        match control(page, parent) {
+            Some(Control::Button) => break parent,
+            Some(_) => return None,
+            None => between.push(parent),
+        }
+    };
+    let described = button
+        .attr(blitz_dom::local_name!("aria-describedby"))
+        .unwrap_or("");
+    let describes = |n: &blitz_dom::Node| {
+        n.attr(blitz_dom::local_name!("id"))
+            .is_some_and(|id| described.split_whitespace().any(|d| d == id))
+    };
+    if between
+        .iter()
+        .any(|n| is_tag(page, n.id, "p") || describes(n))
+    {
+        return None;
+    }
+    (text_blocks(page, button.id, 1).first() == Some(&block)).then_some(button.id)
+}
+
+/// The first `limit` blocks holding text inside `root`, in document order.
+fn text_blocks(page: &Page, root: NodeId, limit: usize) -> Vec<NodeId> {
+    let doc = &page.doc;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let Some(data) = node.element_data() else {
+            continue;
+        };
+        if &*data.name.local == "svg" {
+            continue;
+        }
+        if data
+            .inline_layout_data
+            .as_ref()
+            .is_some_and(|l| !l.text.trim().is_empty())
+        {
+            out.push(id);
+            if out.len() == limit {
+                break;
+            }
+        }
+        match &*node.layout_children.borrow() {
+            Some(children) => stack.extend(children.iter().rev()),
+            None => stack.extend(node.children.iter().rev()),
+        }
+    }
+    out
 }
 
 /// A control as wide as its container, like an accordion header: its text
@@ -1548,27 +1680,69 @@ fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
 /// stylesheet sources.
 fn unemulated_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
     let mut out = marked_nodes(page);
-    let controls: Vec<NodeId> = out
-        .iter()
-        .filter(|(_, r)| **r == FIELD_SIZING)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in controls {
-        let mut current = page
-            .doc
-            .get_node(id)
-            .and_then(|n| n.layout_parent.get().or(n.parent));
+    for (id, value) in field_sizing(page) {
+        let Some(node) = page.doc.get_node(id) else {
+            continue;
+        };
+        if !value.contains("content") || lines::is_text_input(node) {
+            continue;
+        }
+        let reason = match node.element_data().map(|d| &*d.name.local) {
+            Some("textarea") => "field-sizing: content on a <textarea>",
+            Some("select") => "field-sizing: content on a <select>",
+            Some("input") => "field-sizing: content on a non-text <input>",
+            _ => continue,
+        };
+        let mut current = node.layout_parent.get().or(node.parent);
         while let Some(node) = current.and_then(|id| page.doc.get_node(id)) {
             if node
                 .element_data()
                 .is_some_and(|d| d.inline_layout_data.is_some())
             {
-                out.entry(node.id).or_insert(FIELD_SIZING);
+                out.entry(node.id).or_insert(reason);
                 break;
             }
             current = node.layout_parent.get().or(node.parent);
         }
     }
+    out
+}
+
+/// Each element's `field-sizing`, which Stylo does not parse: the inline
+/// style, else the last rule setting it.
+pub(crate) fn field_sizing(page: &Page) -> HashMap<NodeId, String> {
+    let mut out = HashMap::new();
+    let sources = page.css_sources();
+    if !sources.iter().any(|(css, _)| css.contains("field-sizing")) {
+        return out;
+    }
+    let value = |body: &str| {
+        declarations(body)
+            .filter(|(p, _)| p == "field-sizing")
+            .last()
+            .map(|(_, v)| v.to_ascii_lowercase())
+    };
+    let mut inline = Vec::new();
+    for (css, node) in &sources {
+        if !css.contains("field-sizing") {
+            continue;
+        }
+        if let Some(node) = node {
+            inline.extend(value(css).map(|v| (*node, v)));
+            continue;
+        }
+        for (selector, body) in style_rules(css) {
+            let Some(v) = value(&body) else {
+                continue;
+            };
+            if let Ok(nodes) = page.doc.query_selector_all(&selector) {
+                for node in nodes {
+                    out.insert(node, v.clone());
+                }
+            }
+        }
+    }
+    out.extend(inline);
     out
 }
 
@@ -1594,8 +1768,6 @@ fn marked_nodes(page: &Page) -> HashMap<NodeId, &'static str> {
     }
     out
 }
-
-const FIELD_SIZING: &str = "field-sizing: content";
 
 /// The properties found by `unemulated_nodes` inherit, or (`field-sizing`)
 /// change the lines of the text around the control.
@@ -1623,7 +1795,6 @@ fn unsupported((property, value): (String, String)) -> Option<&'static str> {
         }
         "text-wrap" | "text-wrap-style" if value.contains("balance") => Some("text-wrap: balance"),
         "text-wrap" | "text-wrap-style" if value.contains("pretty") => Some("text-wrap: pretty"),
-        "field-sizing" if value.contains("content") => Some(FIELD_SIZING),
         "line-clamp" | "-webkit-line-clamp" if value != "none" => Some("line-clamp"),
         _ => None,
     }

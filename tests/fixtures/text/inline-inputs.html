@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.woff2"); }
+body { margin: 0; font: 16px/1.5 "Site"; }
+p, pre { margin: 0 0 1em; font: inherit; }
+.content input { field-sizing: content; min-width: 2.5em; max-width: 100%; font: inherit; }
+.fixed input { font: inherit; }
+.probe { white-space: nowrap; width: 10px; }
+.bb input { box-sizing: border-box; }
+.author input { width: 6em; }
+</style></head><body>
+<pre id="pre" class="content" style="white-space:pre-wrap;overflow-wrap:anywhere">Compute the tax for <input value="BTC_JPY">, then list trades for <input value="ETH_JPY">.</pre>
+<p id="probe-content" class="content probe">ab<input value="BTC_JPY"></p>
+<p id="probe-fixed" class="content probe">ab<input style="field-sizing:fixed;min-width:0"></p>
+<p id="content" class="content">Send <input value="0.25"> BTC to <input placeholder="Search an address"> before the end of the day, then confirm with <input value="1234 5678"> and wait.</p>
+<p id="fixed" class="fixed">Send the amount in <input> to the address, then confirm the code in <input size="6"> before the deadline.</p>
+<p id="border-box" class="fixed bb">Enter <input> and the short code <input size="4"> to unlock the export of every trade you made.</p>
+<p id="author" class="fixed author">An author width wins: <input> then <input size="40"> and the sentence goes on after both inputs.</p>
+</body></html>

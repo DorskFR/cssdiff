@@ -1,13 +1,18 @@
 // Every visible text element's contrast with Chrome's own background colours
 // (DevTools' `CSS.getBackgroundColors`), per theme, keyed by cssdiff's
-// structural path: {theme: {page: {path: [ratio, needed, kind]}}}. `kind`:
+// structural path: {theme: {page: {path: [ratio, needed, kind, color,
+// backgrounds, leaf, control]}}}. `leaf`: no child elements; `control`: the
+// element is focusable. `kind`:
 // `flat` (one colour), `range` (gradient stops), `none` (Chrome cannot tell,
 // e.g. overlapping content; each element is scrolled into view first),
 // `image` or `opacity` (in the ancestor chain,
 // which the API ignores). `ratio` is the lowest over the colours, or null.
 // Themes: `light`, `dark` (prefers-color-scheme) or NAME:ATTRIBUTE=VALUE on <html>.
+// State, as cssdiff forces it: `hover` on every element at once, or `focus` on
+// each focusable control alone (`:focus-within` on its ancestors), which then
+// lists only the text inside a control.
 //
-// usage: node chrome-contrast.mjs <site-dir> <base> <width>x<height> <themes> <out.json>
+// usage: node chrome-contrast.mjs <site-dir> <base> <width>x<height> <themes> <out.json> [hover|focus]
 import { createServer } from "node:http";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
@@ -15,7 +20,8 @@ import { extname, join, relative } from "node:path";
 import { homedir } from "node:os";
 import { chromium } from "playwright-core";
 
-const [site, base, sizeArg, themesArg, out] = process.argv.slice(2);
+const [site, base, sizeArg, themesArg, out, state] = process.argv.slice(2);
+if (state && !["hover", "focus"].includes(state)) throw new Error(`unknown state ${state}`);
 const [width, height] = sizeArg.split("x").map(Number);
 const themes = themesArg.split(",");
 
@@ -66,6 +72,13 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ executablePath: chromePath(), args: ["--hide-scrollbars"] });
 
 function candidates() {
+  const focusable = (el) => {
+    if (el.matches("button, input, select, textarea") && el.hasAttribute("disabled")) return false;
+    if (el.hasAttribute("tabindex")) return Number.parseInt(el.getAttribute("tabindex"), 10) >= 0;
+    if (el.matches("a[href], area[href], button, select, textarea, iframe, summary")) return true;
+    if (el.localName === "input") return el.getAttribute("type")?.toLowerCase() !== "hidden";
+    return el.hasAttribute("contenteditable") && el.getAttribute("contenteditable") !== "false";
+  };
   const paths = new Map();
   const walk = (parent, key) => {
     const seen = {};
@@ -79,6 +92,7 @@ function candidates() {
   };
   walk(document, "");
   const out = [];
+  let controls = 0;
   for (const [el, path] of paths) {
     const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
     if (!hasText || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
@@ -94,6 +108,12 @@ function candidates() {
       : chain.some((s) => Number(s.opacity) < 1)
         ? "opacity"
         : null;
+    const leaf = el.children.length === 0;
+    let control = el;
+    while (control && (control === document.body || !focusable(control))) control = control.parentElement;
+    if (control && !control.hasAttribute("data-contrast-control")) {
+      control.setAttribute("data-contrast-control", String(controls++));
+    }
     // Chrome gives up on an element when a child with its own background
     // overlaps its text, so each text node is measured in its own wrapper,
     // then, with the wrappers gone, the element itself.
@@ -105,7 +125,8 @@ function candidates() {
       wrap.append(n);
     }
     el.setAttribute("data-contrast-self", String(out.length));
-    out.push([path, getComputedStyle(el).color, kind]);
+    const ctl = control ? Number(control.getAttribute("data-contrast-control")) : -1;
+    out.push([path, getComputedStyle(el).color, kind, leaf, control === el, ctl]);
   }
   return out;
 }
@@ -153,47 +174,98 @@ for (const theme of themes) {
   for (const file of await htmlFiles(site)) {
     await tab.goto(`${origin}${base}/${file}`, { waitUntil: "load" });
     await tab.evaluate(() => document.fonts.ready);
-    if (theme.includes(":")) {
-      const [attr, value] = theme.split(":")[1].split("=");
-      await tab.evaluate(([a, v]) => {
-        // A theme switched after load would be read mid-transition.
-        const still = document.createElement("style");
-        still.textContent = "*, ::before, ::after { transition: none !important; animation: none !important }";
-        document.head.append(still);
-        const root = document.documentElement;
-        root.setAttribute(a, a === "class" ? `${root.className} ${v}`.trim() : v);
-      }, [attr, value]);
+    const [attr, value] = theme.includes(":") ? theme.split(":")[1].split("=") : [];
+    await tab.evaluate(([a, v]) => {
+      // Colours are read at the end of their transitions, which can still be
+      // running at load (from the UA style) or start with a theme or state.
+      const still = document.createElement("style");
+      still.textContent = "*, ::before, ::after { transition: none !important; animation: none !important }";
+      document.head.append(still);
+      const root = document.documentElement;
+      if (a) root.setAttribute(a, a === "class" ? `${root.className} ${v}`.trim() : v);
+    }, [attr, value]);
+    // A second DOM.getDocument would drop the forced pseudo-classes.
+    let { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+    const force = (nodeId, forcedPseudoClasses) =>
+      cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses }).catch(() => {});
+    if (state === "hover") {
+      const all = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "*" });
+      for (const nodeId of all.nodeIds) await force(nodeId, ["hover"]);
     }
     const items = await tab.evaluate(candidates);
-    const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
-    const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-index]" });
     const found = items.map(() => []);
-    for (const nodeId of nodeIds) {
-      const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
-      const index = Number(attributes[attributes.indexOf("data-contrast-index") + 1]);
+    const colors = items.map(([, color]) => color);
+    const background = async (index, nodeId) => {
       await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId }).catch(() => {});
       found[index].push(await cdp.send("CSS.getBackgroundColors", { nodeId }));
-    }
-    await tab.evaluate(() => document.querySelectorAll("cssdiff-t").forEach((w) => w.replaceWith(...w.childNodes)));
-    const whole = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-self]" });
-    for (const nodeId of whole.nodeIds) {
-      const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
-      const index = Number(attributes[attributes.indexOf("data-contrast-self") + 1]);
-      if (found[index].some((r) => r.backgroundColors?.length)) continue;
-      await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId }).catch(() => {});
-      found[index].push(await cdp.send("CSS.getBackgroundColors", { nodeId }));
+    };
+    let listed = items.map(() => true);
+    if (state === "focus") {
+      root = (await cdp.send("DOM.getDocument", { depth: -1 })).root;
+      const parent = new Map();
+      const runs = items.map(() => []);
+      const self = [];
+      const controls = [];
+      const index = (node, name) => {
+        const at = node.attributes?.indexOf(name) ?? -1;
+        return at < 0 ? null : Number(node.attributes[at + 1]);
+      };
+      const visit = (node) => {
+        if (node.nodeType === 1) {
+          const run = index(node, "data-contrast-index");
+          if (run !== null) runs[run].push(node.nodeId);
+          const own = index(node, "data-contrast-self");
+          if (own !== null) self[own] = node.nodeId;
+          const control = index(node, "data-contrast-control");
+          if (control !== null) controls[control] = node.nodeId;
+        }
+        for (const child of node.children ?? []) {
+          if (child.nodeType === 1) parent.set(child.nodeId, node.nodeType === 1 ? node.nodeId : null);
+          visit(child);
+        }
+      };
+      visit(root);
+      listed = items.map((item) => item[5] >= 0);
+      for (const [control, nodeId] of controls.entries()) {
+        const inside = items.flatMap((item, i) => (item[5] === control ? [i] : []));
+        const ancestors = [];
+        for (let a = parent.get(nodeId); a; a = parent.get(a)) ancestors.push(a);
+        await force(nodeId, ["focus", "focus-visible"]);
+        for (const a of ancestors) await force(a, ["focus-within"]);
+        for (const i of inside) {
+          for (const run of runs[i]) await background(i, run);
+          if (!found[i].some((r) => r.backgroundColors?.length)) await background(i, self[i]);
+          const { computedStyle } = await cdp.send("CSS.getComputedStyleForNode", { nodeId: self[i] });
+          colors[i] = computedStyle.find((p) => p.name === "color").value;
+        }
+        for (const a of [nodeId, ...ancestors]) await force(a, []);
+      }
+    } else {
+      const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-index]" });
+      for (const nodeId of nodeIds) {
+        const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
+        await background(Number(attributes[attributes.indexOf("data-contrast-index") + 1]), nodeId);
+      }
+      await tab.evaluate(() => document.querySelectorAll("cssdiff-t").forEach((w) => w.replaceWith(...w.childNodes)));
+      const whole = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-contrast-self]" });
+      for (const nodeId of whole.nodeIds) {
+        const { attributes } = await cdp.send("DOM.getAttributes", { nodeId });
+        const index = Number(attributes[attributes.indexOf("data-contrast-self") + 1]);
+        if (!found[index].some((r) => r.backgroundColors?.length)) await background(index, nodeId);
+      }
     }
     const measured = found.map((runs) => runs.find((r) => r.backgroundColors?.length) ?? runs[0] ?? {});
-    const computed = await tab.evaluate(ratios, items.map(([, color], i) => [color, measured[i].backgroundColors ?? []]));
+    const computed = await tab.evaluate(ratios, colors.map((color, i) => [color, measured[i].backgroundColors ?? []]));
     const out = {};
-    items.forEach(([path, , chainKind], i) => {
+    items.forEach(([path, , chainKind, leaf, control], i) => {
+      if (!listed[i]) return;
       const bg = measured[i];
-      const colors = bg.backgroundColors ?? [];
+      const backgrounds = bg.backgroundColors ?? [];
       const size = parseFloat(bg.computedFontSize);
       const weight = Number(bg.computedFontWeight);
       const needed = size >= 24 || (weight >= 700 && size >= 18.66) ? 3 : 4.5;
-      const kind = chainKind ?? (colors.length === 0 ? "none" : colors.length > 1 ? "range" : "flat");
-      out[path] = [computed[i], needed, kind];
+      const kind = chainKind ?? (backgrounds.length === 0 ? "none" : backgrounds.length > 1 ? "range" : "flat");
+      out[path] = [computed[i], needed, kind, colors[i], backgrounds, leaf, control];
     });
     byPage[file] = out;
   }

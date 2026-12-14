@@ -665,3 +665,222 @@ fn a11y_compares_roles_names_and_states() {
     let without = compare_html(&before, &after, "", "", &args[..4]);
     assert!(changes(&without).is_empty());
 }
+
+struct Checked {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn check(command: &str, site: &Path, args: &[&str]) -> Checked {
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .arg(command)
+        .args(["-v", "800x600"])
+        .args(args)
+        .arg(site)
+        .output()
+        .unwrap();
+    Checked {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn fixture_fonts() -> String {
+    format!("{}/tests/fixtures/fonts", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn contrast_and_focus_site() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    site(
+        tmp.path(),
+        &[(
+            "index.html",
+            "<!doctype html><html lang=en><head><title>T</title><style>
+             body { font: 16px 'DejaVu Sans' } a { outline: none } #low { color: #777 }
+             </style></head><body><p id=low>Low contrast</p><p><a href=/a>Link</a></p></body></html>",
+        )],
+    );
+    tmp
+}
+
+fn layout_of(site: &Path, args: &[&str]) -> Checked {
+    let fonts = fixture_fonts();
+    let mut all = vec!["--font-dir", &fonts, "--rule", "contrast,focus-visible"];
+    all.extend_from_slice(args);
+    check("layout", site, &all)
+}
+
+#[test]
+fn only_fail_on_rules_set_the_exit_code() {
+    let tmp = contrast_and_focus_site();
+    let every = layout_of(tmp.path(), &[]);
+    assert_eq!(every.code, 1, "{}", every.stderr);
+    assert!(every.stderr.contains(": 2 error(s), "), "{}", every.stderr);
+
+    let contrast = layout_of(tmp.path(), &["--fail-on", "contrast"]);
+    assert_eq!(contrast.code, 1, "{}", contrast.stderr);
+    assert!(
+        contrast.stderr.contains(": 2 error(s) (1 non-blocking), "),
+        "{}",
+        contrast.stderr
+    );
+
+    let overflow = layout_of(tmp.path(), &["--fail-on", "overflow"]);
+    assert_eq!(overflow.code, 0, "{}", overflow.stderr);
+    assert!(
+        overflow.stderr.contains(": 2 error(s) (2 non-blocking), "),
+        "{}",
+        overflow.stderr
+    );
+    for rule in ["contrast", "focus-visible"] {
+        assert!(
+            overflow
+                .stdout
+                .lines()
+                .any(|l| l.trim_start().starts_with("error") && l.contains(rule)),
+            "{rule} missing from:\n{}",
+            overflow.stdout
+        );
+    }
+}
+
+#[test]
+fn baselined_errors_are_neither_blocking_nor_non_blocking() {
+    let tmp = contrast_and_focus_site();
+    let baseline = tmp.path().join("baseline.json");
+    let baseline = baseline.to_str().unwrap();
+    let site = tmp.path().join("index.html");
+    let write = layout_of(
+        &site,
+        &[
+            "--ignore-rule",
+            "focus-visible",
+            "--write-baseline",
+            baseline,
+        ],
+    );
+    assert_eq!(write.code, 0, "{}", write.stderr);
+
+    let contrast = layout_of(&site, &["--baseline", baseline, "--fail-on", "contrast"]);
+    assert_eq!(contrast.code, 0, "{}", contrast.stderr);
+    assert!(
+        contrast.stderr.contains(": 1 error(s) (1 non-blocking), "),
+        "{}",
+        contrast.stderr
+    );
+
+    let focus = layout_of(
+        &site,
+        &["--baseline", baseline, "--fail-on", "focus-visible"],
+    );
+    assert_eq!(focus.code, 1, "{}", focus.stderr);
+    assert!(
+        focus.stderr.contains(": 1 error(s) (0 non-blocking), "),
+        "{}",
+        focus.stderr
+    );
+}
+
+#[test]
+fn a11y_fails_only_on_its_fail_on_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    site(
+        tmp.path(),
+        &[(
+            "index.html",
+            "<!doctype html><html lang=en><head></head><body><main><button></button></main></body></html>",
+        )],
+    );
+    let a11y = |fail_on: &str| {
+        check(
+            "a11y",
+            tmp.path(),
+            &["--rule", "no-name,page-title", "--fail-on", fail_on],
+        )
+    };
+    let title = a11y("page-title");
+    assert_eq!(title.code, 1, "{}", title.stderr);
+    assert!(
+        title.stderr.contains(": 2 error(s) (1 non-blocking), "),
+        "{}",
+        title.stderr
+    );
+    let alt = a11y("img-alt");
+    assert_eq!(alt.code, 0, "{}", alt.stderr);
+    assert!(
+        alt.stderr.contains(": 2 error(s) (2 non-blocking), "),
+        "{}",
+        alt.stderr
+    );
+}
+
+#[test]
+fn fail_on_rejects_rules_the_command_does_not_check() {
+    let tmp = contrast_and_focus_site();
+    let layout = check("layout", tmp.path(), &["--fail-on", "contrast,no-name"]);
+    assert_eq!(layout.code, 2);
+    assert!(
+        layout
+            .stderr
+            .contains("--fail-on no-name: `cssdiff a11y` checks this rule, not `cssdiff layout`"),
+        "{}",
+        layout.stderr
+    );
+    let a11y = check("a11y", tmp.path(), &["--fail-on", "contrast"]);
+    assert_eq!(a11y.code, 2);
+    assert!(
+        a11y.stderr.contains("`cssdiff layout` checks this rule"),
+        "{}",
+        a11y.stderr
+    );
+    let unknown = check("layout", tmp.path(), &["--fail-on", "contrst"]);
+    assert_eq!(unknown.code, 2);
+    assert!(
+        unknown.stderr.contains("invalid value 'contrst'"),
+        "{}",
+        unknown.stderr
+    );
+}
+
+#[test]
+fn list_rules_shows_agreement_with_chrome() {
+    let list = |command: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+            .args([command, "--list-rules"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let layout = list("layout");
+    assert!(
+        layout.starts_with("RULE             SEVERITY CHROME  DESCRIPTION\n"),
+        "{layout}"
+    );
+    assert!(
+        layout.contains("contrast         error    99.9%   Text below"),
+        "{layout}"
+    );
+    assert!(
+        layout.contains("agrees with Chrome on 246201 of 246224 text elements' contrast verdicts")
+    );
+    assert!(
+        layout.contains("mid-word         error    99.5%   "),
+        "{layout}"
+    );
+    assert!(
+        layout.contains("overlap          error    -       "),
+        "{layout}"
+    );
+    assert!(layout.contains("not benchmarked against Chrome"));
+    let a11y = list("a11y");
+    assert!(
+        a11y.contains("no-name          error    100.0%  "),
+        "{a11y}"
+    );
+    assert!(
+        a11y.contains("label-in-name    error    -       "),
+        "{a11y}"
+    );
+}
