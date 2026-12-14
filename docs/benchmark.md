@@ -120,12 +120,14 @@ To reproduce, copy a fixture to `index.html` next to `fonts/DejaVuSans-Latin.wof
 |---|---|---|---|---|
 | balance, mid-word | 71 | 355 | 0 | 0 |
 | balance, overflow | 102 | 0 | 0 | 50 |
-| pretty, mid-word | 78 | 224 | 0 | 53 |
+| pretty, mid-word | 76 | 224 | 0 | 55 |
 | pretty, overflow | 71 | 0 | 0 | 0 |
-| auto (greedy), mid-word | 7 | 437 | 0 | 53 |
+| auto (greedy), mid-word | 5 | 437 | 0 | 55 |
 | auto (greedy), overflow | 91 | 0 | 0 | 50 |
 
 Every disagreement is a URL, and the greedy copy of the same URL disagrees at the same widths: Chrome does not break after a `/` followed by a letter, the layout engine does, so cssdiff misses the overflow or the split there whatever the wrapping.
+
+A split is mid-word on both sides only between two letters, not at a `<wbr>` and not inside a run of letters and digits holding a digit. [`deliberate.html`](../tests/fixtures/text/deliberate.html) (a hash, a path ending in a hash, digit groups and a word split by `<wbr>`, a long word), same widths: 76 found by both, 220 clean in both, 0 cssdiff only, 57 Chrome only, all on the path, for the same `/` reason.
 
 ```sh
 cssdiff layout --json --widths 300..1000:10 site > cssdiff.json

@@ -527,9 +527,79 @@ pub fn file_scale(census: &Census, file: &BTreeMap<Category, Vec<String>>) -> Re
     Ok(scale)
 }
 
-fn on_scale(v: &str, allowed: &BTreeSet<String>) -> bool {
+/// A computed colour in any colour space as 8-bit sRGB and alpha, the
+/// precision `rgb()` serialises at.
+fn srgb_bytes(color: &str) -> Option<[u8; 4]> {
+    use style::color::{AbsoluteColor, ColorSpace as S};
+    let (name, args) = color.strip_suffix(')')?.split_once('(')?;
+    let (args, alpha) = match args.split_once('/') {
+        Some((c, a)) => (c, Some(a.trim())),
+        None => (args, None),
+    };
+    let legacy = matches!(name, "rgb" | "rgba");
+    let mut words: Vec<&str> = args
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let space = match name {
+        "rgb" | "rgba" => S::Srgb,
+        "lab" => S::Lab,
+        "lch" => S::Lch,
+        "oklab" => S::Oklab,
+        "oklch" => S::Oklch,
+        "color" => match words.remove(0) {
+            "srgb" => S::Srgb,
+            "srgb-linear" => S::SrgbLinear,
+            "display-p3" => S::DisplayP3,
+            "a98-rgb" => S::A98Rgb,
+            "prophoto-rgb" => S::ProphotoRgb,
+            "rec2020" => S::Rec2020,
+            "xyz-d50" => S::XyzD50,
+            "xyz" | "xyz-d65" => S::XyzD65,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let percent = if matches!(space, S::Oklab | S::Oklch) {
+        0.01
+    } else {
+        1.0
+    };
+    let number = |w: &str| -> Option<f32> {
+        match w.strip_suffix('%') {
+            _ if w == "none" => Some(0.0),
+            Some(p) => p.parse::<f32>().ok().map(|p| p * percent),
+            None => w.parse().ok(),
+        }
+    };
+    let alpha = match (legacy, words.len(), alpha) {
+        (true, 4, None) => words.pop().and_then(number)?,
+        (_, 3, Some(a)) => number(a)?,
+        (_, 3, None) => 1.0,
+        _ => return None,
+    };
+    let mut c: Vec<f32> = words.into_iter().map(number).collect::<Option<_>>()?;
+    if legacy {
+        c.iter_mut().for_each(|v| *v /= 255.0);
+    }
+    let srgb = AbsoluteColor::new(space, c[0], c[1], c[2], alpha).to_color_space(S::Srgb);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some([
+        byte(srgb.components.0),
+        byte(srgb.components.1),
+        byte(srgb.components.2),
+        byte(srgb.alpha),
+    ])
+}
+
+fn on_scale(category: Category, v: &str, allowed: &BTreeSet<String>) -> bool {
     let unsigned = v.strip_prefix('-').unwrap_or(v);
-    allowed.contains(v) || allowed.contains(unsigned) || unsigned == "0px" || is_transparent(v)
+    allowed.contains(v)
+        || allowed.contains(unsigned)
+        || unsigned == "0px"
+        || is_transparent(v)
+        || (category.is_color()
+            && srgb_bytes(v).is_some_and(|c| allowed.iter().any(|a| srgb_bytes(a) == Some(c))))
 }
 
 pub fn report(
@@ -580,7 +650,7 @@ pub fn report(
                 });
             }
             if let Some(allowed) = scale.and_then(|s| s.get(&category))
-                && !on_scale(v, allowed)
+                && !on_scale(category, v, allowed)
             {
                 let (page, element) = example(u);
                 findings.push(Finding {
@@ -755,5 +825,58 @@ impl TokensReport {
             writeln!(out, "fixed: {} {:?}", e.category.name(), e.value).unwrap();
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_compare_across_colour_spaces() {
+        let white = Some([255, 255, 255, 255]);
+        for v in [
+            "rgb(255, 255, 255)",
+            "color(srgb-linear 1 1 1)",
+            "color(srgb 1 1 1)",
+            "color(xyz-d65 0.9505 1 1.089)",
+            "oklab(1 0 0)",
+            "oklch(100% 0 none)",
+            "lab(100 0 0)",
+        ] {
+            assert_eq!(srgb_bytes(v), white, "{v}");
+        }
+        assert_eq!(srgb_bytes("rgba(0, 0, 0, 0.5)"), Some([0, 0, 0, 128]));
+        assert_eq!(
+            srgb_bytes("color(srgb-linear 0 0 0 / 0.5)"),
+            Some([0, 0, 0, 128])
+        );
+        assert_eq!(
+            srgb_bytes("color(srgb-linear 0.2 0.2 0.2)"),
+            Some([124, 124, 124, 255])
+        );
+        assert_eq!(srgb_bytes("color(unknown 1 1 1)"), None);
+        assert_eq!(srgb_bytes("8px"), None);
+    }
+
+    #[test]
+    fn a_colour_in_another_space_is_on_the_scale() {
+        let allowed: BTreeSet<String> = ["rgb(255, 255, 255)".to_string()].into();
+        assert!(on_scale(
+            Category::Color,
+            "color(srgb-linear 1 1 1)",
+            &allowed
+        ));
+        assert!(on_scale(Category::BorderColor, "oklab(1 0 0)", &allowed));
+        assert!(!on_scale(
+            Category::Color,
+            "color(srgb-linear 0.99 1 1)",
+            &allowed
+        ));
+        assert!(!on_scale(
+            Category::Color,
+            "color(srgb-linear 0 0 0)",
+            &allowed
+        ));
     }
 }

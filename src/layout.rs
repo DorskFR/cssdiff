@@ -1661,6 +1661,7 @@ fn block_hits(page: &Page, block: &Block, view: &View, options: &Options) -> Vec
             hit(Rule::Overflow, normalize(&line.text), Some(line.slack));
         }
         if splits_word(line, lines.get(i + 1))
+            && splits_letters(&block.text, offset)
             && let Some(next) = lines.get(i + 1)
         {
             let word = word_at(&block.text, offset).to_string();
@@ -1950,6 +1951,28 @@ fn splits_word(line: &lines::Line, next: Option<&lines::Line>) -> bool {
         || (line.break_reason == Break::Regular
             && line.text.chars().next_back().is_some_and(is_hangul)
             && next.text.chars().next().is_some_and(is_hangul))
+}
+
+/// The break at `offset` falls between two letters of a word: not after a
+/// `/` or other punctuation, and not inside a hash, id or number, whose
+/// letters and digits form no word.
+fn splits_letters(text: &str, offset: usize) -> bool {
+    let Some((before, after)) = text.split_at_checked(offset) else {
+        return true;
+    };
+    let left = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric())
+        .last()
+        .map_or("", |(i, _)| &before[i..]);
+    let right = after
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    left.chars().next_back().is_some_and(char::is_alphabetic)
+        && right.chars().next().is_some_and(char::is_alphabetic)
+        && !left.chars().chain(right.chars()).any(|c| c.is_numeric())
 }
 
 fn is_hangul(c: char) -> bool {

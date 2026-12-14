@@ -77,11 +77,11 @@ bench/lines.sh 320..1440:1      # every width
 
 ### Out-of-flow boxes, ellipses, scrolling and rows
 
-Requires Node (`cd bench && npm ci`) and a Chromium headless shell. Checks `single-line`, `tap-target` and `row-mismatch` on [`tests/fixtures/flow/`](../tests/fixtures/flow) against what Chrome draws: text rows without positioned badges, text cut with or without an ellipsis, hit areas under scrolling, controls laid out by one box.
+Requires Node (`cd bench && npm ci`) and a Chromium headless shell. Checks `single-line`, `tap-target` and `row-mismatch` on [`tests/fixtures/flow/`](../tests/fixtures/flow) against what Chrome draws: text rows without positioned badges, text cut with or without an ellipsis, hit areas under scrolling and `pointer-events: none`, controls laid out by one box, composite controls as one box (the last argument adds the config's `composites` selector).
 
 ```sh
 mkdir -p bench/work/flow/fonts && cp tests/fixtures/flow/*.html bench/work/flow/ && cp tests/fixtures/fonts/DejaVuSans-Latin.ttf bench/work/flow/fonts/
-node bench/chrome-flow.mjs bench/work/flow 390x844 "nav a, nav button" bench/work/chrome-flow.json
+node bench/chrome-flow.mjs bench/work/flow 390x844 "nav a, nav button" bench/work/chrome-flow.json .chips
 cargo run --release -- layout --json --config tests/fixtures/flow/single-line.json \
   --rule single-line,row-mismatch,tap-target -v 390x844 bench/work/flow > bench/work/flow.json
 python3 -I bench/flow-check.py bench/work/chrome-flow.json bench/work/flow.json

@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+.stack { display: flex; margin-top: 32px; padding: 4px 4px 4px 12px; cursor: pointer; }
+.cell { margin-left: -12px; pointer-events: none; }
+.cell button { display: block; width: 20px; height: 20px; padding: 0; border: 1px solid #888; border-radius: 50%; background: #fff; }
+.live .cell { margin-left: 2px; }
+.live .cell button { pointer-events: auto; }
+</style></head><body><main>
+<div class="stack" role="button" tabindex="0" aria-label="Show all"><span class="cell"><button>A</button></span><span class="cell"><button>B</button></span><span class="cell"><button>C</button></span></div>
+<div class="stack live" role="group"><span class="cell"><button>D</button></span><span class="cell"><button id="e">E</button></span></div>
+</main></body></html>

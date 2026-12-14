@@ -121,7 +121,7 @@ fr.html
 
 | Rule | Reports | Severity |
 |---|---|---|
-| `mid-word` | a word split across two lines, including a Korean word broken between two syllables (`word-break: keep-all` prevents it) | error |
+| `mid-word` | a word split between two letters across two lines, including a Korean word broken between two syllables (`word-break: keep-all` prevents it). A break after a `/` or other punctuation, at a `<wbr>`, or inside a token holding digits (a hash, an id, a number) splits no word | error |
 | `overflow` | a line wider than its box, or a box past the viewport's right edge; a line cut by an `overflow: hidden` box is left to `clipped` | error |
 | `control-wrap` | a `button`, `summary`, `label`, `[role=button]` or `[role=tab]` whose own text wraps; blocks nested inside it and controls as wide as their container are exempt | error |
 | `line-start-punct` | a line starting with closing punctuation (`! ? : ; » 。 」`…) | error |
@@ -130,8 +130,8 @@ fr.html
 | `fr-space` | French text (`lang="fr"`) with a breakable space before `: ; ! ? »` or after `«`, where Chrome can break the line; outside `pre` and `code` | error |
 | `overlap` | text, controls, pictures or panels (boxes with a background, border or shadow) drawn over one another; `position: absolute` and `fixed` boxes are left out | error |
 | `clipped` | text cut off by an `overflow: hidden` or `clip` box, unless the box has `text-overflow: ellipsis`, `clip` or `clip-path`, or is 2 px or smaller (visually hidden text) | error |
-| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence are exempt. Its size is its hit area: the border box and its `::before`/`::after` boxes that take pointer events (a transparent hit slab), cut by `overflow: hidden` ancestors. Two targets whose hit areas overlap fail as `hit area overlaps`: a touch there is ambiguous; a part scrolled out of its scroll container takes no touch. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
-| `row-mismatch` | controls side by side (at most 32 px apart) in one row with different heights or text baselines. One row: siblings of one box, through wrappers holding nothing else, so a sidebar item and a button in the main column are not compared. The baseline is the control's own text: an absolutely positioned badge is left out | error |
+| `tap-target` | a link, button, input, `summary` or `[role=button]`… smaller than `--tap-size` (24 px) whose circle of that size touches another target (WCAG 2.5.8); links inside a sentence and elements with `pointer-events: none` (set or inherited) are exempt. Its size is its hit area: the border box and its `::before`/`::after` boxes that take pointer events (a transparent hit slab), cut by `overflow: hidden` ancestors. Two targets whose hit areas overlap fail as `hit area overlaps`: a touch there is ambiguous; a part scrolled out of its scroll container takes no touch. Between 24 px and a larger `--tap-size` (44 px with `--device mobile`) it is a warning: WCAG 2.5.5 and platform guidelines, not 2.5.8 | error |
+| `row-mismatch` | controls side by side (at most 32 px apart) in one row with different heights or text baselines. One row: siblings of one box, through wrappers holding nothing else, so a sidebar item and a button in the main column are not compared. The baseline is the control's own text: an absolutely positioned badge is left out. A composite control (`[role=radiogroup]`, `listbox`, `toolbar`, `tablist`, `group`, or the config's `composites`) is one box towards its neighbours; its members are compared with each other only | error |
 | `near-align` | text or panels stacked in a column whose left or right edges are 0.5 to `--align-tolerance` (4) px apart | warning |
 | `uneven-gap` | three or more adjacent siblings with the same tag and class where one spacing differs from the others | warning |
 | `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
@@ -393,7 +393,7 @@ The scale is a JSON file of CSS values per category. Values are resolved by the 
 }
 ```
 
-Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
+Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. Colours compare by value: a colour that computes to another colour space (`color(srgb-linear 1 1 1)` from relative colour syntax) is on the scale when it rounds to the same 8-bit sRGB as a scale colour. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
 
 ## Fonts
 

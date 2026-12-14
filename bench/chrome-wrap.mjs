@@ -2,7 +2,8 @@
 // grouped by the block's `text-wrap-style`: cssdiff lays out `balance` and
 // `pretty` greedily, which must not change either verdict. Chrome: a line's
 // glyphs past the content box's right edge (overflow), a line break between
-// two letters (mid-word). cssdiff: its `overflow` and `mid-word` findings in a
+// two letters (mid-word), not at a <wbr> and not inside a run of letters and
+// digits holding a digit (a hash, an id, a number). cssdiff: its `overflow` and `mid-word` findings in a
 // `layout --json` report run on the same site and widths. A case is left out
 // when either side is within the 2 px tolerance of the other verdict.
 //
@@ -85,7 +86,9 @@ function measure() {
     while (e && getComputedStyle(e).display === "inline") e = e.parentElement;
     return e;
   };
-  const word = /[\p{L}\p{N}]/u;
+  const letter = /\p{L}/u;
+  const alnum = /[\p{L}\p{N}]/u;
+  const digit = /\p{N}/u;
   const blocks = new Map();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let t; (t = walker.nextNode()); ) {
@@ -104,19 +107,37 @@ function measure() {
     let top = null;
     let previous = "";
     const split = [];
+    const all = texts.map((t) => t.data).join("");
+    const hasDigit = (at) => {
+      let [a, b] = [at, at];
+      while (a > 0 && alnum.test(all[a - 1])) a--;
+      while (b < all.length && alnum.test(all[b])) b++;
+      return digit.test(all.slice(a, b));
+    };
+    let offset = 0;
     for (const t of texts) {
+      const wbr = t.previousSibling?.nodeName === "WBR";
       for (let i = 0; i < t.data.length; i++) {
         range.setStart(t, i);
         range.setEnd(t, i + 1);
         const rect = range.getClientRects()[0];
         const c = t.data[i];
         if (rect && rect.width > 0) {
-          if (top !== null && rect.top > top + 4 && word.test(previous) && word.test(c)) split.push(i);
+          if (
+            top !== null &&
+            rect.top > top + 4 &&
+            letter.test(previous) &&
+            letter.test(c) &&
+            !(i === 0 && wbr) &&
+            !hasDigit(offset + i)
+          )
+            split.push(i);
           top = rect.top;
           if (c.trim()) overflow = Math.max(overflow, rect.right - right);
         }
         previous = c;
       }
+      offset += t.data.length;
     }
     out[key(block)] = { wrap: style.textWrapStyle || "auto", overflow, split: split.length > 0 };
   }

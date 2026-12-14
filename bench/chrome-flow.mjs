@@ -6,12 +6,15 @@
 //     text with or without an ellipsis (scrolled text is reachable, not cut).
 //   hits: each target's hit area, sampled with elementFromPoint, every other
 //     target taking no pointer events: scrolled and clipped parts take none.
-//   controls: each <button>'s box, the top of its first own text line and, up
+//   controls: each <button>'s and composite control's box, the composite it is
+//     a member of, the top of its first own text line and, up
 //     its ancestors, whether each box is positioned, its parent's only in-flow
 //     child, and laid out side by side by its parent (row flex, grid, inline-level).
 // Keys are cssdiff's structural paths (/html[1]/body[1]/...).
 //
-// usage: node chrome-flow.mjs <site-dir> <width>x<height> <selector> <out.json>
+// Composites: cssdiff's default roles, plus <composite-selector> when given.
+//
+// usage: node chrome-flow.mjs <site-dir> <width>x<height> <selector> <out.json> [composite-selector]
 import { createServer } from "node:http";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
@@ -19,7 +22,10 @@ import { extname, join, relative } from "node:path";
 import { homedir } from "node:os";
 import { chromium } from "playwright-core";
 
-const [site, sizeArg, selector, out] = process.argv.slice(2);
+const [site, sizeArg, selector, out, extraComposite] = process.argv.slice(2);
+const composite = ["[role=radiogroup], [role=listbox], [role=toolbar], [role=tablist], [role=group]", extraComposite]
+  .filter(Boolean)
+  .join(", ");
 const [width, height] = sizeArg.split("x").map(Number);
 
 async function htmlFiles(dir) {
@@ -63,7 +69,7 @@ const browser = await chromium.launch({
 });
 const tab = await (await browser.newContext({ viewport: { width, height } })).newPage();
 
-function probe(selector) {
+function probe([selector, composite]) {
   const key = (el) => {
     const parts = [];
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
@@ -169,11 +175,17 @@ function probe(selector) {
     return steps;
   };
   const controls = {};
-  for (const b of document.querySelectorAll("button")) {
+  for (const b of document.querySelectorAll(`button, ${composite}`)) {
     const r = b.getBoundingClientRect();
     if (r.width < 1) continue;
     const first = ownText(b).map(({ r }) => r).sort((x, y) => x.top - y.top)[0];
-    controls[key(b)] = { box: [r.left, r.top, r.width, r.height], text: first ? first.top : null, chain: chain(b) };
+    const group = b.parentElement?.closest(composite);
+    controls[key(b)] = {
+      box: [r.left, r.top, r.width, r.height],
+      text: first ? first.top : null,
+      chain: chain(b),
+      group: group ? key(group) : null,
+    };
   }
   return { lines, hits, controls };
 }
@@ -182,7 +194,7 @@ const result = {};
 for (const file of await htmlFiles(site)) {
   await tab.goto(`${origin}/${file}`, { waitUntil: "load" });
   await tab.evaluate(() => document.fonts.ready);
-  result[file] = await tab.evaluate(probe, selector);
+  result[file] = await tab.evaluate(probe, [selector, composite]);
 }
 await browser.close();
 server.close();

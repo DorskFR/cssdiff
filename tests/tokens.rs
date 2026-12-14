@@ -221,3 +221,25 @@ fn baseline_fails_only_on_new_values() {
     );
     assert_eq!(new.report["fixed"][0]["value"], "9px");
 }
+
+#[test]
+fn a_colour_in_another_colour_space_matches_its_root_token() {
+    let dir = site(
+        ":root{--paper:#ffffff;--ink:#111111;--text:16px}
+         p{margin:0;background:var(--ink)} .a{color:color(srgb-linear 1 1 1)}
+         .b{color:color(from var(--paper) srgb-linear r g b)} .c{color:oklab(1 0 0)}
+         .d{color:color(srgb-linear 0.5 0.5 0.5)}",
+        "<p class=a>a</p><p class=b>b</p><p class=c>c</p><p class=d>d</p>",
+    );
+    let run = tokens(dir.path(), &["-v", "800x600", "--scale", "site"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        findings(&run),
+        vec![(
+            "off-scale".into(),
+            "color".into(),
+            "color(srgb-linear 0.5 0.5 0.5)".into(),
+            None
+        )]
+    );
+}

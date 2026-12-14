@@ -10,6 +10,10 @@ picture {
     display: inline;
 }
 
+wbr::before {
+    content: "\200b";
+}
+
 /* Chrome's form control colours, which follow the used color-scheme. */
 button,
 select,

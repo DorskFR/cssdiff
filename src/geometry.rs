@@ -7,6 +7,7 @@ use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::values::computed::Image;
 
+use crate::config::{Constraints, DEFAULT_COMPOSITE};
 use crate::layout::{Detail, Hit, Options, Rule, Severity, in_code, normalize};
 use crate::lines::{Block, is_cjk};
 use crate::page::{Page, Size};
@@ -84,6 +85,8 @@ pub(crate) struct Element {
     /// parts of `::before`/`::after` boxes that take pointer events.
     pub(crate) hit: Rect,
     pub(crate) kind: Kind,
+    /// `pointer-events` other than `none`: a pointer can land on it.
+    pub(crate) pointer: bool,
     /// Has a background, border or shadow: its edges are seen.
     pub(crate) panel: bool,
     pub(crate) visible: bool,
@@ -450,6 +453,7 @@ impl<'a> Model<'a> {
                 rect,
                 hit,
                 kind,
+                pointer: value(&styles, LonghandId::PointerEvents) != "none",
                 panel: has_panel(&styles),
                 visible,
                 reachable,
@@ -846,7 +850,7 @@ fn tap_targets(page: &Page, model: &Model, hits: &mut Hits) {
     let targets: Vec<&Element> = model
         .elements
         .iter()
-        .filter(|e| e.kind == Kind::Target && e.visible)
+        .filter(|e| e.kind == Kind::Target && e.visible && e.pointer)
         .collect();
     let small = |e: &Element| small_for(e, size);
     let mut ambiguous: HashSet<&str> = HashSet::new();
@@ -980,25 +984,37 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
             children[p] += 1;
         }
     }
-    let controls: Vec<(usize, &Element)> = model
+    let composites: HashSet<usize> = composites(page, model, &hits.options.constraints);
+    let group = |mut i: usize| {
+        while let Some(p) = model.element(i).parent {
+            if composites.contains(&p) {
+                return Some(p);
+            }
+            i = p;
+        }
+        None
+    };
+    let controls: Vec<(usize, &Element, Option<usize>)> = model
         .elements
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.visible && !e.in_table && e.is_button_like())
+        .filter(|(i, e)| e.visible && !e.in_table && (e.is_button_like() || composites.contains(i)))
+        .map(|(i, e)| (i, e, group(i)))
         .collect();
-    for &(ai, a) in &controls {
+    for &(ai, a, ag) in &controls {
         let neighbour = controls
             .iter()
-            .filter(|(bi, b)| {
+            .filter(|(bi, b, bg)| {
                 let gap = b.rect.x - a.rect.right();
                 let shared = a.rect.bottom().min(b.rect.bottom()) - a.rect.y.max(b.rect.y);
                 (-0.5..=32.0).contains(&gap)
                     && shared >= 0.5 * a.rect.height.min(b.rect.height)
+                    && ag == *bg
                     && !related(&a.key, &b.key)
                     && one_line(page, model, &children, ai, *bi)
             })
             .min_by(|x, y| x.1.rect.x.total_cmp(&y.1.rect.x));
-        let Some(&(bi, b)) = neighbour else {
+        let Some(&(bi, b, _)) = neighbour else {
             continue;
         };
         let height = (a.rect.height - b.rect.height).abs();
@@ -1024,6 +1040,16 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
             }
         }
     }
+}
+
+/// Controls made of members: one box towards their neighbours.
+fn composites(page: &Page, model: &Model, constraints: &Constraints) -> HashSet<usize> {
+    std::iter::once(DEFAULT_COMPOSITE)
+        .chain(constraints.composites.iter().map(String::as_str))
+        .filter_map(|selector| page.doc.query_selector_all(selector).ok())
+        .flatten()
+        .filter_map(|n| model.index.get(&n).copied())
+        .collect()
 }
 
 fn left_aligned(page: &Page, block: &Block) -> bool {
