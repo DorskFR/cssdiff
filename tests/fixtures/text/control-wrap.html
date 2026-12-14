@@ -1,0 +1,23 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.woff2"); }
+body { margin: 0; font: 16px/1.5 "Site"; }
+section { width: 360px; }
+button, .btn, .card { font: inherit; width: 150px; }
+.btn, .card { display: inline-block; background: #0a5; border: 1px solid #063; }
+.full { width: 100%; }
+</style></head><body>
+<section>
+<button id="a">Commencer gratuitement</button>
+<button id="b"><span>Commencer gratuitement</span></button>
+<button id="c"><div>Commencer gratuitement</div></button>
+<button id="d"><div><span>Commencer gratuitement</span></div></button>
+<a id="e" class="btn" href="#"><div>Commencer gratuitement</div></a>
+<button id="f"><div>Go</div><p>A description long enough to wrap in this narrow button</p></button>
+<button id="g" aria-describedby="g-help"><div>Go</div><div id="g-help">A description long enough to wrap in this narrow button</div></button>
+<button id="h"><div>Go</div><div>A description long enough to wrap in this narrow button</div></button>
+<a id="i" class="card" href="#"><h3>A description long enough to wrap in this narrow button</h3><div>Read</div></a>
+<a id="j" href="#" style="display:inline-block;width:150px"><div>Commencer gratuitement</div></a>
+<button id="k" class="full"><div>A description long enough to wrap in this narrow button</div></button>
+<label id="l" style="display:block;width:200px">Email<span style="display:block;width:150px">A description long enough to wrap in this narrow button</span><input></label>
+</section>
+</body></html>
