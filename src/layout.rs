@@ -819,7 +819,7 @@ pub fn check_page(
                     continue;
                 }
                 page.set_flags(state.flags(), true);
-                page.restyle();
+                page.restyle_damaged();
                 *layouts += 1;
                 pass(
                     page,
@@ -836,7 +836,7 @@ pub fn check_page(
         let mut hover_only: Vec<Hit> = Vec::new();
         if hover {
             page.set_flags(State::Hover.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             let shown = pass(
                 &page,
@@ -859,7 +859,7 @@ pub fn check_page(
         }
         if !hover_only.is_empty() {
             page.set_flags(State::Focus.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             let focused = pass(&page, false, false, &contrast_base, ":focus", &mut hits);
             for h in hover_only.drain(..) {
@@ -871,7 +871,7 @@ pub fn check_page(
         }
         if active {
             page.set_flags(State::Active.flags(), true);
-            page.restyle();
+            page.restyle_damaged();
             layouts += 1;
             pass(&page, true, false, &contrast_base, ":active", &mut hits);
             page.set_flags(State::Active.flags(), false);

@@ -98,6 +98,18 @@ pub enum Source {
     },
 }
 
+impl Source {
+    /// Bytes of a page's HTML on disk, 0 over HTTP: a guess at how long it takes to check.
+    pub fn weight(&self, relative: &Path) -> u64 {
+        match self {
+            Source::Dir { root, .. } => {
+                std::fs::metadata(root.join(relative)).map_or(0, |m| m.len())
+            }
+            Source::Http { .. } => 0,
+        }
+    }
+}
+
 /// Chrome's user-agent rules where Blitz's differ.
 static CHROME_UA: std::sync::LazyLock<UserAgentStylesheet> =
     std::sync::LazyLock::new(|| UserAgentStylesheet::parse(include_str!("chrome.css")));
@@ -293,6 +305,14 @@ impl Page {
         if let Some(size) = self.size {
             self.resolve_at(size);
         }
+    }
+
+    /// Restyle at the same viewport, laying out again only what the restyle
+    /// damaged: a colour change keeps the layout.
+    pub fn restyle_damaged(&mut self) {
+        self.doc.set_incremental_layout(true);
+        self.restyle();
+        self.doc.set_incremental_layout(false);
     }
 
     pub fn set_root_attr(&mut self, name: &str, value: Option<&str>) {

@@ -1721,6 +1721,27 @@ fn hover_only_content_is_reported_unless_focus_shows_it() {
 }
 
 #[test]
+fn hover_that_only_resizes_a_box_is_laid_out_again() {
+    let site = one_page(
+        ".drawer .panel { height: 0; overflow: hidden } .drawer:hover .panel { height: 80px }
+         .note { color: #333 } .drawer:hover .note { color: #111 }",
+        "<div class=drawer><p class=note>Drawer</p><div class=panel><p>Inside</p></div></div>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "hover-only"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        conditioned(&run),
+        vec![(
+            "warning".into(),
+            "hover-only".into(),
+            "html > body > div.drawer > div.panel".into(),
+            "shown on :hover, not on :focus or :focus-within".into(),
+            "".into()
+        )]
+    );
+}
+
+#[test]
 fn sticky_bars_covering_the_viewport_are_reported() {
     let site = one_page(
         "header { position: sticky; top: 0; height: 120px; background: #eee }

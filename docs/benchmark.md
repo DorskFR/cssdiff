@@ -403,20 +403,39 @@ The musl release binaries are several times slower than these numbers: see [rele
 
 ### Focus cost
 
-Focusing one control restyles only what depends on it: the `:focus-within` marker is set on its ancestors with a style snapshot, where Blitz's attribute setter restyled each ancestor's whole subtree, so the whole page, for every control. On the cctui copy and the generated site (defaults, 141 widths, `--theme dark --state hover,focus`, `--theme dark,night:data-theme=night --state hover,focus,active`, the same with `--device mobile`), the `focus-visible`, `focus-obscured`, `contrast` and `hover-only` findings and every finding under a condition are identical to 0.11.0.
+Focusing one control restyles only what depends on it: the `:focus-within` marker is set on its ancestors with a style snapshot, where Blitz's attribute setter restyled each ancestor's whole subtree, so the whole page, for every control.
 
-The cctui copy, 29 pages, glibc builds of both versions, 10 threads, median of 5 runs alternating the two versions. Other work kept the machine at a load of 7.5 to 11 on 10 cores, so wall times are higher than on an idle machine:
+Forcing `:hover`, `:focus` or `:active` on every element keeps the width, so only what the restyle damaged is laid out again: a hover that changes colours keeps the layout, one that changes a size or a `display` lays out what it touched. Every resolve at a new width still lays out the whole page, where Blitz's incremental layout keeps stale lines. Pages start largest first: `integrate/` takes 6.3 s of the sweep on its own and was 27th of 29, so it held up the end.
 
-| | 0.11.0 | 0.12.0 |
+With `--font-dir`, the families of one `.ttc` file enter the `sans-serif` fallback list in file order. They came in hash order, so the Noto CJK fonts gave a different fallback face, and different findings, from one run to the next.
+
+On the cctui copy and the generated site (defaults, 141 widths, `--theme dark --state hover,focus`, `--theme dark,night:data-theme=night --state hover,focus,active`, the same with `--device mobile` and with `--stress text-spacing,text-200`), every finding is identical before and after.
+
+The cctui copy, 29 pages, `--font-dir` Noto CJK, glibc release builds, 10 threads, median of 5 runs alternating the two builds. The machine was otherwise idle for the 141-width sweep (load 6 to 8, from the runs themselves); another job used about a core during the other rows:
+
+| | before | after |
 |---|---|---|
-| `layout --widths 320..1440:8` (141 widths) | 24.9 s (114 s CPU) | 13.0 s (60 s CPU) |
-| `layout`, defaults | 0.59 s | 0.44 s |
-| `layout --theme dark,paper:data-theme=light --state hover,focus,active` | 1.95 s | 1.24 s |
-| `layout --rule focus-visible` | 0.48 s | 0.26 s |
+| `layout --widths 320..1440:8` (141 widths) | 11.31 s (55 s CPU) | 6.88 s (46 s CPU) |
+| `layout`, defaults | 0.43 s | 0.31 s |
+| `layout --theme dark --state hover,focus` | 0.54 s | 0.35 s |
+| `layout --theme dark,night:data-theme=night --state hover,focus,active` | 1.02 s | 0.61 s |
+| the same with `--device mobile` | 1.35 s | 1.06 s |
+| generated site, 141 widths | 3.12 s (25 s CPU) | 1.81 s (15 s CPU) |
+| generated site, 141 widths, `--theme dark --state hover,focus` | 5.75 s (44 s CPU) | 3.29 s (27 s CPU) |
 
-In the 141-width sweep, the 99,516 focuses (each control alone, at each width) now take about 6 s of CPU (`--rule focus-visible` against `--rule focus-obscured`, below). Most of what remains is a second restyle and layout per width for `:hover` (8,178 layouts instead of 4,089): `--state none --ignore-rule focus-visible,hover-only` takes 3.5 to 5.1 s.
+Where the sweep's CPU goes, summed over threads:
 
-`--theme` judges `focus-visible` and `focus-obscured` again under each theme. At 141 widths (median of 3, load 4.5 to 5.7):
+| | before | after |
+|---|---|---|
+| style and layout at each width | 13 s | 15 s |
+| checks at each width | 8 s | 9 s |
+| `:hover` restyle and layout | 15 s | 5 s |
+| `:hover` checks | 4 s | 5 s |
+| focusing each control | 11 s | 12 s |
+
+The two profiles ran under different load, so the rows that did not change differ by a second or two.
+
+`--theme` judges `focus-visible` and `focus-obscured` again under each theme. At 141 widths, before this change (median of 3, load 4.5 to 5.7):
 
 | | no theme | `--theme dark` | the theme adds |
 |---|---|---|---|

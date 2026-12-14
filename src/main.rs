@@ -10,7 +10,9 @@ use cssdiff::layout::{self, Baseline, LayoutReport, Rule, Severity, Stress, Them
 use cssdiff::page::Source;
 use cssdiff::report::Report;
 use cssdiff::tokens::{self, Category};
-use cssdiff::{Device, Mode, Size, State, fonts, parallel, property, site};
+use cssdiff::{
+    Device, Mode, Size, State, fonts, parallel, parallel_heaviest_first, property, site,
+};
 
 /// Compare the computed styles of every element of two versions of a page or
 /// site, at every viewport, without a browser.
@@ -729,7 +731,8 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
         .collect();
     options.stress = args.stress.clone();
     let fonts = font_context(&args.font_dirs)?;
-    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+    let weights: Vec<u64> = pages.iter().map(|p| source.weight(p)).collect();
+    let results = parallel_heaviest_first(&weights, jobs(args.jobs), |i| {
         layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
     });
     let checked = results.into_iter().collect::<Result<Vec<_>>>()?;
