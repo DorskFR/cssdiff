@@ -18,6 +18,7 @@ cssdiff -v 390x844,1280x800 a.html b.html     # two files, custom viewports
 cssdiff -b /docs --json old/ new/             # site served under /docs, JSON report
 cssdiff -r routes.txt http://localhost:3001 http://localhost:3002   # server-rendered site
 cssdiff layout --widths 320..1440 dist        # bad wraps, overlaps, clipped text, small or misaligned boxes
+cssdiff layout --config constraints.json dist # the site's own rules: action rows, insets, single-line labels
 cssdiff tokens --scale site dist              # spacing, type and colour values off the design scale
 ```
 
@@ -136,13 +137,18 @@ fr.html
 | `asym-padding` | a control whose left and right, or top and bottom, padding differ (a `select`'s arrow side is exempt) | warning |
 | `group-spacing` | a heading, `legend`, `dt` or `label` closer to the content above it than to the content it introduces | warning |
 | `line-length` | a paragraph of three or more lines averaging over `--max-line-chars` (80) characters per line (CJK characters count double) | warning |
-| `contrast` | text under 4.5:1 against its background, or 3:1 when large (24 px, or 18.66 px bold), WCAG 1.4.3; disabled controls are exempt; `unverified` over a background image or gradient, over positioned content, or with a `text-shadow` | error |
+| `contrast` | text under 4.5:1 against its background, or 3:1 when large (24 px, or 18.66 px bold), WCAG 1.4.3; disabled controls are exempt; `unverified` over a background image or gradient, over positioned content, under a blend mode or filter, or with a `text-shadow`, each with its `reason` | error |
 | `hover-only` | content that `:hover` shows and neither `:focus`, `:focus-visible` nor `:focus-within` shows: out of reach of keyboards and touch screens | warning |
 | `sticky-space` | fixed and sticky bars across at least half the width that cover over `--sticky-max` (25) % of the viewport height together; `unverified` when only transformed bars (often closed drawers) cross the line | warning |
 | `zoom-blocked` | a `<meta name=viewport>` with `user-scalable=no` or `maximum-scale` under 2 | error |
 | `input-zoom` | with `--device mobile`: a text field, `select` or `textarea` under 16 px, which iOS Safari zooms into on focus | warning |
 | `focus-visible` | each focusable element focused alone, as Tab does (`:focus` and `:focus-visible` on it, `:focus-within` on its ancestors): nothing on the page changes its look (WCAG F78). A ring drawn by a container (`:focus-within`), a sibling (`input:focus + label`) or a `::before`/`::after` counts. An outline under 3:1 against its background is a warning; a change cssdiff cannot judge (a shadow, an underline, a new pseudo-element) is `unverified`. Chrome's own focus ring counts as visible | error |
 | `focus-obscured` | a fixed or sticky bar at the top or bottom edge taller than a focusable control, with no `scroll-padding` keeping scrolled-to controls out from under it (WCAG F110, C43); `unverified` when `scroll-padding` is set with `var()`, `calc()` or a percentage | warning |
+| `action-rows` | with `--config`: a group with more rows made only of controls than its `max` | error |
+| `repeated-action` | with `--config`: controls with the same accessible name and target repeated in one group, per-item copies (one Play per track) exempt | error |
+| `inset` | with `--config`: padding, border and margin stacked from a scope down to its content above a `max` or under a `min` | error |
+| `single-line` | with `--config`: text declared single-line that wraps, is clipped, spills out of its box or runs into an icon; an ellipsis only where the role allows truncation | error |
+| `unique-text` | with `--config`: the same text shown twice by elements declared unique, like a header title repeating the `h1` | error |
 
 `cssdiff layout --list-rules` prints each rule with the document it implements (WCAG, CSS, JLReq, the W3C ACT rules, WebKit), or `heuristic` for the typographic and spacing rules no standard defines.
 
@@ -214,12 +220,49 @@ Content stresses (`long`, `pseudo`, `cjk`, `numbers`, `no-media`, `none`, `one`,
 
 Cost: the summary counts the style and layout passes (`layouts`). The page as served takes one per viewport, `hover-only` one or two more, each theme and stress one more, and `:hover` and `:active` one more per theme. Focus is judged with style passes only, one per focusable element, which the count leaves out. The 29-page cctui documentation site at three viewports takes 0.4 s with the defaults and 1.1 s with a dark theme and both text stresses ([docs/benchmark.md](docs/benchmark.md#speed-in-0110)). Run sweeps like `--widths 320..1440` without conditions on every change, and conditions at a few viewports.
 
-To adopt it on a site with existing findings, record them and fail only on new ones:
+### Constraints from a config file
+
+`--config FILE` checks the rules a design system or an app declares about its own components, at every viewport and stress: how many rows of actions a group may hold, which actions may not repeat, how much padding may stack up from a container to its content, which labels must stay on one line (and which may truncate), which texts must not repeat. Schema and semantics: [docs/config.md](docs/config.md); a complete file: [examples/constraints.json](examples/constraints.json).
+
+```console
+$ cssdiff layout --config constraints.json --stress long album.html
+album.html
+  html > body > header > span
+    error      single-line      "wraps onto 4 lines" [long]  375px
+    error      single-line      "wraps onto 2 lines" [long]  768px
+  html > body > main
+    error      action-rows      "4 rows of actions, max 2"  375–1440px
+  html > body > main > h1
+    error      unique-text      "same text as html > body > header > span"  375–1440px
+  …
+1 page(s) × 3 viewport(s): 15 error(s), 0 warning(s), 2 uncertain, 0 unverified, 0 skipped, 0 fixed; 6 layouts in 5ms
+```
+
+The page and its file are the test fixtures `tests/fixtures/constraints/album-bad-equal.html` and `album.json`.
+
+In JSON, these findings also carry the `role` (the entry's `name`), the `selector`, and the `measured` value against the `allowed` one. An unknown key or a selector that does not parse is an error naming its path (`constraints.action-rows[0].maxx`), exit `2`.
+
+### Contrast coverage
+
+`--json` reports how much text `contrast` measured, per page, theme and viewport class (`compact`, `medium`, `expanded`): text checked, verified (passed or failed), and unverified by reason (`background-image`, `gradient`, `positioned-overlap`, `text-shadow`, `blend`, `unresolved`). `--require-contrast-coverage PCT` fails the run when less than `PCT` percent of the text was verified on any of them, and prints the coverage. Text reviewed by hand, like a title over a photo with a scrim, is listed in the config's `contrast-exceptions` with a reason and counts as verified by exception: [docs/config.md](docs/config.md#contrast-coverage).
+
+### Baselines
+
+To adopt it on a site with existing findings, record them and fail only on new or worse ones:
 
 ```sh
 cssdiff layout --widths 320..1440 --write-baseline layout-baseline.json dist/
 cssdiff layout --widths 320..1440 --baseline layout-baseline.json dist/
+cssdiff layout --widths 320..1440 --baseline layout-baseline.json --baseline-write dist/   # after fixes
 ```
+
+A baseline only shrinks:
+
+- A finding is known by its page, rule, element, subject and condition, not by its pixels. Its measure is recorded too (pixels cut or overflowed, the contrast missing, rows or repeats over the limit): a known finding that gets worse fails again, listed as `worse`; one that gets better is listed as `improved`, and the ones gone as `fixed`.
+- The file records what the run checked: rules, `--fail-on`, themes, states, stresses, device, viewports and config constraints. A run checking less exits `2`, naming what it drops: fewer findings because fewer were looked for is not progress.
+- `--baseline-write` rewrites the file after a run against it, and `--write-baseline` onto an existing file does the same: refused (exit `2`, the file left as it is) when the run has a new or worse finding or checks less, so only fixed findings and better measures leave it. There is no option to grow it: a new finding is fixed, not recorded.
+
+JSON lists the `new`, `worse`, `improved` and `fixed` findings under `baseline`. A baseline written by 0.13 or earlier still loads, matched by key only, with a warning until it is rewritten.
 
 Agreement with Chrome's line breaks: [docs/benchmark.md](docs/benchmark.md#line-breaks).
 
@@ -361,6 +404,9 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | `layout --tap-size` | `24` | Smallest target width and height, px |
 | `layout --align-tolerance` | `4` | Largest edge offset `near-align` reports, px |
 | `layout --max-line-chars` | `80` | Longest average paragraph line, characters |
+| `layout --config` | none | JSON file of the site's own constraints ([docs/config.md](docs/config.md)) |
+| `layout --require-contrast-coverage` | none | Smallest share of text `contrast` must verify, percent |
+| `--baseline`, `--baseline-write`, `--write-baseline` | none | Known findings, and rewriting them without growth (`layout`, `a11y`, `tokens`) |
 | `layout`, `a11y --fail-on` | every rule | Rules whose errors fail the run; the others' are reported only |
 | `tokens -c, --category` | all | Categories listed |
 | `tokens --scale` | none | JSON scale file, or `site` |

@@ -1,0 +1,19 @@
+{
+  "constraints": {
+    "action-rows": [
+      { "name": "album actions", "scope": "main", "max": 2 }
+    ],
+    "repeated-actions": [
+      { "name": "album actions", "scope": "main", "max": 1 }
+    ],
+    "unique-text": [
+      { "name": "page title", "selector": "header span, h1" }
+    ],
+    "single-line": [
+      { "name": "header title", "scope": "header", "selector": "span" }
+    ],
+    "insets": [
+      { "name": "content", "scope": "html", "selector": "main > *", "min": 16, "max": 32 }
+    ]
+  }
+}

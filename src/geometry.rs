@@ -7,7 +7,7 @@ use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::values::computed::Image;
 
-use crate::layout::{Hit, Options, Rule, Severity, in_code, normalize};
+use crate::layout::{Detail, Hit, Options, Rule, Severity, in_code, normalize};
 use crate::lines::{Block, is_cjk};
 use crate::page::{Page, Size};
 
@@ -114,13 +114,13 @@ impl Element {
     }
 }
 
-fn within(outer: &str, inner: &str) -> bool {
+pub(crate) fn within(outer: &str, inner: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn related(a: &str, b: &str) -> bool {
+pub(crate) fn related(a: &str, b: &str) -> bool {
     within(a, b) || within(b, a)
 }
 
@@ -474,6 +474,10 @@ impl<'a> Model<'a> {
         })
     }
 
+    pub(crate) fn blocks(&self) -> &[(&'a Block, usize)] {
+        &self.blocks
+    }
+
     pub(crate) fn keep_blocks(&mut self, keep: impl Fn(&Block) -> bool) {
         self.blocks.retain(|(b, _)| keep(b));
     }
@@ -525,6 +529,7 @@ impl Hits<'_> {
             label: label.to_string(),
             subject,
             margin,
+            detail: Detail::default(),
         });
     }
 }
@@ -546,6 +551,8 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
     asym_padding(model, &mut hits);
     group_spacing(model, &mut hits);
     line_length(page, model, &mut hits);
+    hits.out
+        .extend(crate::constraints::hits(page, model, options));
     hits.out
 }
 
@@ -676,7 +683,7 @@ fn clipped(page: &Page, model: &Model, hits: &mut Hits) {
 }
 
 /// Truncation the author asked for: an ellipsis, or a clip that hides on purpose.
-fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -> bool {
+pub(crate) fn intentional_cut(page: &Page, model: &Model, element: usize, clipper: usize) -> bool {
     let mut current = Some(element);
     while let Some(i) = current {
         let e = model.element(i);

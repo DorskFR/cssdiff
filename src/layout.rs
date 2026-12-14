@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use blitz_dom::NodeId;
 use parley::FontContext;
 use serde::{Deserialize, Serialize};
 use style::properties::{LonghandId, PropertyDeclarationId};
 
+pub use crate::baseline::{Baseline, BaselineEntry, Comparison};
 use crate::checks;
+use crate::config::Constraints;
 use crate::geometry::{self, View};
 use crate::lang;
 use crate::lines::{self, Block, Break};
@@ -77,6 +79,17 @@ pub enum Rule {
     FocusVisible,
     /// A fixed or sticky bar that can cover a focused control entirely
     FocusObscured,
+    /// More rows made only of controls in a group than --config allows
+    ActionRows,
+    /// Controls with the same accessible name and target repeated in one group (--config)
+    RepeatedAction,
+    /// Padding, border and margin stacked from a scope to its content outside the --config range
+    Inset,
+    /// Text declared single-line in --config that wraps, spills, is clipped or truncated, or
+    /// overlaps an icon
+    SingleLine,
+    /// The same text shown twice by elements --config declares unique, like a page title
+    UniqueText,
     /// A link, button, field or image with no accessible name
     NoName,
     /// An image without an alt attribute
@@ -106,7 +119,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 36] = [
+    pub const ALL: [Rule; 41] = [
         Rule::MidWord,
         Rule::Overflow,
         Rule::LinkSplit,
@@ -130,6 +143,11 @@ impl Rule {
         Rule::HoverOnly,
         Rule::FocusVisible,
         Rule::FocusObscured,
+        Rule::ActionRows,
+        Rule::RepeatedAction,
+        Rule::Inset,
+        Rule::SingleLine,
+        Rule::UniqueText,
         Rule::NoName,
         Rule::ImgAlt,
         Rule::LabelInName,
@@ -170,6 +188,11 @@ impl Rule {
             Rule::HoverOnly => "hover-only",
             Rule::FocusVisible => "focus-visible",
             Rule::FocusObscured => "focus-obscured",
+            Rule::ActionRows => "action-rows",
+            Rule::RepeatedAction => "repeated-action",
+            Rule::Inset => "inset",
+            Rule::SingleLine => "single-line",
+            Rule::UniqueText => "unique-text",
             Rule::NoName => "no-name",
             Rule::ImgAlt => "img-alt",
             Rule::LabelInName => "label-in-name",
@@ -232,7 +255,12 @@ impl Rule {
             | Rule::UnevenGap
             | Rule::AsymPadding
             | Rule::GroupSpacing
-            | Rule::StickySpace => return None,
+            | Rule::StickySpace
+            | Rule::ActionRows
+            | Rule::RepeatedAction
+            | Rule::Inset
+            | Rule::SingleLine
+            | Rule::UniqueText => return None,
         })
     }
 
@@ -263,8 +291,23 @@ impl Rule {
             .unwrap_or_default()
     }
 
+    /// Only checked when `--config` declares it.
+    pub fn from_config(self) -> bool {
+        matches!(
+            self,
+            Rule::ActionRows
+                | Rule::RepeatedAction
+                | Rule::Inset
+                | Rule::SingleLine
+                | Rule::UniqueText
+        )
+    }
+
     pub(crate) fn loses_content(self) -> bool {
-        matches!(self, Rule::Overflow | Rule::Overlap | Rule::Clipped)
+        matches!(
+            self,
+            Rule::Overflow | Rule::Overlap | Rule::Clipped | Rule::SingleLine
+        )
     }
 
     pub(crate) fn is_geometric(self) -> bool {
@@ -375,6 +418,7 @@ pub struct Options {
     pub themes: Vec<Theme>,
     pub states: Vec<State>,
     pub stress: Vec<Stress>,
+    pub constraints: Constraints,
 }
 
 impl Options {
@@ -391,6 +435,7 @@ impl Options {
             themes: Vec::new(),
             states: Vec::new(),
             stress: Vec::new(),
+            constraints: Constraints::default(),
         }
     }
 
@@ -546,6 +591,26 @@ pub(crate) struct Hit {
     pub label: String,
     pub subject: String,
     pub margin: Option<f32>,
+    pub detail: Detail,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Detail {
+    pub role: Option<String>,
+    pub selector: Option<String>,
+    pub measured: Option<f32>,
+    pub allowed: Option<f32>,
+    pub reason: Option<&'static str>,
+    /// How bad it is, in the rule's own unit; `-margin` when unset.
+    pub excess: Option<f32>,
+    /// Replaces the subject in baseline keys when the subject holds a measure.
+    pub fingerprint: Option<String>,
+}
+
+impl Hit {
+    fn excess(&self) -> Option<f32> {
+        self.detail.excess.or(self.margin.map(|m| -m))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -565,6 +630,54 @@ pub struct Finding {
     /// overflowed, or how far the pushed word was from fitting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margin: Option<f32>,
+    /// The `name` of the `--config` constraint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<f32>,
+    /// Why an `unverified` contrast could not be measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip)]
+    pub fingerprint: String,
+    /// The worst [`Hit::excess`] over every width.
+    #[serde(skip)]
+    pub excess: Option<f32>,
+}
+
+/// How much of a page's text `contrast` measured, under one theme at one viewport class.
+#[derive(Debug, Serialize)]
+pub struct Coverage {
+    pub theme: Option<String>,
+    pub viewport_class: &'static str,
+    pub checked: usize,
+    /// Measured (passed or failed), or listed in `contrast-exceptions`.
+    pub verified: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub unverified: usize,
+    pub reasons: BTreeMap<&'static str, usize>,
+    pub exceptions: Vec<Exception>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Exception {
+    pub path: String,
+    pub reason: String,
+}
+
+impl Coverage {
+    pub fn percent(&self) -> f32 {
+        if self.checked == 0 {
+            100.0
+        } else {
+            self.verified as f32 * 100.0 / self.checked as f32
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -580,23 +693,10 @@ pub struct PageLayout {
     pub findings: Vec<Finding>,
     pub skipped: Vec<Skipped>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub coverage: Vec<Coverage>,
     #[serde(skip)]
     pub layouts: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct BaselineEntry {
-    pub page: String,
-    pub path: String,
-    pub rule: Rule,
-    pub subject: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<String>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct Baseline {
-    pub findings: Vec<BaselineEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -605,6 +705,8 @@ pub struct LayoutReport {
     pub pages: Vec<PageLayout>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixed: Vec<BaselineEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Comparison>,
 }
 
 pub fn check_page(
@@ -670,6 +772,7 @@ pub fn check_page(
     };
     let mut layouts = 0;
     let mut labels: HashMap<String, String> = HashMap::new();
+    let mut tally = Tally::default();
     let mut padding: Option<[checks::Padding; 2]> = None;
     let mut losses: Vec<BTreeSet<(Rule, String, String)>> = Vec::new();
     for (index, &size) in viewports.iter().enumerate() {
@@ -708,7 +811,9 @@ pub fn check_page(
         }
         let mut contrast_base: BTreeSet<(String, String)> = BTreeSet::new();
         if contrast {
-            for h in checks::contrast(&page, &model, &text, false) {
+            let (found, outcomes) = checks::contrast_checked(&page, &model, &text, false);
+            tally.record(None, size, outcomes);
+            for h in found {
                 contrast_base.insert((h.key.clone(), h.subject.clone()));
                 base.push(h);
             }
@@ -885,7 +990,10 @@ pub fn check_page(
                 let all: Vec<&Block> = blocks.iter().filter(|b| checked.contains(&b.key)).collect();
                 let model = geometry::Model::new(&page, size, &all);
                 if contrast {
-                    for h in checks::contrast(&page, &model, &all, matches!(theme, Theme::Dark)) {
+                    let dark = matches!(theme, Theme::Dark);
+                    let (found, outcomes) = checks::contrast_checked(&page, &model, &all, dark);
+                    tally.record(Some(theme.name()), size, outcomes);
+                    for h in found {
                         seen.insert((h.key.clone(), h.subject.clone()));
                         if !contrast_base.contains(&(h.key.clone(), h.subject.clone())) {
                             hits.push((index, Some(theme.name().to_string()), h));
@@ -982,7 +1090,17 @@ pub fn check_page(
             fontless.into_iter().collect::<Vec<_>>().join(" / ")
         ));
     }
-    Ok(finish(
+    let exempt = exempt_paths(&page, &options.constraints);
+    if !exempt.is_empty() {
+        hits.retain(|(_, _, h)| {
+            !(h.rule == Rule::Contrast
+                && h.severity == Severity::Unverified
+                && exempt
+                    .iter()
+                    .any(|(path, _)| geometry::within(path, &h.key)))
+        });
+    }
+    let mut out = finish(
         &page,
         name,
         hits,
@@ -990,7 +1108,103 @@ pub fn check_page(
         skipped.into_values().collect(),
         warnings,
         layouts,
-    ))
+    );
+    out.coverage = tally.finish(&exempt);
+    Ok(out)
+}
+
+/// Contrast outcomes per theme and viewport class, the worst at any width
+/// of the class for each element.
+#[derive(Default)]
+struct Tally(BTreeMap<(Option<String>, &'static str), BTreeMap<String, checks::Outcome>>);
+
+/// https://m3.material.io/foundations/layout/applying-layout/window-size-classes
+pub fn viewport_class(width: u32) -> &'static str {
+    match width {
+        0..600 => "compact",
+        600..840 => "medium",
+        _ => "expanded",
+    }
+}
+
+impl Tally {
+    fn record(
+        &mut self,
+        theme: Option<&str>,
+        size: Size,
+        outcomes: Vec<(String, checks::Outcome)>,
+    ) {
+        use checks::Outcome;
+        let rank = |o: &Outcome| match o {
+            Outcome::Passed => 0,
+            Outcome::Failed => 1,
+            Outcome::Unverified(_) => 2,
+        };
+        let row = self
+            .0
+            .entry((theme.map(str::to_string), viewport_class(size.width)))
+            .or_default();
+        for (path, outcome) in outcomes {
+            let old = row.entry(path).or_insert(outcome);
+            if rank(&outcome) > rank(old) {
+                *old = outcome;
+            }
+        }
+    }
+
+    fn finish(self, exempt: &[(String, String)]) -> Vec<Coverage> {
+        use checks::Outcome;
+        self.0
+            .into_iter()
+            .map(|((theme, viewport_class), row)| {
+                let mut c = Coverage {
+                    theme,
+                    viewport_class,
+                    checked: row.len(),
+                    verified: 0,
+                    passed: 0,
+                    failed: 0,
+                    unverified: 0,
+                    reasons: checks::Reason::ALL.iter().map(|r| (r.name(), 0)).collect(),
+                    exceptions: Vec::new(),
+                };
+                for (path, outcome) in row {
+                    match outcome {
+                        Outcome::Passed => c.passed += 1,
+                        Outcome::Failed => c.failed += 1,
+                        Outcome::Unverified(reason) => {
+                            match exempt.iter().find(|(p, _)| geometry::within(p, &path)) {
+                                Some((_, why)) => c.exceptions.push(Exception {
+                                    path,
+                                    reason: why.clone(),
+                                }),
+                                None => {
+                                    c.unverified += 1;
+                                    *c.reasons.entry(reason.name()).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                c.verified = c.passed + c.failed + c.exceptions.len();
+                c
+            })
+            .collect()
+    }
+}
+
+/// Elements the config lists as reviewed by hand, with the reason given.
+fn exempt_paths(page: &Page, constraints: &Constraints) -> Vec<(String, String)> {
+    let names = page.names();
+    let mut out = Vec::new();
+    for e in &constraints.contrast_exceptions {
+        for node in page.doc.query_selector_all(&e.selector).unwrap_or_default() {
+            if let Some((path, _)) = names.get(&node) {
+                out.push((path.clone(), e.reason.clone()));
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn finish(
@@ -1027,6 +1241,7 @@ pub(crate) fn finish(
         findings,
         skipped,
         warnings,
+        coverage: Vec::new(),
         layouts,
     }
 }
@@ -1126,23 +1341,48 @@ fn lost_content(page: &Page, size: Size, options: &Options) -> Vec<Hit> {
 /// `(rule, path, subject, severity, condition)`
 type HitKey = (Rule, String, String, Severity, Option<String>);
 
+struct Grouped {
+    label: String,
+    indices: Vec<usize>,
+    margin: Option<f32>,
+    detail: Detail,
+    excess: Option<f32>,
+}
+
 fn group(hits: Vec<(usize, Option<String>, Hit)>) -> Vec<Finding> {
     let mut order: Vec<HitKey> = Vec::new();
-    let mut by_key: HashMap<HitKey, (String, Vec<usize>, Option<f32>)> = HashMap::new();
+    let mut by_key: HashMap<HitKey, Grouped> = HashMap::new();
     for (index, condition, hit) in hits {
+        let excess = hit.excess();
         let key = (hit.rule, hit.key, hit.subject, hit.severity, condition);
         let entry = by_key.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-            (hit.label, Vec::new(), hit.margin)
+            Grouped {
+                label: hit.label,
+                indices: Vec::new(),
+                margin: hit.margin,
+                detail: hit.detail,
+                excess: None,
+            }
         });
-        if entry.1.last() != Some(&index) {
-            entry.1.push(index);
+        if entry.indices.last() != Some(&index) {
+            entry.indices.push(index);
         }
+        entry.excess = match (entry.excess, excess) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
     }
     order
         .into_iter()
         .map(|key| {
-            let (label, indices, margin) = by_key.remove(&key).unwrap();
+            let Grouped {
+                label,
+                indices,
+                margin,
+                detail,
+                excess,
+            } = by_key.remove(&key).unwrap();
             let (rule, path, subject, severity, condition) = key;
             let source = condition
                 .as_deref()
@@ -1154,11 +1394,18 @@ fn group(hits: Vec<(usize, Option<String>, Hit)>) -> Vec<Finding> {
                 severity,
                 element: label,
                 path,
-                subject,
                 condition,
                 widths: ranges(&indices),
                 source,
                 margin: margin.map(|m| (m * 10.0).round() / 10.0),
+                role: detail.role,
+                selector: detail.selector,
+                measured: detail.measured,
+                allowed: detail.allowed,
+                reason: detail.reason,
+                fingerprint: detail.fingerprint.unwrap_or_else(|| subject.clone()),
+                excess,
+                subject,
             }
         })
         .collect()
@@ -1210,6 +1457,7 @@ fn block_hits(page: &Page, block: &Block, view: &View, options: &Options) -> Vec
             label: block.label.clone(),
             subject,
             margin,
+            detail: Detail::default(),
         });
     };
     let chosen =
@@ -1341,6 +1589,7 @@ fn viewport_overflow(page: &Page, size: Size) -> Vec<Hit> {
                         label,
                         subject: "past the viewport's right edge".into(),
                         margin: Some(-over),
+                        detail: Detail::default(),
                     });
                 }
                 continue;
@@ -1844,63 +2093,6 @@ fn strip_comments(css: &str) -> String {
     out
 }
 
-impl Baseline {
-    pub fn read(path: &Path) -> Result<Baseline> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading baseline {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parsing baseline {}", path.display()))
-    }
-
-    pub fn of(pages: &[PageLayout]) -> Baseline {
-        let mut findings: Vec<BaselineEntry> = pages
-            .iter()
-            .flat_map(|p| p.findings.iter().map(|f| entry(&p.page, f)))
-            .collect();
-        findings.sort();
-        findings.dedup();
-        Baseline { findings }
-    }
-
-    pub fn write(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
-            .with_context(|| format!("writing baseline {}", path.display()))
-    }
-
-    /// Returns the entries of checked pages that are no longer found.
-    pub fn apply(&self, pages: &mut [PageLayout]) -> Vec<BaselineEntry> {
-        let known: BTreeSet<&BaselineEntry> = self.findings.iter().collect();
-        let mut seen: BTreeSet<BaselineEntry> = BTreeSet::new();
-        for page in pages.iter_mut() {
-            let name = page.page.clone();
-            page.findings.retain(|f| {
-                let e = entry(&name, f);
-                if known.contains(&e) {
-                    seen.insert(e);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let checked: BTreeSet<&str> = pages.iter().map(|p| p.page.as_str()).collect();
-        self.findings
-            .iter()
-            .filter(|e| checked.contains(e.page.as_str()) && !seen.contains(*e))
-            .cloned()
-            .collect()
-    }
-}
-
-fn entry(page: &str, f: &Finding) -> BaselineEntry {
-    BaselineEntry {
-        page: page.to_string(),
-        path: f.path.clone(),
-        rule: f.rule,
-        subject: f.subject.clone(),
-        condition: f.condition.clone(),
-    }
-}
-
 impl LayoutReport {
     pub fn count(&self, severity: Severity) -> usize {
         self.pages
@@ -1962,6 +2154,9 @@ impl LayoutReport {
                 e.subject
             )
             .unwrap();
+        }
+        if let Some(comparison) = &self.baseline {
+            out.push_str(&comparison.to_text());
         }
         out
     }

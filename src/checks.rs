@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use blitz_dom::{CopyStyleGetters, NodeId, local_name};
+use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::computed_values::position::T as Position;
 use style::properties::{
     ComputedValues, LonghandId, PropertyDeclarationId, PropertyId, style_structs,
@@ -8,7 +9,7 @@ use style::properties::{
 use style::values::computed::Image;
 
 use crate::geometry::Model;
-use crate::layout::{Hit, Options, Rule, Severity};
+use crate::layout::{Detail, Hit, Options, Rule, Severity};
 use crate::lines::Block;
 use crate::page::{Page, Size, Styles};
 use style::servo_arc::Arc as ServoArc;
@@ -32,6 +33,7 @@ fn hit(
         label: label.to_string(),
         subject,
         margin,
+        detail: Detail::default(),
     }
 }
 
@@ -119,6 +121,9 @@ fn hex([r, g, b]: [f32; 3]) -> String {
 struct Layer {
     background: [f32; 4],
     image: bool,
+    gradient: bool,
+    /// `mix-blend-mode`, `filter` or `backdrop-filter`: the colours drawn are not the ones declared.
+    blend: bool,
     opacity: f32,
     /// Positioned out of the flow: whatever it is drawn over is unknown.
     layered: bool,
@@ -135,14 +140,16 @@ fn layers(page: &Page, element: NodeId) -> Vec<Layer> {
             && let Some(styles) = node.primary_styles()
         {
             let background = styles.get_background();
+            let images = &background.background_image.0;
+            let effects = styles.get_effects();
             out.push(Layer {
                 background: rgba(styles.resolve_color(&background.background_color)),
-                image: background
-                    .background_image
-                    .0
-                    .iter()
-                    .any(|i| !matches!(i, Image::None)),
-                opacity: styles.get_effects().opacity,
+                image: images.iter().any(|i| !matches!(i, Image::None)),
+                gradient: images.iter().any(|i| matches!(i, Image::Gradient(_))),
+                blend: effects.mix_blend_mode != MixBlendMode::Normal
+                    || !effects.filter.0.is_empty()
+                    || !effects.backdrop_filter.0.is_empty(),
+                opacity: effects.opacity,
                 layered: matches!(
                     *styles.get_box().get_position(),
                     Position::Absolute | Position::Fixed
@@ -165,7 +172,7 @@ fn paint(layers: &[Layer], canvas: Pixel, text: [f32; 4]) -> (Pixel, Pixel) {
             };
         };
         let base = if layer.layered { Pixel::UNKNOWN } else { under };
-        let own = if layer.image {
+        let own = if layer.image || layer.blend {
             Pixel::UNKNOWN
         } else {
             base.under(layer.background)
@@ -262,6 +269,71 @@ struct Measure {
     shadow: bool,
     over: Pixel,
     under: Pixel,
+    reason: Reason,
+}
+
+/// Why a text's contrast could not be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reason {
+    BackgroundImage,
+    Gradient,
+    PositionedOverlap,
+    TextShadow,
+    Blend,
+    Unresolved,
+}
+
+impl Reason {
+    pub const ALL: [Reason; 6] = [
+        Reason::BackgroundImage,
+        Reason::Gradient,
+        Reason::PositionedOverlap,
+        Reason::TextShadow,
+        Reason::Blend,
+        Reason::Unresolved,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Reason::BackgroundImage => "background-image",
+            Reason::Gradient => "gradient",
+            Reason::PositionedOverlap => "positioned-overlap",
+            Reason::TextShadow => "text-shadow",
+            Reason::Blend => "blend",
+            Reason::Unresolved => "unresolved",
+        }
+    }
+}
+
+/// The innermost layer that hides the backdrop, read from the text outwards.
+fn unknown_reason(layers: &[Layer]) -> Reason {
+    if layers.iter().any(|l| l.blend) {
+        return Reason::Blend;
+    }
+    for layer in layers.iter().rev() {
+        if layer.image {
+            return if layer.gradient {
+                Reason::Gradient
+            } else {
+                Reason::BackgroundImage
+            };
+        }
+        if layer.background[3] >= 0.999 && layer.opacity >= 0.999 {
+            break;
+        }
+        if layer.layered {
+            return Reason::PositionedOverlap;
+        }
+    }
+    Reason::Unresolved
+}
+
+/// What contrast found for one text element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Passed,
+    Failed,
+    Unverified(Reason),
 }
 
 fn canvas(page: &Page, dark: bool) -> Pixel {
@@ -281,14 +353,21 @@ fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
     if text[3] == 0.0 {
         return None;
     }
-    let (under, over) = paint(&layers(page, node), canvas, text);
+    let layers = layers(page, node);
+    let (under, over) = paint(&layers, canvas, text);
+    let unknown = under.unknown.max(over.unknown) > 0.01;
     Some(Measure {
         ratio: contrast_ratio(over.known(), under.known()),
         needed: needed(&styles),
-        unknown: under.unknown.max(over.unknown) > 0.01,
+        unknown,
         shadow: !styles.slow_clone_text_shadow().0.is_empty(),
         over,
         under,
+        reason: if unknown {
+            unknown_reason(&layers)
+        } else {
+            Reason::TextShadow
+        },
     })
 }
 
@@ -303,9 +382,20 @@ fn needed(styles: &ComputedValues) -> f32 {
     }
 }
 
+fn outcome(m: &Measure) -> Outcome {
+    if m.ratio + 0.005 >= m.needed && !m.unknown {
+        Outcome::Passed
+    } else if m.unknown || m.shadow {
+        Outcome::Unverified(m.reason)
+    } else {
+        Outcome::Failed
+    }
+}
+
 fn contrast_hit(e: &Text, m: &Measure) -> Option<Hit> {
     let needed = m.needed;
-    if m.ratio + 0.005 >= needed && !m.unknown {
+    let outcome = outcome(m);
+    if outcome == Outcome::Passed {
         return None;
     }
     let severity = if m.unknown || m.shadow {
@@ -326,14 +416,18 @@ fn contrast_hit(e: &Text, m: &Measure) -> Option<Hit> {
             hex(m.under.known())
         )
     };
-    Some(hit(
-        Rule::Contrast,
-        severity,
-        &e.key,
-        &e.label,
-        subject,
-        None,
-    ))
+    let mut h = hit(Rule::Contrast, severity, &e.key, &e.label, subject, None);
+    match outcome {
+        Outcome::Unverified(reason) => {
+            h.detail.reason = Some(reason.name());
+            h.detail.fingerprint = Some("unverified".into());
+        }
+        _ => {
+            h.detail.excess = Some(needed - m.ratio);
+            h.detail.fingerprint = Some(format!("needs {needed}:1"));
+        }
+    }
+    Some(h)
 }
 
 /// Every visible text element's contrast at the resolved `size`, for
@@ -362,6 +456,26 @@ pub(crate) fn contrast_of<'a>(
         .into_iter()
         .filter_map(|e| contrast_hit(e, &measure(page, e.node, canvas)?))
         .collect()
+}
+
+/// [`contrast`], with what it found for every text element: `(path, outcome)`.
+pub(crate) fn contrast_checked(
+    page: &Page,
+    model: &Model,
+    blocks: &[&Block],
+    dark: bool,
+) -> (Vec<Hit>, Vec<(String, Outcome)>) {
+    let canvas = canvas(page, dark);
+    let mut hits = Vec::new();
+    let mut outcomes = Vec::new();
+    for e in text_elements(page, model, blocks) {
+        let Some(m) = measure(page, e.node, canvas) else {
+            continue;
+        };
+        outcomes.push((e.key.clone(), outcome(&m)));
+        hits.extend(contrast_hit(&e, &m));
+    }
+    (hits, outcomes)
 }
 
 /// Chrome paints the canvas dark only when the page opts in with `color-scheme`.
@@ -698,6 +812,8 @@ mod tests {
         let layer = |bg: [f32; 4], opacity: f32| Layer {
             background: bg,
             image: false,
+            gradient: false,
+            blend: false,
             opacity,
             layered: false,
         };
@@ -717,6 +833,38 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         );
         assert_eq!(faded.known(), [0.5; 3]);
+    }
+
+    #[test]
+    fn the_innermost_unknown_layer_gives_the_reason() {
+        let layer = |background: [f32; 4], image: bool, layered: bool| Layer {
+            background,
+            image,
+            gradient: false,
+            blend: false,
+            opacity: 1.0,
+            layered,
+        };
+        let clear = [0.0; 4];
+        let white = [1.0; 4];
+        assert_eq!(
+            unknown_reason(&[layer(clear, true, false), layer(clear, false, true)]),
+            Reason::PositionedOverlap
+        );
+        assert_eq!(
+            unknown_reason(&[layer(clear, false, true), layer(clear, true, false)]),
+            Reason::BackgroundImage
+        );
+        assert_eq!(
+            unknown_reason(&[layer(clear, true, false), layer(white, false, false)]),
+            Reason::Unresolved
+        );
+        let mut blended = layer(white, false, false);
+        blended.blend = true;
+        assert_eq!(
+            unknown_reason(&[blended, layer(clear, true, false)]),
+            Reason::Blend
+        );
     }
 }
 

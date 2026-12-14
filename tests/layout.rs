@@ -457,11 +457,21 @@ fn baseline_fails_only_on_new_findings() {
 
     let run = layout(
         site.path(),
-        &["--widths", "250..350", "--baseline", baseline],
+        &["--widths", "200..350", "--baseline", baseline],
     );
     assert_eq!(
         run.code, 0,
-        "a width shift keeps the finding known: {}",
+        "more widths keep the finding known: {}",
+        run.stderr
+    );
+    let run = layout(
+        site.path(),
+        &["--widths", "250..350", "--baseline", baseline],
+    );
+    assert_eq!(run.code, 2, "fewer widths check less: {}", run.stderr);
+    assert!(
+        run.stderr.contains("drops viewport 200x900"),
+        "{}",
         run.stderr
     );
 

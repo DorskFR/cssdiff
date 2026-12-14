@@ -8,7 +8,7 @@ use blitz_dom::{CopyStyleGetters, Node, NodeId};
 use style::computed_values::visibility::T as Visibility;
 
 use crate::geometry::Model;
-use crate::layout::{Hit, Options, Rule, Severity};
+use crate::layout::{Detail, Hit, Options, Rule, Severity};
 use crate::page::Page;
 
 fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
@@ -671,6 +671,7 @@ pub(crate) fn hits(page: &Page, model: &Model, options: &Options) -> Vec<Hit> {
                 label: label.clone(),
                 subject,
                 margin: None,
+                detail: Detail::default(),
             });
         }
     };
@@ -1069,6 +1070,7 @@ fn reading_order(page: &Page, model: &Model) -> Vec<Hit> {
                 label: e.label.clone(),
                 subject: "CSS shows its content in another order than the DOM".into(),
                 margin: None,
+                detail: Detail::default(),
             });
         }
     }

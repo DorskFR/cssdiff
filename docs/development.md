@@ -17,6 +17,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `src/lines.rs` | Every laid-out line: text, width, slack, break reason, owning elements |
 | `src/layout.rs` | `cssdiff layout` text rules, width ranges and baseline |
 | `src/geometry.rs` | `cssdiff layout` box rules: every element's box, visibility and clipping at one width |
+| `src/config.rs` | `--config` file: parsing, validation with key paths, selector checks |
+| `src/constraints.rs` | `--config` rules: action rows, repeated actions, insets, single-line text, unique text |
+| `src/baseline.rs` | `--baseline`: fingerprints, measures, run options, refusing growth |
 | `src/checks.rs` | `cssdiff layout` accessibility rules: contrast, sticky space, focus visibility and obscuring, input zoom, zoom blocking, hover-only content |
 | `src/a11y.rs` | `cssdiff a11y`: roles, accessible names (accname 1.2, HTML-AAM), states, the tree, ARIA validity, page structure, reading order |
 | `src/content.rs` | Content stresses: long, pseudo-localised, CJK and numeric text, missing media, 0/1/20 repeated items |
@@ -30,7 +33,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `examples/lines.rs` | Dumps every block's line breaks at every width, for engine comparisons |
 | `examples/boxes.rs` | Dumps every element's border box at every width, for engine comparisons |
 | `examples/contrast.rs` | Dumps every visible text element's contrast ratio per theme, for engine comparisons |
-| `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license) |
+| `tests/fixtures/fonts` | DejaVu Sans, Latin subset (Bitstream Vera license); Noto Sans CJK KR and JP subsets (SIL OFL) |
+| `tests/fixtures/constraints` | Album pages and their `--config`, from the tsumikit floor fixtures |
 | `bench/` | Validation against Chrome and timing ([benchmark.md](benchmark.md)) |
 | `bench/a11y/` | Accessible-name cases, checked against Chrome's accessibility tree |
 | `bench/budget.sh` | Every `layout` condition on a generated 30-page site, failing over a time budget (CI) |

@@ -773,7 +773,12 @@ fn baselined_errors_are_neither_blocking_nor_non_blocking() {
 
     let focus = layout_of(
         &site,
-        &["--baseline", baseline, "--fail-on", "focus-visible"],
+        &[
+            "--baseline",
+            baseline,
+            "--fail-on",
+            "contrast,focus-visible",
+        ],
     );
     assert_eq!(focus.code, 1, "{}", focus.stderr);
     assert!(

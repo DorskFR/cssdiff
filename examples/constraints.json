@@ -1,0 +1,24 @@
+{
+  "constraints": {
+    "action-rows": [
+      { "name": "album actions", "scope": "main", "max": 2 }
+    ],
+    "repeated-actions": [
+      { "name": "album actions", "scope": "main", "max": 1, "item": "li, tr, [role=row], .track" }
+    ],
+    "insets": [
+      { "name": "content", "scope": "html", "selector": "main > *", "min": 16, "max": 24 },
+      { "name": "card body", "scope": ".card", "selector": ".card > p", "max": 32, "sides": ["left"] }
+    ],
+    "single-line": [
+      { "name": "nav label", "scope": "nav", "selector": "a" },
+      { "name": "card title", "scope": ".card", "selector": "h3", "truncate": true, "icon": "svg, img" }
+    ],
+    "unique-text": [
+      { "name": "page title", "selector": "header .title, h1" }
+    ],
+    "contrast-exceptions": [
+      { "selector": ".hero h2", "reason": "white on a dark scrim over the photo, reviewed" }
+    ]
+  }
+}
