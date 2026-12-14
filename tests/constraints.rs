@@ -448,3 +448,58 @@ fn a_label_wrapping_beside_its_count_still_fails() {
     );
     assert_eq!(run.code, 1);
 }
+
+const LABELLED: &str = "<main><button><span class=label>A label long enough to wrap</span></button><button class=icon>An icon button long enough to wrap</button></main>";
+
+#[test]
+fn has_selects_like_page_css() {
+    let css = "button { width: 80px }";
+    let wraps = |config: &str| {
+        let run = Site::new(css, LABELLED, config).layout(&[]);
+        assert_ne!(run.code, 2, "{}", run.stderr);
+        of_rule(&run, "single-line")
+            .into_iter()
+            .map(|f| (f.0, f.1))
+            .collect::<Vec<_>>()
+    };
+    let first = (
+        "html > body > main > button".to_string(),
+        "wraps onto 4 lines".to_string(),
+    );
+    assert_eq!(
+        wraps(
+            r#"{"constraints": {"single-line": [{"name": "b", "selector": "button:has(.label)"}]}}"#
+        ),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(
+        wraps(r#"{"constraints": {"single-line": [{"selector": "button:has(.icon, > .label)"}]}}"#),
+        [first]
+    );
+    let others =
+        wraps(r#"{"constraints": {"single-line": [{"selector": "button:not(:has(.label))"}]}}"#);
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert_eq!(
+        others[0].0, "html > body > main > button.icon[2]",
+        "{others:?}"
+    );
+}
+
+#[test]
+fn has_scopes_a_constraint() {
+    let body = "<nav class=a><a href=/a>Illinois</a></nav><nav class=b><a href=/b><b>Illinois</b></a></nav>";
+    let css = "nav a { display: block; width: 72px; font-size: 20px }";
+    let scoped = |scope: &str| {
+        let config = format!(
+            r#"{{"constraints": {{"single-line": [{{"scope": "{scope}", "selector": "a"}}]}}}}"#
+        );
+        let run = Site::new(css, body, &config).layout(&["--stress", "long"]);
+        assert_ne!(run.code, 2, "{}", run.stderr);
+        of_rule(&run, "single-line")
+            .into_iter()
+            .map(|f| f.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scoped("nav:has(b)"), ["html > body > nav.b[2] > a"]);
+    assert_eq!(scoped("nav:not(:has(b))"), ["html > body > nav.a > a"]);
+}

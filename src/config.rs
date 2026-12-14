@@ -299,13 +299,14 @@ impl Constraints {
 
     /// Every selector must parse: an invalid one would match nothing and pass.
     pub fn check_selectors(&self) -> Result<()> {
+        crate::property::prefs();
         let doc = blitz_html::HtmlDocument::from_html(
             "<!doctype html><html><body></body></html>",
             blitz_dom::DocumentConfig::default(),
         )
         .into_inner();
         for (path, selector) in self.selectors() {
-            if doc.query_selector_all(selector).is_err() {
+            if doc.try_parse_selector_list(selector).is_err() {
                 bail!("{path}: invalid CSS selector {selector:?}");
             }
         }
@@ -452,5 +453,36 @@ mod tests {
             format!("{:#}", bad.check_selectors().unwrap_err()),
             "constraints.unique-text[0].selector: invalid CSS selector \"h1[[\""
         );
+    }
+
+    #[test]
+    fn every_selector_field_accepts_has() {
+        let h = ":has(> .label)";
+        let l = "button:has(.a, > .b)";
+        let n = "li:not(:has(svg, img))";
+        let c = Constraints::parse(&format!(
+            r#"{{"constraints": {{
+                "action-rows": [{{"scope": "main{h}", "max": 2}}],
+                "repeated-actions": [{{"scope": "ul{h}", "item": "{n}"}}],
+                "insets": [{{"scope": "section{h}", "selector": "{l}", "max": 8}}],
+                "single-line": [{{"scope": "nav{h}", "selector": "{l}", "icon": "{n}"}}],
+                "unique-text": [{{"scope": "main{h}", "selector": "{n}"}}],
+                "contrast-exceptions": [{{"selector": "{l}", "reason": "r"}}]
+            }}}}"#
+        ))
+        .unwrap();
+        assert_eq!(c.selectors().len(), 11);
+        assert!(c.selectors().iter().all(|(_, s)| s.contains(":has(")));
+        c.check_selectors().unwrap();
+        for bad in ["a:has(", "a:has()", ":not(:has(b[[))"] {
+            let c = Constraints::parse(&format!(
+                r#"{{"constraints": {{"insets": [{{"selector": "p", "scope": "{bad}", "max": 1}}]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                format!("{:#}", c.check_selectors().unwrap_err()),
+                format!("constraints.insets[0].scope: invalid CSS selector {bad:?}")
+            );
+        }
     }
 }
