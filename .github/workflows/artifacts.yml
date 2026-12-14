@@ -78,6 +78,23 @@ jobs:
           name: ${{ matrix.name }}
           path: dist
       - run: chmod +x dist/${{ matrix.name }}
+      - name: previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.name }}
+        run: |
+          case $NAME in
+            cssdiff-x86_64-linux-musl) old=cssdiff-linux-amd64 ;;
+            cssdiff-aarch64-linux-musl) old=cssdiff-linux-arm64 ;;
+            *) old=$NAME ;;
+          esac
+          for asset in "$NAME" "$old"; do
+            if gh release download --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir previous 2>/dev/null; then
+              chmod +x "previous/$asset"
+              echo "BASELINE=previous/$asset" >> "$GITHUB_ENV"
+              break
+            fi
+          done
       - run: bench/budget.sh
         env:
           CSSDIFF: dist/${{ matrix.name }}

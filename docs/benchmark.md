@@ -472,28 +472,31 @@ The same glibc binary on `debian:bookworm-slim` makes an 88.0 MB image.
 
 ## Speed budget
 
-`bench/budget.sh` times nine commands on the generated 30-page site, each against its own limit in `bench/budget-limits.tsv`, one column per release binary. CI and the release run it on every Linux and macOS artifact before anything is published, and write a table per artifact to the job summary. A command over its limit is rerun up to twice; the best time must fit.
+`bench/budget.sh` times nine commands on the generated 30-page site, each against its own limit in `bench/budget-limits.tsv`, one column per release binary. CI and the release run it on every Linux and macOS artifact before anything is published, and write a table per artifact to the job summary, with the runner's CPU.
+
+The gate is the previous release: CI downloads its binary of the same artifact and times both, alternating, on the same runner. A command more than 1.3× (+0.05 s) slower than the previous release fails, whatever the runner's hardware. GitHub's x86_64 runners differ in speed by up to 1.7× for the same binary (the 0.12.0 glibc sweep took 3.64 s on one run and 6.29 s on another), so absolute limits alone would fail at random. The absolute limits stay as a backstop, at 2.5× the CI median, for an artifact with no previous release. A command over either is rerun up to twice; the best time must fit.
 
 ```sh
 bench/budget.sh                                              # target/release/cssdiff, this machine's glibc column
 CSSDIFF=dist/cssdiff-x86_64-linux-musl ARTIFACT=cssdiff-x86_64-linux-musl bench/budget.sh
-MEASURE=5 bench/budget.sh                                    # medians of 5 and 1.5× each, nothing checked
+BASELINE=previous/cssdiff bench/budget.sh                    # also within 1.3× of a previous binary
+MEASURE=5 bench/budget.sh                                    # medians of 5 and 2.5× each, nothing checked
 ```
 
-On the CI runners, `MEASURE=5` runs from the `measure-budget` label on a pull request or `gh workflow run ci.yml`. A limit is 1.5× the median of 5 on the CI runner, so a 2× slowdown of any command fails.
+On the CI runners, `MEASURE=5` runs from the `measure-budget` label on a pull request or `gh workflow run ci.yml`. A limit is 2.5× the median of 5 on the CI runner.
 
-Limits (seconds), 1.5× the CI medians of 0.12.0 (`measure-budget` run on the release pull request):
+Limits (seconds), 2.5× the CI medians of 0.12.0 (`measure-budget` run on the release pull request):
 
 | command | x86_64 gnu | aarch64 gnu | x86_64 musl | aarch64 musl | darwin arm64 |
 |---|---|---|---|---|---|
-| `layout` | 0.20 | 0.20 | 0.45 | 0.85 | 0.25 |
-| `layout-conditions` (`--theme dark,night --state hover,focus,active --stress text-spacing,text-200`) | 0.60 | 0.70 | 1.35 | 2.50 | 0.65 |
-| `layout-mobile` (the same with `--device mobile`) | 0.40 | 0.45 | 1.05 | 1.85 | 0.50 |
-| `layout-content` (`--stress long,pseudo,numbers,no-media,none,one,many`) | 1.05 | 1.05 | 2.20 | 3.80 | 1.25 |
-| `a11y` | 0.10 | 0.10 | 0.25 | 0.45 | 0.15 |
-| `a11y-tree` | 0.10 | 0.10 | 0.30 | 0.45 | 0.15 |
-| `diff` (`cssdiff --a11y --focus --hover`) | 0.95 | 1.00 | 2.25 | 4.80 | 1.10 |
-| `sweep` (`-w 320..1440:8`, 141 widths) | 5.50 | 6.70 | 14.75 | 26.80 | 6.20 |
-| `sweep-dark-hover-focus` (the same with `--theme dark --state hover,focus`) | 9.40 | 11.20 | 24.60 | 49.15 | 11.35 |
+| `layout` | 0.30 | 0.35 | 0.75 | 1.40 | 0.35 |
+| `layout-conditions` (`--theme dark,night --state hover,focus,active --stress text-spacing,text-200`) | 1.00 | 1.10 | 2.20 | 4.20 | 1.10 |
+| `layout-mobile` (the same with `--device mobile`) | 0.70 | 0.75 | 1.70 | 3.05 | 0.85 |
+| `layout-content` (`--stress long,pseudo,numbers,no-media,none,one,many`) | 1.70 | 1.75 | 3.65 | 6.35 | 2.05 |
+| `a11y` | 0.15 | 0.15 | 0.40 | 0.75 | 0.20 |
+| `a11y-tree` | 0.15 | 0.15 | 0.45 | 0.70 | 0.20 |
+| `diff` (`cssdiff --a11y --focus --hover`) | 1.50 | 1.60 | 3.75 | 7.95 | 1.80 |
+| `sweep` (`-w 320..1440:8`, 141 widths) | 9.10 | 11.15 | 24.55 | 44.65 | 10.30 |
+| `sweep-dark-hover-focus` (the same with `--theme dark --state hover,focus`) | 15.60 | 18.60 | 40.95 | 81.95 | 18.90 |
 
 With limits taken from 0.10.0 the same way, the 0.11.0 glibc binary fails the sweep (4.05 s over 2.30 s) and the themed sweep (5.45 s over 3.00 s), the cost of judging focus one control at a time.

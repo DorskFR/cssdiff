@@ -2,6 +2,9 @@
 
 budget.py SITE FONTS        writes the site
 budget.py --time BIN SITE   times BIN on it against budget-limits.tsv; MEASURE=N prints medians of N runs instead
+
+BASELINE=BIN2 also times BIN2, the previous release, alternating with BIN on the same machine: BIN fails
+when it is more than RATIO times slower. Runner hardware varies too much for absolute limits alone.
 """
 
 import math
@@ -88,7 +91,9 @@ COMMANDS = {
     "sweep-dark-hover-focus": ["layout", "{site}", "--json", "-w", SWEEP, "--theme", "dark", "--state", "hover,focus"],
 }
 ATTEMPTS = 3
-HEADROOM = 1.5
+HEADROOM = 2.5
+RATIO = 1.3
+SLACK = 0.05
 
 
 def write_site(out: pathlib.Path, fonts: pathlib.Path) -> None:
@@ -129,27 +134,35 @@ def suggest(median: float) -> float:
     return math.ceil(round(median * HEADROOM * 20, 6)) / 20
 
 
-def check(bin_: str, commands: dict[str, list[str]], limits: dict[str, float]) -> tuple[list[str], bool]:
-    rows = ["| command | seconds | limit | result |", "|---|---|---|---|"]
+def check(
+    bin_: str, commands: dict[str, list[str]], limits: dict[str, float], baseline: str | None
+) -> tuple[list[str], bool]:
+    rows = ["| command | seconds | limit | previous release | ratio | result |", "|---|---|---|---|---|---|"]
     ok = True
     for name, args in commands.items():
         limit = limits.get(name, 0.0)
-        best = math.inf
+        best = base = math.inf
         for attempt in range(1, ATTEMPTS + 1):
+            if baseline:
+                elapsed, _ = run(baseline, args)
+                base = min(base, elapsed)
             elapsed, summary = run(bin_, args)
             best = min(best, elapsed)
-            print(f"[{elapsed:.2f}s, limit {limit:.2f}s] {name}: {summary}", flush=True)
-            if best <= limit or name not in limits:
+            print(f"[{elapsed:.2f}s, limit {limit:.2f}s, previous {base:.2f}s] {name}: {summary}", flush=True)
+            slower = baseline is not None and best > base * RATIO + SLACK
+            if name not in limits or (best <= limit and not slower):
                 break
-        ok &= best <= limit
+        failures = []
         if name not in limits:
-            result = "**no limit**: set one in budget-limits.tsv from a MEASURE=5 run on the CI runner"
+            failures.append("**no limit**: set one in budget-limits.tsv from a MEASURE=5 run on the CI runner")
         elif best > limit:
-            result = f"**over** (best of {attempt})"
-        else:
-            result = "ok"
+            failures.append(f"**over the limit** (best of {attempt})")
+        if slower:
+            failures.append(f"**over {RATIO}× the previous release** (best of {attempt})")
+        ok &= not failures
         shown = f"{limits[name]:.2f}" if name in limits else "-"
-        rows.append(f"| `{name}` | {best:.2f} | {shown} | {result} |")
+        previous = f"{base:.2f} | {best / base:.2f}" if baseline else "- | -"
+        rows.append(f"| `{name}` | {best:.2f} | {shown} | {previous} | {'; '.join(failures) or 'ok'} |")
     return rows, ok
 
 
@@ -173,6 +186,19 @@ def measure(bin_: str, commands: dict[str, list[str]], limits: dict[str, float],
     return [*rows, "", "```", *column, "```"]
 
 
+def cpu_model() -> str:
+    if platform.system() == "Darwin":
+        out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+        return out.stdout.strip() or platform.machine()
+    try:
+        for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.machine()
+
+
 def time_budget(bin_: str, site: pathlib.Path) -> None:
     artifact = os.environ.get("ARTIFACT") or default_artifact()
     runs = int(os.environ.get("MEASURE") or 0)
@@ -180,12 +206,18 @@ def time_budget(bin_: str, site: pathlib.Path) -> None:
     commands = {name: [a.format(site=site) for a in args] for name, args in COMMANDS.items()}
     version = subprocess.run([bin_, "--version"], capture_output=True, text=True, check=True).stdout.strip()
     title = f"### {version}, {artifact}" + (f", median of {runs}" if runs else "")
-    print(title, flush=True)
+    baseline = os.environ.get("BASELINE") or None
+    previous = ""
+    if baseline:
+        out = subprocess.run([baseline, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+        previous = f"Previous release: {out}. "
+    machine = f"{previous}CPU: {cpu_model()}, {os.cpu_count()} threads."
+    print(title, machine, sep="\n", flush=True)
     if runs:
         rows, ok = measure(bin_, commands, limits, runs), True
     else:
-        rows, ok = check(bin_, commands, limits)
-    report = "\n".join([title, "", *rows, ""])
+        rows, ok = check(bin_, commands, limits, baseline)
+    report = "\n".join([title, "", machine, "", *rows, ""])
     print(report)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as f:
