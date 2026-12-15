@@ -2417,6 +2417,13 @@ fn sticky_headers_that_hide_focus_are_reported() {
     let bare = page_with("");
     let padded = page_with("html { scroll-padding-top: 80px }");
     let variable = page_with(":root { --h: 80px; scroll-padding-top: var(--h) }");
+    let calc = page_with("html { scroll-padding-top: calc(5rem + 4px) }");
+    let nested =
+        page_with(":root { --header-h: 64px; scroll-padding-top: calc(var(--header-h) + 1rem) }");
+    let short =
+        page_with(":root { --header-h: 40px; scroll-padding-top: calc(var(--header-h) + 0.5rem) }");
+    let percent = page_with("html { scroll-padding: 15% 0 0 }");
+    let missing = page_with("html { scroll-padding-top: var(--nope) }");
     let found = |site: &Site| {
         conditioned(&layout(
             site.path(),
@@ -2430,9 +2437,15 @@ fn sticky_headers_that_hide_focus_are_reported() {
         found(&bare),
         vec![("warning".into(), "html > body > header".into())]
     );
-    assert!(found(&padded).is_empty());
+    for site in [&padded, &variable, &calc, &nested, &percent] {
+        assert!(found(site).is_empty());
+    }
     assert_eq!(
-        found(&variable),
+        found(&short),
+        vec![("warning".into(), "html > body > header".into())]
+    );
+    assert_eq!(
+        found(&missing),
         vec![("unverified".into(), "html > body > header".into())]
     );
 }

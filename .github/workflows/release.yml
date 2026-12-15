@@ -14,27 +14,34 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  artifacts:
+  linux:
     uses: ./.github/workflows/artifacts.yml
+    with:
+      macos: false
+      release: ${{ inputs.tag || github.ref_name }}
+
+  macos:
+    uses: ./.github/workflows/artifacts.yml
+    with:
+      linux: false
+      release: ${{ inputs.tag || github.ref_name }}
 
   release:
-    needs: artifacts
+    needs: linux
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: cssdiff-*-linux-*
           merge-multiple: true
       - run: |
           cp dist/cssdiff-x86_64-linux-musl dist/cssdiff-linux-amd64
           cp dist/cssdiff-aarch64-linux-musl dist/cssdiff-linux-arm64
       - run: cd dist && sha256sum cssdiff-* > SHA256SUMS
-      - run: |
-          TAG="${{ inputs.tag }}"
-          [ -z "$TAG" ] && TAG="${GITHUB_REF#refs/tags/}"
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
@@ -43,3 +50,21 @@ jobs:
           files: |
             dist/cssdiff-*
             dist/SHA256SUMS
+
+  release-macos:
+    needs: [release, macos]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cssdiff-darwin-arm64
+          path: dist
+      - working-directory: dist
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          grep -v ' cssdiff-darwin-arm64$' SHA256SUMS > sums || true
+          sha256sum cssdiff-darwin-arm64 >> sums
+          mv sums SHA256SUMS
+          gh release upload "$TAG" cssdiff-darwin-arm64 SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber

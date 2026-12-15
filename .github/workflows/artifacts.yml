@@ -7,12 +7,25 @@ on:
         description: "runs per command: print the medians instead of checking the limits"
         type: string
         default: ""
+      linux:
+        description: "build and time the Linux binaries"
+        type: boolean
+        default: true
+      macos:
+        description: "build and time the macOS binary"
+        type: boolean
+        default: true
+      release:
+        description: "tag being released: the speed gate compares against the release before it"
+        type: string
+        default: ""
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   build:
+    if: inputs.linux
     strategy:
       fail-fast: false
       matrix:
@@ -31,13 +44,12 @@ jobs:
           - name: cssdiff-aarch64-linux-musl
             target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-          - name: cssdiff-darwin-arm64
-            target: aarch64-apple-darwin
-            os: macos-15
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
-    steps:
+    steps: &build
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release }}
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
@@ -54,6 +66,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-macos:
+    if: inputs.macos
+    strategy:
+      matrix:
+        include:
+          - name: cssdiff-darwin-arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps: *build
+
   budget:
     needs: build
     strategy:
@@ -68,11 +91,11 @@ jobs:
             os: ubuntu-24.04
           - name: cssdiff-aarch64-linux-musl
             os: ubuntu-24.04-arm
-          - name: cssdiff-darwin-arm64
-            os: macos-15
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &budget
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release }}
       - uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.name }}
@@ -82,14 +105,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ matrix.name }}
+          RELEASE: ${{ inputs.release }}
         run: |
           case $NAME in
             cssdiff-x86_64-linux-musl) old=cssdiff-linux-amd64 ;;
             cssdiff-aarch64-linux-musl) old=cssdiff-linux-arm64 ;;
             *) old=$NAME ;;
           esac
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 5 \
+            --json tagName --jq '.[].tagName' | grep -vxF "$RELEASE" | head -n 1)
+          [ -n "$tag" ] || exit 0
           for asset in "$NAME" "$old"; do
-            if gh release download --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir previous 2>/dev/null; then
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir previous 2>/dev/null; then
               chmod +x "previous/$asset"
               echo "BASELINE=previous/$asset" >> "$GITHUB_ENV"
               break
@@ -100,3 +127,13 @@ jobs:
           CSSDIFF: dist/${{ matrix.name }}
           ARTIFACT: ${{ matrix.name }}
           MEASURE: ${{ inputs.measure }}
+
+  budget-macos:
+    needs: build-macos
+    strategy:
+      matrix:
+        include:
+          - name: cssdiff-darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps: *budget

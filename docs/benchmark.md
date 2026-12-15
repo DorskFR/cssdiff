@@ -518,9 +518,9 @@ The same glibc binary on `debian:bookworm-slim` makes an 88.0 MB image.
 
 ## Speed budget
 
-`bench/budget.sh` times nine commands on the generated 30-page site, each against its own limit in `bench/budget-limits.tsv`, one column per release binary. CI and the release run it on every Linux and macOS artifact before anything is published, and write a table per artifact to the job summary, with the runner's CPU.
+`bench/budget.sh` times nine commands on the generated 30-page site, each against its own limit in `bench/budget-limits.tsv`, one column per release binary. CI and the release run it on every Linux and macOS artifact and write a table per artifact to the job summary, with the runner's CPU. The release publishes the Linux binaries once their builds and budgets pass, then adds `cssdiff-darwin-arm64` and its `SHA256SUMS` line when the macOS build and budget pass: a macOS runner that never comes delays only the macOS binary.
 
-The gate is the previous release: CI downloads its binary of the same artifact and times both, alternating, on the same runner. A command more than 1.3× (+0.05 s) slower than the previous release fails, whatever the runner's hardware. GitHub's x86_64 runners differ in speed by up to 1.7× for the same binary (the 0.12.0 glibc sweep took 3.64 s on one run and 6.29 s on another), so absolute limits alone would fail at random. The absolute limits stay as a backstop, at 2.5× the CI median, for an artifact with no previous release. A command over either is rerun up to twice; the best time must fit.
+The gate is the previous release (in the release run, the one before the tag being built): CI downloads its binary of the same artifact and times both, alternating, on the same runner. A command more than 1.3× (+0.05 s) slower than the previous release fails, whatever the runner's hardware. GitHub's x86_64 runners differ in speed by up to 1.7× for the same binary (the 0.12.0 glibc sweep took 3.64 s on one run and 6.29 s on another), so absolute limits alone would fail at random. The absolute limits stay as a backstop, at 2.5× the CI median, for an artifact with no previous release. A command over either is rerun up to twice; the best time must fit.
 
 ```sh
 bench/budget.sh                                              # target/release/cssdiff, this machine's glibc column

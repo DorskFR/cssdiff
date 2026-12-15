@@ -11,6 +11,7 @@ use style::values::computed::Image;
 use crate::geometry::Model;
 use crate::layout::{Detail, Hit, Options, Rule, Severity};
 use crate::lines::Block;
+use crate::padding::Padding;
 use crate::page::{Page, Size, Styles};
 use style::servo_arc::Arc as ServoArc;
 
@@ -1212,36 +1213,6 @@ mod tests {
             unknown_reason(&[blended, layer(clear, true, false)]),
             Reason::Blend
         );
-    }
-}
-
-/// `scroll-padding` on the root, which Stylo does not implement: read from
-/// the stylesheets, measured when in `px` or `rem`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Padding {
-    None,
-    Px(f32),
-    Unknown,
-}
-
-impl Padding {
-    pub(crate) fn parse(value: &str, rem: f32) -> Padding {
-        let v = value.trim().trim_end_matches("!important").trim();
-        if let Some(n) = v
-            .strip_suffix("px")
-            .and_then(|n| n.trim().parse::<f32>().ok())
-        {
-            Padding::Px(n)
-        } else if let Some(n) = v
-            .strip_suffix("rem")
-            .and_then(|n| n.trim().parse::<f32>().ok())
-        {
-            Padding::Px(n * rem)
-        } else if v == "0" || v == "auto" {
-            Padding::Px(0.0)
-        } else {
-            Padding::Unknown
-        }
     }
 }
 
