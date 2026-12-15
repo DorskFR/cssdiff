@@ -808,12 +808,50 @@ pub(crate) struct Bar {
     pub(crate) top: f32,
     pub(crate) bottom: f32,
     pub(crate) transformed: bool,
+    /// A dialog, popup or closed panel: shown for a moment, not a persistent bar.
+    pub(crate) overlay: bool,
+}
+
+const POPUP_ROLES: [&str; 2] = ["listbox", "menu"];
+
+fn overlay(page: &Page, model: &Model, element: usize, controlled: &HashSet<String>) -> bool {
+    let e = &model.elements[element];
+    let Some(node) = page.doc.get_node(e.node) else {
+        return false;
+    };
+    let attr = |name: &str| node.attr(name.into());
+    e.inert
+        || e.tag == "dialog"
+        || attr("aria-modal") == Some("true")
+        || attr("aria-hidden") == Some("true")
+        || attr("popover").is_some()
+        || attr("role").is_some_and(|r| POPUP_ROLES.contains(&r))
+        || attr("id").is_some_and(|id| controlled.contains(id))
+}
+
+/// Ids of the popups that expanded controls show.
+fn controlled(page: &Page) -> HashSet<String> {
+    page.doc
+        .query_selector_all("[aria-expanded=true]")
+        .into_iter()
+        .flatten()
+        .filter_map(|n| page.doc.get_node(n))
+        .flat_map(|n| {
+            [local_name!("aria-controls"), local_name!("aria-owns")]
+                .into_iter()
+                .filter_map(|a| n.attr(a))
+                .flat_map(str::split_ascii_whitespace)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Fixed and sticky boxes across at least half the width, clipped to the viewport.
 pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
     let (width, height) = (size.width as f32, size.height as f32);
     let mut bars: Vec<Bar> = Vec::new();
+    let controlled = controlled(page);
     for (i, e) in model.elements.iter().enumerate() {
         if !e.visible
             || bars
@@ -853,6 +891,7 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
             top: top.max(0.0),
             bottom: bottom.min(height),
             transformed,
+            overlay: overlay(page, model, i, &controlled),
         });
     }
     bars
@@ -863,7 +902,7 @@ pub(crate) fn sticky_space(bars: &[Bar], model: &Model, size: Size, options: &Op
     let cover = |keep: &dyn Fn(bool) -> bool| {
         let mut bands: Vec<(f32, f32)> = bars
             .iter()
-            .filter(|b| keep(b.transformed))
+            .filter(|b| !b.overlay && keep(b.transformed))
             .map(|b| (b.top, b.bottom))
             .collect();
         bands.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -888,7 +927,7 @@ pub(crate) fn sticky_space(bars: &[Bar], model: &Model, size: Size, options: &Op
     };
     let Some(largest) = bars
         .iter()
-        .filter(|b| severity == Severity::Unverified || !b.transformed)
+        .filter(|b| !b.overlay && (severity == Severity::Unverified || !b.transformed))
         .max_by(|a, b| (a.bottom - a.top).total_cmp(&(b.bottom - b.top)))
     else {
         return Vec::new();

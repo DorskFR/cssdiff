@@ -12,9 +12,11 @@
 //!
 //! Stylo parses container units only in Gecko. Each `Ncq*` length becomes
 //! `calc(N * var(--cssdiff-cq*, 1sv*))`, and the children of every size
-//! container get those variables from its laid-out content box. Custom
-//! property values keep them: a `var()` in one would resolve where it is
-//! declared, not where it is used.
+//! container get those variables from its laid-out content box. `cqi` and
+//! `cqb` follow each element's own writing mode. A `var()` in a custom
+//! property resolves where it is declared, so a custom property holding
+//! container units gets a string twin, and the children of every size
+//! container declare it again from that twin, where it is used.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,12 +35,17 @@ const BOX: &str = "data-cssdiff-container-box";
 const PROBE: &str = "data-cssdiff-container-probe";
 const PIN: &str = "data-cssdiff-container-pin";
 const UNIT: &str = "data-cssdiff-container-unit";
+const VERTICAL: &str = "data-cssdiff-vertical";
 const VAR: &str = "--cssdiff-cq";
+const TWIN: &str = "cssdiff-at-";
 const MARK: &str = "/*cssdiff-container ";
 const MAX_PASSES: usize = 16;
 
 const SHEET: &str = "[data-cssdiff-container-box] { contain: layout; }
 [data-cssdiff-container-probe] > *, [data-cssdiff-container-probe]::before, [data-cssdiff-container-probe]::after { display: none !important; }";
+
+const UNIT_SHEET: &str = "*, *::before, *::after { --cssdiff-cqi: var(--cssdiff-cqw, 1svi); --cssdiff-cqb: var(--cssdiff-cqh, 1svb); }
+[data-cssdiff-vertical], [data-cssdiff-vertical]::before, [data-cssdiff-vertical]::after { --cssdiff-cqi: var(--cssdiff-cqh, 1svi); --cssdiff-cqb: var(--cssdiff-cqw, 1svb); }";
 
 /// Also expands the `container` shorthand, which Stylo only parses in Gecko.
 pub fn rewrite(css: &str) -> Cow<'_, str> {
@@ -97,7 +104,103 @@ fn unit_value(unit: &str) -> Option<String> {
 
 /// Container-relative lengths as `calc()` of the variables, or `None` when
 /// there are none.
-fn units(css: &str) -> Option<String> {
+pub(crate) fn units(css: &str) -> Option<String> {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("cq") {
+        return None;
+    }
+    let customs = custom_declarations(css);
+    let mut deferred: Vec<&str> = Vec::new();
+    loop {
+        let before = deferred.len();
+        for (name, value) in &customs {
+            let value = &css[value.clone()];
+            if !deferred.contains(&&css[name.clone()])
+                && (lengths(value).is_some() || deferred.iter().any(|d| references(value, d)))
+            {
+                deferred.push(&css[name.clone()]);
+            }
+        }
+        if deferred.len() == before {
+            break;
+        }
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    for (name, value) in &customs {
+        if !deferred.contains(&&css[name.clone()]) {
+            continue;
+        }
+        let raw = css[value.clone()].trim();
+        let (raw, important) = match raw.to_ascii_lowercase().rfind("!important") {
+            Some(at) if raw[at..].len() == "!important".len() => {
+                (raw[..at].trim_end(), " !important")
+            }
+            _ => (raw, ""),
+        };
+        let resolved = lengths(raw).unwrap_or_else(|| raw.to_string());
+        out.push_str(&css[copied..value.start]);
+        let escaped = resolved
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\n', '\r'], " ");
+        write!(
+            out,
+            " {resolved}{important}; --{TWIN}{}: \"{escaped}\"{important}",
+            &css[name.start + 2..name.end]
+        )
+        .unwrap();
+        copied = value.end;
+    }
+    out.push_str(&css[copied..]);
+    match lengths(&out) {
+        Some(done) => Some(done),
+        None if copied > 0 => Some(out),
+        None => None,
+    }
+}
+
+fn references(value: &str, name: &str) -> bool {
+    value.match_indices(name).any(|(at, _)| {
+        value[..at].trim_end().ends_with("var(")
+            && !value[at + name.len()..]
+                .bytes()
+                .next()
+                .is_some_and(ident_char)
+    })
+}
+
+/// `(name, value)` of every custom property declaration.
+fn custom_declarations(css: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let b = css.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let next = skip(b, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        if !ident_char(b[i]) {
+            i += 1;
+            continue;
+        }
+        let word = i;
+        while i < b.len() && ident_char(b[i]) {
+            i += 1;
+        }
+        if css[word..].starts_with("--") && css[i..].trim_start().starts_with(':') {
+            let colon = i + css[i..].find(':').unwrap();
+            let end = declaration_end(b, colon + 1);
+            out.push((word..i, colon + 1..end));
+            i = end;
+        }
+    }
+    out
+}
+
+/// Container-relative lengths outside custom property values, as `calc()`.
+fn lengths(css: &str) -> Option<String> {
     let lower = css.to_ascii_lowercase();
     if !lower.contains("cq") {
         return None;
@@ -1099,9 +1202,13 @@ pub(crate) fn setup(page: &mut Page) -> Option<Setup> {
         }));
     }
     page.add_ua_sheet(SHEET);
+    let units = sources.iter().any(|(css, _)| css.contains(VAR));
+    if units {
+        page.add_ua_sheet(UNIT_SHEET);
+    }
     Some(Setup {
         queries,
-        units: sources.iter().any(|(css, _)| css.contains(VAR)),
+        units,
         unsupported,
         ..Setup::default()
     })
@@ -1410,17 +1517,21 @@ fn apply_pins(page: &mut Page, setup: &mut Setup) {
 }
 
 /// Gives the children of each size container the container unit variables
-/// of its content box; returns whether they changed.
+/// of its content box and the custom properties holding container units,
+/// and marks vertical elements; returns whether any of it changed.
 fn apply_units(page: &mut Page, setup: &mut Setup) -> bool {
     let mut css = String::new();
     let mut ids = Vec::new();
+    let mut vertical = Vec::new();
     for id in elements(page) {
-        let Some(c) = page
-            .doc
-            .get_node(id)
-            .and_then(|n| n.primary_styles())
-            .and_then(|s| Container::of(page, id, &s))
-        else {
+        let Some(styles) = page.doc.get_node(id).and_then(|n| n.primary_styles()) else {
+            continue;
+        };
+        let is_vertical = !styles.writing_mode.is_horizontal();
+        if is_vertical != attr_of(page, id, VERTICAL).is_some() {
+            vertical.push((id, is_vertical.then_some("on")));
+        }
+        let Some(c) = Container::of(page, id, &styles) else {
             continue;
         };
         if c.width.is_none() && c.height.is_none() {
@@ -1432,24 +1543,24 @@ fn apply_units(page: &mut Page, setup: &mut Setup) -> bool {
             "[{UNIT}=\"{n}\"] > *, [{UNIT}=\"{n}\"]::before, [{UNIT}=\"{n}\"]::after {{"
         )
         .unwrap();
-        let (inline, block) = if c.horizontal {
-            (c.width, c.height)
-        } else {
-            (c.height, c.width)
-        };
-        for (axis, v) in [("w", c.width), ("h", c.height), ("i", inline), ("b", block)] {
+        for (axis, v) in [("w", c.width), ("h", c.height)] {
             if let Some(v) = v {
                 write!(css, " {VAR}{axis}: {}px;", v / 100.0).unwrap();
             }
+        }
+        for (name, value) in twins(&styles) {
+            write!(css, " --{name}: {value};").unwrap();
         }
         css.push_str(" }\n");
         if attr_of(page, id, UNIT).is_none() {
             ids.push((id, n.to_string()));
         }
     }
+    let marked = !vertical.is_empty();
+    set_attr(page, vertical, VERTICAL);
     set_attr(page, ids.iter().map(|(n, v)| (*n, Some(v.as_str()))), UNIT);
     if css == setup.unit_css {
-        return !ids.is_empty();
+        return marked || !ids.is_empty();
     }
     if let Some(old) = setup.unit_sheet.take() {
         page.remove_ua_sheet(&old);
@@ -1459,6 +1570,33 @@ fn apply_units(page: &mut Page, setup: &mut Setup) -> bool {
     }
     setup.unit_css = css;
     true
+}
+
+/// `(name, value)` of the custom properties holding container units, from
+/// their string twins, sorted by name.
+fn twins(styles: &ComputedValues) -> Vec<(String, String)> {
+    let custom = styles.custom_properties();
+    let mut out: Vec<(String, String)> = custom
+        .inherited
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_string();
+            let name = name
+                .trim_start_matches("--")
+                .strip_prefix(TWIN)?
+                .to_string();
+            let css = &value.as_ref()?.to_variable_value().css;
+            let inner = css.trim().strip_prefix('"')?.strip_suffix('"')?;
+            let mut value = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                value.push(if c == '\\' { chars.next()? } else { c });
+            }
+            Some((name, value))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Each element's tokens: the queries its query container meets.
@@ -1604,7 +1742,26 @@ mod tests {
         assert_eq!(units("a { width: 2px }"), None);
         assert_eq!(
             units("a { --h: calc(100cqi * 9 / 16); width: 2cqw }").unwrap(),
-            "a { --h: calc(100cqi * 9 / 16); width: calc(2 * var(--cssdiff-cqw, 1svw)) }"
+            "a { --h: calc(calc(100 * var(--cssdiff-cqi, 1svi)) * 9 / 16); \
+             --cssdiff-at-h: \"calc(calc(100 * var(--cssdiff-cqi, 1svi)) * 9 / 16)\"; \
+             width: calc(2 * var(--cssdiff-cqw, 1svw)) }"
+        );
+    }
+
+    #[test]
+    fn custom_properties_holding_container_units_get_a_twin() {
+        assert_eq!(
+            units(":root{--b:calc(var(--a)/2);--a:5cqb !IMPORTANT;--c:var(--ab);--q:'x'}").unwrap(),
+            ":root{--b: calc(var(--a)/2); --cssdiff-at-b: \"calc(var(--a)/2)\";\
+             --a: calc(5 * var(--cssdiff-cqb, 1svb)) !important; \
+             --cssdiff-at-a: \"calc(5 * var(--cssdiff-cqb, 1svb))\" !important;\
+             --c:var(--ab);--q:'x'}"
+        );
+        assert_eq!(units(":root{--a:\"cq\";--b:var(--a)}"), None);
+        let escaped = units(r#"a{--t:1cqw;--u:var(--t) "\"\\"}"#).unwrap();
+        assert!(
+            escaped.contains(r#"--cssdiff-at-u: "var(--t) \"\\\"\\\\\""#),
+            "{escaped}"
         );
     }
 

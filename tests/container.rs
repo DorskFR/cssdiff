@@ -299,3 +299,20 @@ fn text_sized_in_container_units_is_large_text() {
     let run = layout("units.html", &["--rule", "contrast", "-v", "390x844"]);
     assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
 }
+
+#[test]
+fn container_units_resolve_where_used_and_by_the_element_writing_mode() {
+    let page = page_at("units-at-use.html", 1000);
+    let got = ["#art", "#half", "#v", "#h", "#inline", "#out"].map(|s| box_of(&page, s));
+    assert_eq!(
+        got,
+        [
+            (400.0, 200.0),
+            (400.0, 100.0),
+            (20.0, 30.0),
+            (30.0, 20.0),
+            (60.0, 20.0),
+            (1000.0, 500.0),
+        ]
+    );
+}
