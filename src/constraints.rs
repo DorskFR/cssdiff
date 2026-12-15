@@ -168,6 +168,13 @@ fn controls<'m>(model: &'m Model, scope: &Element) -> Vec<&'m Element> {
         .collect()
 }
 
+fn covers(outer: &Rect, inner: &Rect) -> bool {
+    outer.x <= inner.x + 0.5
+        && outer.y <= inner.y + 0.5
+        && outer.right() >= inner.right() - 0.5
+        && outer.bottom() >= inner.bottom() - 0.5
+}
+
 fn owns_text(page: &Page, node: NodeId) -> bool {
     page.doc.get_node(node).is_some_and(|n| {
         n.children.iter().any(|&c| {
@@ -219,6 +226,17 @@ fn action_rows(
         }
     };
     controls.retain(|c| !ignored(c));
+    let backdrops: Vec<&Element> = model
+        .elements
+        .iter()
+        .filter(|e| e.visible && (e.panel || e.kind == Kind::Media))
+        .collect();
+    controls.retain(|c| {
+        !(c.layered
+            && backdrops
+                .iter()
+                .any(|b| !related(&b.key, &c.key) && covers(&b.rect, &c.rect)))
+    });
     if controls.len() <= max {
         return;
     }

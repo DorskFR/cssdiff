@@ -597,3 +597,17 @@ fn controls_and_ignore_each_narrow_the_count_and_accept_has() {
         run.stderr
     );
 }
+
+#[test]
+fn controls_drawn_over_artwork_belong_to_it_and_make_no_row() {
+    let run = actions("overlay.html", &configured());
+    assert_eq!(action_rows(&run), Vec::<String>::new(), "{}", run.report);
+    assert_eq!(run.code, 0);
+}
+
+#[test]
+fn stacked_rows_laid_over_their_own_painted_sheet_still_fail() {
+    let run = actions("stacked-sheet.html", &configured());
+    assert_eq!(action_rows(&run), ["3 rows of actions, max 2"]);
+    assert_eq!(run.code, 1);
+}

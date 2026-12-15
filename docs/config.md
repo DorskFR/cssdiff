@@ -50,7 +50,7 @@ Selectors are CSS selectors as Stylo parses them, `:has()` included. Hidden elem
 | `controls` | links, buttons, form fields, widget roles | Selector of what counts as a control |
 | `ignore` | none | Selector of subtrees left out: neither their controls nor their text count |
 
-Controls are the elements `controls` matches (by default links, buttons, form fields and elements with a widget `role`), outermost only, outside `ignore`. Controls whose boxes share at least half their height form a row. A row is made only of controls when no text or picture outside a control sits beside it: a track list with a title and a button per row has no action row. The finding is on the scope element: `"4 rows of actions, max 2"`, at the widths where rows exceed `max` (a toolbar wrapping on narrow screens adds rows).
+Controls are the elements `controls` matches (by default links, buttons, form fields and elements with a widget `role`), outermost only, outside `ignore`. Controls whose boxes share at least half their height form a row. A control positioned (`absolute` or `fixed`, itself or an ancestor) entirely over a painted box or picture outside its own ancestors, like a play button on cover art, belongs to that box and forms no row. A row is made only of controls when no text or picture outside a control sits beside it: a track list with a title and a button per row has no action row. The finding is on the scope element: `"4 rows of actions, max 2"`, at the widths where rows exceed `max` (a toolbar wrapping on narrow screens adds rows).
 
 A rail of card links and a nav list are not page actions. Count only button-likes and leave navigation out:
 
