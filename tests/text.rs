@@ -460,3 +460,11 @@ fn wbr_is_a_break_opportunity() {
         "{digits:?}"
     );
 }
+
+#[test]
+fn text_scrolled_past_a_clipping_ancestor_is_not_clipped() {
+    let dir = site("rail-clip.html");
+    let run = layout(dir.path(), &["-v", "400x900", "--rule", "clipped"]);
+    let found = |id: &str| ("error".into(), "clipped".into(), id.into());
+    assert_eq!(ids(&run), vec![found("s1"), found("f3")]);
+}

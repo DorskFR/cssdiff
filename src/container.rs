@@ -9,6 +9,12 @@
 //! containment is a user-agent `contain: layout`. A container whose size comes
 //! from its content is laid out empty, as size containment sizes it, and pinned
 //! at that size.
+//!
+//! Stylo parses container units only in Gecko. Each `Ncq*` length becomes
+//! `calc(N * var(--cssdiff-cq*, 1sv*))`, and the children of every size
+//! container get those variables from its laid-out content box. Custom
+//! property values keep them: a `var()` in one would resolve where it is
+//! declared, not where it is used.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,6 +32,8 @@ pub const ATTR: &str = "data-cssdiff-container";
 const BOX: &str = "data-cssdiff-container-box";
 const PROBE: &str = "data-cssdiff-container-probe";
 const PIN: &str = "data-cssdiff-container-pin";
+const UNIT: &str = "data-cssdiff-container-unit";
+const VAR: &str = "--cssdiff-cq";
 const MARK: &str = "/*cssdiff-container ";
 const MAX_PASSES: usize = 16;
 
@@ -34,12 +42,125 @@ const SHEET: &str = "[data-cssdiff-container-box] { contain: layout; }
 
 /// Also expands the `container` shorthand, which Stylo only parses in Gecko.
 pub fn rewrite(css: &str) -> Cow<'_, str> {
-    if !needs_rewrite(css) {
-        return Cow::Borrowed(css);
+    let css = if needs_rewrite(css) {
+        let mut out = String::with_capacity(css.len() + 256);
+        block(css, &[], false, false, &mut out);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(css)
+    };
+    match units(&css) {
+        Some(out) => Cow::Owned(out),
+        None => css,
     }
-    let mut out = String::with_capacity(css.len() + 256);
-    block(css, &[], false, false, &mut out);
-    Cow::Owned(out)
+}
+
+fn ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'\\' || c >= 0x80
+}
+
+/// Where the declaration whose value follows `i` ends: before its `;` or the
+/// `}` closing its block.
+fn declaration_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < b.len() {
+        let next = skip(b, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' if depth == 0 => return i,
+            b'}' => depth -= 1,
+            b';' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn unit_value(unit: &str) -> Option<String> {
+    let var = |axis: &str, fallback: &str| format!("var({VAR}{axis}, 1sv{fallback})");
+    Some(match unit {
+        "cqw" => var("w", "w"),
+        "cqh" => var("h", "h"),
+        "cqi" => var("i", "i"),
+        "cqb" => var("b", "b"),
+        "cqmin" => format!("min({}, {})", var("i", "i"), var("b", "b")),
+        "cqmax" => format!("max({}, {})", var("i", "i"), var("b", "b")),
+        _ => return None,
+    })
+}
+
+/// Container-relative lengths as `calc()` of the variables, or `None` when
+/// there are none.
+fn units(css: &str) -> Option<String> {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("cq") {
+        return None;
+    }
+    let b = css.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < b.len() {
+        let next = skip(b, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        if lower[i..].starts_with("url(") {
+            i = css[i..].find(')').map_or(b.len(), |e| i + e + 1);
+            continue;
+        }
+        let signed = matches!(b[i], b'+' | b'-') && i + 1 < b.len();
+        let digit = |j: usize| j < b.len() && b[j].is_ascii_digit();
+        let starts_number = digit(i)
+            || (b[i] == b'.' && digit(i + 1))
+            || (signed && (digit(i + 1) || (b[i + 1] == b'.' && digit(i + 2))));
+        if !starts_number {
+            if ident_char(b[i]) || b[i] == b'#' {
+                let word = i;
+                i += 1;
+                while i < b.len() && ident_char(b[i]) {
+                    i += 1;
+                }
+                if css[word..].starts_with("--") && css[i..].trim_start().starts_with(':') {
+                    i = declaration_end(b, i);
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        i += usize::from(signed);
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < b.len() && b[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i < b.len() && (ident_char(b[i]) || b[i] == b'%') {
+            while i < b.len() && ident_char(b[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(value) = unit_value(&lower[unit_start..i]) {
+            out.push_str(&css[copied..start]);
+            write!(out, "calc({} * {value})", &css[start..unit_start]).unwrap();
+            copied = i;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&css[copied..]);
+    Some(out)
 }
 
 enum Item {
@@ -913,6 +1034,9 @@ pub(crate) struct Setup {
     queries: Vec<Query>,
     pins: BTreeMap<NodeId, Pin>,
     pin_sheet: Option<UserAgentStylesheet>,
+    units: bool,
+    unit_css: String,
+    unit_sheet: Option<UserAgentStylesheet>,
     unsupported: Vec<Issue>,
     pub issues: Vec<Issue>,
 }
@@ -977,6 +1101,7 @@ pub(crate) fn setup(page: &mut Page) -> Option<Setup> {
     page.add_ua_sheet(SHEET);
     Some(Setup {
         queries,
+        units: sources.iter().any(|(css, _)| css.contains(VAR)),
         unsupported,
         ..Setup::default()
     })
@@ -1071,6 +1196,11 @@ pub(crate) fn settle(page: &mut Page) {
         let wanted = tokens(page, &setup.queries);
         let changed = apply_tokens(page, &wanted);
         if changed.is_empty() {
+            if setup.units && apply_units(page, &mut setup) {
+                settled.clear();
+                page.relayout();
+                continue;
+            }
             stable = true;
             break;
         }
@@ -1279,6 +1409,58 @@ fn apply_pins(page: &mut Page, setup: &mut Setup) {
     set_attr(page, ids.iter().map(|(n, v)| (*n, Some(v.as_str()))), PIN);
 }
 
+/// Gives the children of each size container the container unit variables
+/// of its content box; returns whether they changed.
+fn apply_units(page: &mut Page, setup: &mut Setup) -> bool {
+    let mut css = String::new();
+    let mut ids = Vec::new();
+    for id in elements(page) {
+        let Some(c) = page
+            .doc
+            .get_node(id)
+            .and_then(|n| n.primary_styles())
+            .and_then(|s| Container::of(page, id, &s))
+        else {
+            continue;
+        };
+        if c.width.is_none() && c.height.is_none() {
+            continue;
+        }
+        let n = id.as_u64();
+        write!(
+            css,
+            "[{UNIT}=\"{n}\"] > *, [{UNIT}=\"{n}\"]::before, [{UNIT}=\"{n}\"]::after {{"
+        )
+        .unwrap();
+        let (inline, block) = if c.horizontal {
+            (c.width, c.height)
+        } else {
+            (c.height, c.width)
+        };
+        for (axis, v) in [("w", c.width), ("h", c.height), ("i", inline), ("b", block)] {
+            if let Some(v) = v {
+                write!(css, " {VAR}{axis}: {}px;", v / 100.0).unwrap();
+            }
+        }
+        css.push_str(" }\n");
+        if attr_of(page, id, UNIT).is_none() {
+            ids.push((id, n.to_string()));
+        }
+    }
+    set_attr(page, ids.iter().map(|(n, v)| (*n, Some(v.as_str()))), UNIT);
+    if css == setup.unit_css {
+        return !ids.is_empty();
+    }
+    if let Some(old) = setup.unit_sheet.take() {
+        page.remove_ua_sheet(&old);
+    }
+    if !css.is_empty() {
+        setup.unit_sheet = Some(page.add_ua_sheet(&css));
+    }
+    setup.unit_css = css;
+    true
+}
+
 /// Each element's tokens: the queries its query container meets.
 fn tokens(page: &Page, queries: &[Query]) -> BTreeMap<NodeId, String> {
     let mut out = BTreeMap::new();
@@ -1406,6 +1588,23 @@ mod tests {
             format!(
                 ".card {{ color: red;/*cssdiff-container {t} (min-width: 1px)*/&:where([data-cssdiff-container~=\"c{t}\"]) {{ color: blue;}}.t:where([data-cssdiff-container~=\"c{t}\"]) {{ x: 1 }}  }}"
             )
+        );
+    }
+
+    #[test]
+    fn container_units_become_variables_with_a_viewport_fallback() {
+        let css = ".p-2cqw, #a1cqh { width: -2.5CQW; margin: calc(1px + .5cqmin); \
+                   background: url(x-3cqw.png); content: \"4cqw\"; height: 3cqwx; top: 5% }";
+        assert_eq!(
+            units(css).unwrap(),
+            ".p-2cqw, #a1cqh { width: calc(-2.5 * var(--cssdiff-cqw, 1svw)); \
+             margin: calc(1px + calc(.5 * min(var(--cssdiff-cqi, 1svi), var(--cssdiff-cqb, 1svb)))); \
+             background: url(x-3cqw.png); content: \"4cqw\"; height: 3cqwx; top: 5% }"
+        );
+        assert_eq!(units("a { width: 2px }"), None);
+        assert_eq!(
+            units("a { --h: calc(100cqi * 9 / 16); width: 2cqw }").unwrap(),
+            "a { --h: calc(100cqi * 9 / 16); width: calc(2 * var(--cssdiff-cqw, 1svw)) }"
         );
     }
 

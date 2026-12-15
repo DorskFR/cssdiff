@@ -412,10 +412,20 @@ impl<'a> Model<'a> {
             let index = self.elements.len();
             let mut content_clip = clip;
             let mut hard_clip = state.hard_clip;
+            let mut inner_clip = state.hard_clip;
             let (ox, oy) = (styles.clone_overflow_x(), styles.clone_overflow_y());
             if (ox != Overflow::Visible || oy != Overflow::Visible)
                 && !matches!(tag.as_str(), "html" | "body")
             {
+                let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+                if let Some((c, _)) = inner_clip.as_mut() {
+                    if scrolls(ox) {
+                        (c.x, c.width) = (-FAR, 2.0 * FAR);
+                    }
+                    if scrolls(oy) {
+                        (c.y, c.height) = (-FAR, 2.0 * FAR);
+                    }
+                }
                 let padding_box = Rect {
                     x: rect.x + layout.border.left,
                     y: rect.y + layout.border.top,
@@ -436,10 +446,12 @@ impl<'a> Model<'a> {
                         (cut.y, cut.height) = (-FAR, 2.0 * FAR);
                     }
                     hard_clip = Some((narrow(hard_clip, cut), index));
+                    inner_clip = Some((narrow(inner_clip, cut), index));
                 }
             }
             if let Some(c) = own_clip {
                 hard_clip = Some((narrow(hard_clip, c), index));
+                inner_clip = Some((narrow(inner_clip, c), index));
             }
             let hit = if kind == Kind::Target {
                 hit_area(page, id, rect, content_clip)
@@ -478,7 +490,7 @@ impl<'a> Model<'a> {
             self.index.insert(id, index);
             state = Inherited {
                 clip: content_clip,
-                hard_clip,
+                hard_clip: inner_clip,
                 transparent,
                 layered,
                 in_table: state.in_table || self.elements[index].tag == "table",
@@ -1004,6 +1016,19 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
                 .or_insert(e.rect);
         }
     }
+    let ancestors =
+        |i: usize| std::iter::successors(model.element(i).parent, |&p| model.element(p).parent);
+    let field = |i: usize| {
+        let e = model.element(i);
+        if e.panel || !matches!(e.tag.as_str(), "input" | "select") {
+            return None;
+        }
+        ancestors(i)
+            .map(|p| model.element(p))
+            .find(|p| p.panel)
+            .filter(|p| !matches!(p.tag.as_str(), "html" | "body"))
+    };
+    let inside = |a: usize, b: &Element| field(a).is_some_and(|f| within(&f.key, &b.key));
     let controls: Vec<(usize, &Element, Rect, Option<usize>)> = model
         .elements
         .iter()
@@ -1011,7 +1036,8 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
         .filter(visible)
         .filter_map(|(i, e)| {
             let rect = if !composites.contains(&i) {
-                e.is_button_like().then_some(e.rect)
+                let nested = ancestors(i).any(|p| model.element(p).kind == Kind::Target);
+                (e.is_button_like() && !nested).then_some(e.rect)
             } else if e.panel {
                 Some(e.rect)
             } else {
@@ -1030,6 +1056,8 @@ fn rows(page: &Page, model: &Model, hits: &mut Hits) {
                     && shared >= 0.5 * ar.height.min(br.height)
                     && ag == *bg
                     && !related(&a.key, &b.key)
+                    && !inside(ai, b)
+                    && !inside(*bi, a)
                     && one_line(page, model, &children, ai, *bi)
             })
             .min_by(|x, y| x.2.x.total_cmp(&y.2.x));

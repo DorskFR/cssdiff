@@ -1,0 +1,22 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fixture</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 14px/1.4 "Site"; color: #111; background: #fff; }
+button, input { font: inherit; color: inherit; }
+.row { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.bar { display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid #888; border-radius: 6px; background: #fff; }
+.bar input { flex: 1; height: 40px; padding: 0; border: 0; background: transparent; min-width: 0; }
+.row > input { height: 40px; padding: 0 8px; border: 1px solid #888; border-radius: 6px; }
+.chip { height: 24px; padding: 0 8px; border: 0; border-radius: 12px; background: #ddd; }
+.tabs { display: flex; align-items: center; gap: 4px; }
+.tab { display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 12px; border: 0; background: none; }
+.wrap { flex-wrap: wrap; width: 140px; }
+.wrap input { flex: 0 1 90px; }
+.wrap .chip { white-space: nowrap; }
+.close { width: 14px; height: 14px; padding: 0; border: 0; background: none; }
+</style></head><body><main>
+<div class="row"><div class="bar"><button class="chip">dev1</button><input id="filter" aria-label="Filter"><button class="chip">prod</button></div></div>
+<div class="row"><input id="boxed" aria-label="Boxed"><button id="short" class="chip">Go</button></div>
+<div class="row"><div class="tabs" role="tablist"><div class="tab" role="tab" tabindex="0"><span>Notes</span><button class="close" aria-label="Close">x</button></div><button class="tab" role="tab">Plan</button></div></div>
+<div class="row"><div class="tabs" role="tablist"><button class="tab" role="tab">One</button><button id="tiny" class="close" aria-label="Close">x</button></div></div>
+<div class="row"><div class="bar wrap"><button class="chip">release notes</button><button class="chip">release notes</button><button class="chip">go</button><input id="wrapped" aria-label="Wrapped"></div></div>
+</main></body></html>

@@ -1536,6 +1536,59 @@ fn text_of_a_display_contents_element_is_drawn_in_its_colour() {
 }
 
 #[test]
+fn contrast_over_a_gradient_is_read_from_its_colours() {
+    let fixture = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/contrast/gradients.html"),
+    )
+    .unwrap();
+    let site = Site::new(&[("index.html", &fixture)], &[TTF]);
+    let run = layout(site.path(), &["-v", "400x800", "--rule", "contrast"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let found: Vec<(String, String, String)> = run.report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let s = |k: &str| f[k].as_str().unwrap_or("").to_string();
+            (s("severity"), s("element"), s("reason"))
+        })
+        .collect();
+    let at = |severity: &str, element: &str, reason: &str| {
+        (
+            severity.to_string(),
+            format!("html > body > {element}"),
+            reason.to_string(),
+        )
+    };
+    assert_eq!(
+        found,
+        vec![
+            at("error", "p#pale.pale", ""),
+            at("error", "p#conic.conic[2]", ""),
+            at("unverified", "p#half.half[3]", "gradient"),
+            at("unverified", "p#dip.dip[4]", "gradient"),
+            at("unverified", "p#photo.photo[5]", "gradient"),
+            at("unverified", "p#strip.strip[7]", "gradient"),
+        ]
+    );
+    let subjects: Vec<&str> = run.report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects[0], "2.85:1, needs 4.5:1 (#999999 on #ffffff)");
+    assert_eq!(
+        subjects[3],
+        "#000000 text over a gradient, 3.54:1 to 13.23:1, needs 4.5:1"
+    );
+    let coverage = &run.report["pages"][0]["coverage"][0];
+    assert_eq!(coverage["passed"], 3, "{coverage}");
+    assert_eq!(coverage["failed"], 2, "{coverage}");
+    assert_eq!(coverage["reasons"]["gradient"], 4, "{coverage}");
+}
+
+#[test]
 fn control_wrap_is_about_the_control_s_own_text() {
     let long = "A question long enough to wrap in this box";
     assert_eq!(

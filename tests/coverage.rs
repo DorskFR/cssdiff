@@ -7,7 +7,7 @@ const PAGE: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"
 @font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
 body { margin: 0; font: 16px/1.4 "Site"; color: #111; background: #fff; }
 @media (prefers-color-scheme: dark) { body { color: #eee; background: #111; } }
-.gradient { background: linear-gradient(#fff, #ddd); }
+.gradient { background: linear-gradient(#fff, #000); }
 .image { background-image: url(hero.png); }
 .hero { position: relative; height: 80px; }
 .hero .caption { position: absolute; top: 8px; left: 8px; margin: 0; }

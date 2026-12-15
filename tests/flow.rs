@@ -231,3 +231,26 @@ fn targets_without_pointer_events_are_not_tap_targets() {
         ]
     );
 }
+
+#[test]
+fn a_control_nested_in_another_belongs_to_it_not_to_its_row() {
+    let row = "html > body > main > div.row";
+    let tiny = format!("{row}[4] > div.tabs > button#tiny.close[2]");
+    let tab = format!("{row}[4] > div.tabs > button.tab");
+    assert_eq!(
+        errors("nested.html", "row-mismatch"),
+        [
+            error(
+                "row-mismatch",
+                &format!("{row}[2] > button#short.chip"),
+                &format!("height differs from {row}[2] > input#boxed")
+            ),
+            error("row-mismatch", &tiny, &format!("height differs from {tab}")),
+            error(
+                "row-mismatch",
+                &tiny,
+                &format!("text baseline differs from {tab}")
+            ),
+        ]
+    );
+}
