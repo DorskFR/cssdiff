@@ -1,0 +1,21 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>rail</title><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.woff2"); }
+body { margin: 0; font: 16px/1.5 "Site"; }
+.page { width: 300px; overflow-x: clip; }
+.track { display: grid; grid-auto-flow: column; grid-auto-columns: 100px; gap: 25px; margin: 0 0 20px; padding: 0; list-style: none; overflow-x: auto; }
+.fixed { overflow-x: visible; }
+.art { display: flex; align-items: center; justify-content: center; height: 80px; overflow: hidden; background: #222; color: #fff; }
+.wide { white-space: nowrap; font-size: 40px; }
+</style></head><body><div class="page">
+<ul class="track">
+<li><div class="art"><span id="s1" class="wide">Too wide</span></div></li>
+<li><div class="art"><span id="s2">CD</span></div></li>
+<li><div class="art"><span id="s3">EF</span></div></li>
+<li><div class="art"><span id="s4">GH</span></div></li>
+</ul>
+<ul class="track fixed">
+<li><div class="art"><span id="f1">AB</span></div></li>
+<li><div class="art"><span id="f2">CD</span></div></li>
+<li><div class="art"><span id="f3">EF</span></div></li>
+</ul>
+</div></body></html>
