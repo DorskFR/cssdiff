@@ -2434,7 +2434,7 @@ pub(crate) fn style_rules(css: &str) -> Vec<(String, String)> {
     out
 }
 
-fn strip_comments(css: &str) -> String {
+pub(crate) fn strip_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(i) = rest.find("/*") {
