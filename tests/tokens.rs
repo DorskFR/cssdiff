@@ -243,3 +243,35 @@ fn a_colour_in_another_colour_space_matches_its_root_token() {
         )]
     );
 }
+
+#[test]
+fn a_current_color_token_matches_at_the_element_using_it() {
+    let dir = site(
+        ":root{--glow:0 0 6px currentColor}
+         i{display:block;height:4px;box-shadow:var(--glow)} .red{color:red} .blue{color:blue}
+         .off{color:red;box-shadow:0 0 6px blue} .wide{color:red;box-shadow:0 0 20px currentColor}",
+        "<i class=red></i><i class=blue></i><i class=off></i><i class=wide></i>",
+    );
+    let run = tokens(
+        dir.path(),
+        &["-v", "800x600", "--scale", "site", "-c", "shadow"],
+    );
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        findings(&run),
+        vec![
+            (
+                "off-scale".into(),
+                "shadow".into(),
+                "rgb(0, 0, 255) 0px 0px 6px 0px".into(),
+                None
+            ),
+            (
+                "off-scale".into(),
+                "shadow".into(),
+                "rgb(255, 0, 0) 0px 0px 20px 0px".into(),
+                None
+            ),
+        ]
+    );
+}

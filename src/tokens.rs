@@ -196,7 +196,14 @@ fn is_transparent(color: &str) -> bool {
 struct Usage {
     elements: BTreeSet<(String, String)>,
     example: Option<(String, String)>,
+    /// The value with each element's own `color` written as `currentcolor`.
+    current: BTreeMap<String, BTreeSet<(String, String)>>,
 }
+
+const CURRENT: &str = "currentcolor";
+
+/// Colour the probe gives a `currentColor` value, so it can be told apart.
+const CURRENT_PROBE: &str = "rgb(201, 3, 107)";
 
 #[derive(Default)]
 pub struct Census {
@@ -211,6 +218,9 @@ impl Census {
         for (k, u) in other.values {
             let mine = self.values.entry(k).or_default();
             mine.elements.extend(u.elements);
+            for (form, elements) in u.current {
+                mine.current.entry(form).or_default().extend(elements);
+            }
             if mine.example.is_none() {
                 mine.example = u.example;
             }
@@ -245,9 +255,20 @@ pub fn census_page(
             {
                 continue;
             }
+            let color = value(&styles, LonghandId::Color);
             for (category, v) in samples(node, &styles) {
+                let element = (name.clone(), entry.key.clone());
+                let form = (category != Category::Color && v.contains(&color))
+                    .then(|| v.replace(&color, CURRENT));
                 let usage = census.values.entry((category, v)).or_default();
-                usage.elements.insert((name.clone(), entry.key.clone()));
+                if let Some(form) = form {
+                    usage
+                        .current
+                        .entry(form)
+                        .or_default()
+                        .insert(element.clone());
+                }
+                usage.elements.insert(element);
                 usage
                     .example
                     .get_or_insert_with(|| (name.clone(), entry.label.clone()));
@@ -431,8 +452,14 @@ fn escape(v: &str) -> String {
         .replace('<', "&lt;")
 }
 
+fn uses_current_color(category: Category, v: &str) -> bool {
+    category != Category::Color && v.to_ascii_lowercase().contains(CURRENT)
+}
+
 /// Computes each `(category, value)` through the engine, at the site's root
-/// font size. `None` for a value the category's property rejects.
+/// font size. `None` for a value the category's property rejects. A value
+/// using `currentColor` comes back with `currentcolor` in place of the colour,
+/// as it depends on the element using it.
 fn resolve(values: &[(Category, String)], root_font_size: &str) -> Vec<Option<String>> {
     let mut html = format!(
         "<!doctype html><html style='font-size:{}'><body>",
@@ -448,9 +475,14 @@ fn resolve(values: &[(Category, String)], root_font_size: &str) -> Vec<Option<St
     }
     for (category, v) in values {
         let (property, sentinel) = category.probe();
+        let color = if uses_current_color(*category, v) {
+            format!("color:{CURRENT_PROBE};")
+        } else {
+            String::new()
+        };
         write!(
             html,
-            "<div style='border-top-style:solid;{property}:{sentinel};{property}:{}'></div>",
+            "<div style='{color}border-top-style:solid;{property}:{sentinel};{property}:{}'></div>",
             escape(v)
         )
         .unwrap();
@@ -484,9 +516,15 @@ fn resolve(values: &[(Category, String)], root_font_size: &str) -> Vec<Option<St
     values
         .iter()
         .zip(divs.iter().skip(Category::ALL.len()))
-        .map(|((category, _), &id)| {
+        .map(|((category, raw), &id)| {
             let sentinel = &sentinels[Category::ALL.iter().position(|c| c == category)?];
-            computed(id, *category).filter(|v| Some(v) != sentinel.as_ref())
+            let v = computed(id, *category).filter(|v| Some(v) != sentinel.as_ref())?;
+            if uses_current_color(*category, raw) {
+                return v
+                    .contains(CURRENT_PROBE)
+                    .then(|| v.replace(CURRENT_PROBE, CURRENT));
+            }
+            Some(v)
         })
         .collect()
 }
@@ -652,12 +690,22 @@ pub fn report(
             if let Some(allowed) = scale.and_then(|s| s.get(&category))
                 && !on_scale(category, v, allowed)
             {
+                let current: BTreeSet<&(String, String)> = u
+                    .current
+                    .iter()
+                    .filter(|(form, _)| allowed.contains(*form))
+                    .flat_map(|(_, elements)| elements)
+                    .collect();
+                let off = u.elements.len() - current.len();
+                if off == 0 {
+                    continue;
+                }
                 let (page, element) = example(u);
                 findings.push(Finding {
                     kind: Kind::OffScale,
                     category,
                     value: v.to_string(),
-                    elements: u.elements.len(),
+                    elements: off,
                     page,
                     element,
                     near: None,
