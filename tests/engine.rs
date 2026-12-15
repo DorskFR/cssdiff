@@ -191,3 +191,65 @@ fn shrink_to_fit_text_does_not_overflow() {
         .clone();
     assert_eq!(findings, serde_json::json!([]));
 }
+
+const RATIO: &str = r#"<!doctype html><html><head><style>
+body { margin: 0 }
+.g { display: grid; grid-template-columns: 1fr 1fr; gap: 10px }
+.col { display: flex; flex-direction: column }
+#square { display: flex; aspect-ratio: 1 }
+#padded { display: grid; aspect-ratio: 2; padding: 10px }
+#tall, #clipped { display: flex; flex-direction: column; aspect-ratio: 4 }
+#clipped { overflow: hidden }
+.content { flex: none; height: 300px }
+</style></head><body>
+<div class="g"><div class="col"><a href="/a"><div id="square">x</div></a></div><div><div id="padded">x</div></div></div>
+<div id="tall"><div class="content"></div></div>
+<div id="clipped"><div class="content"></div></div>
+</body></html>"#;
+
+/// Chrome's boxes: the ratio sets the height of a flex or grid box stretched
+/// in block flow, at least its content's unless its overflow is clipped.
+#[test]
+fn aspect_ratio_sizes_flex_and_grid_boxes_in_block_flow() {
+    let dir = site(RATIO);
+    let source = Source::Dir {
+        root: dir.path().to_path_buf(),
+        base: String::new(),
+    };
+    let mut page = Page::load(&source, Path::new("index.html"), None).unwrap();
+    let boxes = |page: &Page| -> Vec<(f64, f64)> {
+        ["#square", "#padded", "#tall", "#clipped"]
+            .iter()
+            .map(|s| {
+                let r = page
+                    .doc
+                    .query_selector(s)
+                    .unwrap()
+                    .and_then(|id| page.doc.get_client_bounding_rect(id))
+                    .unwrap();
+                (r.width, r.height)
+            })
+            .collect()
+    };
+    let narrow = vec![
+        (190.0, 190.0),
+        (190.0, 105.0),
+        (390.0, 300.0),
+        (390.0, 97.5),
+    ];
+    let wide = vec![
+        (395.0, 395.0),
+        (395.0, 207.5),
+        (800.0, 300.0),
+        (800.0, 200.0),
+    ];
+    for (width, chrome) in [(390, &narrow), (800, &wide), (390, &narrow)] {
+        page.resolve_at(Size {
+            width,
+            height: 1200,
+        });
+        assert_eq!(&boxes(&page), chrome, "at {width}px");
+        page.restyle();
+        assert_eq!(&boxes(&page), chrome, "restyled at {width}px");
+    }
+}

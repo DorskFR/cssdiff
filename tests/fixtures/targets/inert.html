@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; font: 16px/1.25 "Site"; color: #111; background: #fff; }
+nav a { display: block; }
+.over { position: relative; top: -30px; }
+dialog { position: fixed; inset: auto 0 0 0; margin: 0; border: 0; padding: 16px; background: #fff; }
+dialog button { width: 120px; height: 48px; }
+</style></head><body>
+<main inert><nav><a href="/1">Row one</a><a href="/2">Row two</a></nav><p id="a">Behind the dialog</p><p class="over">Overlapping text</p></main>
+<nav><a href="/3">Live one</a><a href="/4">Live two</a></nav>
+<dialog open aria-modal="true"><button>Close</button></dialog>
+</body></html>

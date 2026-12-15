@@ -140,3 +140,43 @@ fn links_opening_a_sentence_are_inside_it() {
         ]
     );
 }
+
+#[test]
+fn a_card_link_around_a_square_artwork_is_big_enough() {
+    let titles = |margin| {
+        vec![
+            found(
+                "error",
+                "html > body > div.grid > div.card > a",
+                "smaller than 44px",
+                margin,
+            ),
+            found(
+                "error",
+                "html > body > div.grid > div.card[2] > a",
+                "smaller than 44px",
+                margin,
+            ),
+        ]
+    };
+    assert_eq!(
+        tap("ratio-cards.html", &["--device", "mobile"]),
+        titles(-24.0)
+    );
+}
+
+#[test]
+fn inert_content_takes_no_taps_and_overlaps_nothing() {
+    let live = |n: &str| {
+        found(
+            "error",
+            &format!("html > body > nav > a{n}"),
+            "smaller than 24px",
+            -4.0,
+        )
+    };
+    assert_eq!(
+        tap("inert.html", &["--rule", "overlap"]),
+        [live(""), live("[2]")]
+    );
+}

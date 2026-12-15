@@ -85,8 +85,9 @@ pub(crate) struct Element {
     /// parts of `::before`/`::after` boxes that take pointer events.
     pub(crate) hit: Rect,
     pub(crate) kind: Kind,
-    /// `pointer-events` other than `none`: a pointer can land on it.
+    /// `pointer-events` other than `none` and not inert: a pointer can land on it.
     pub(crate) pointer: bool,
+    pub(crate) inert: bool,
     /// Has a background, border or shadow: its edges are seen.
     pub(crate) panel: bool,
     pub(crate) visible: bool,
@@ -308,6 +309,7 @@ struct Inherited {
     transparent: bool,
     layered: bool,
     in_table: bool,
+    inert: bool,
     parent: Option<usize>,
 }
 
@@ -325,6 +327,7 @@ impl<'a> Model<'a> {
             transparent: false,
             layered: false,
             in_table: false,
+            inert: false,
             parent: None,
         };
         model.walk(page, size, names, page.doc.root_node().id, root);
@@ -362,6 +365,7 @@ impl<'a> Model<'a> {
                 return;
             }
             let tag = data.name.local.to_string();
+            let inert = state.inert || node.attr(local_name!("inert")).is_some();
             let rect = doc
                 .get_client_bounding_rect(id)
                 .map_or(Rect::default(), |r| Rect {
@@ -465,7 +469,8 @@ impl<'a> Model<'a> {
                 rect,
                 hit,
                 kind,
-                pointer: value(&styles, LonghandId::PointerEvents) != "none",
+                pointer: !inert && value(&styles, LonghandId::PointerEvents) != "none",
+                inert,
                 panel: has_panel(&styles),
                 visible,
                 reachable,
@@ -494,6 +499,7 @@ impl<'a> Model<'a> {
                 transparent,
                 layered,
                 in_table: state.in_table || self.elements[index].tag == "table",
+                inert,
                 parent: Some(index),
             };
         }
@@ -669,7 +675,7 @@ fn shapes<'m>(page: &Page, model: &'m Model) -> Vec<Shape<'m>> {
     let mut out = Vec::new();
     for &(block, i) in &model.blocks {
         let e = model.element(i);
-        if !e.visible || e.layered || e.in_table {
+        if !e.visible || e.layered || e.in_table || e.inert {
             continue;
         }
         let anchor = block
@@ -708,7 +714,7 @@ fn shapes<'m>(page: &Page, model: &'m Model) -> Vec<Shape<'m>> {
         }
     }
     for (i, e) in model.flow_elements() {
-        if e.inline || !(e.kind != Kind::Other || e.panel) {
+        if e.inline || e.inert || !(e.kind != Kind::Other || e.panel) {
             continue;
         }
         let rect = match e.parent.and_then(|p| model.element(p).content_clip) {
