@@ -270,7 +270,8 @@ pub struct Page {
     pub warnings: Vec<String>,
     pub font_warnings: Vec<String>,
     fetched: SharedFetched,
-    names: std::sync::OnceLock<HashMap<NodeId, (String, String)>>,
+    names: std::sync::OnceLock<Names>,
+    stale_names: std::sync::Mutex<Option<Names>>,
     scheme: ColorScheme,
     size: Option<Size>,
     focused: Option<NodeId>,
@@ -281,6 +282,66 @@ pub struct Page {
     pub(crate) containers: Option<crate::container::Setup>,
     ratios_checked: bool,
     pub(crate) ratios: Option<crate::ratio::Ratios>,
+}
+
+fn container_units_in_style_attributes(doc: &mut BaseDocument) {
+    let style = blitz_dom::local_name!("style");
+    let mut rewritten = Vec::new();
+    let mut stack = vec![doc.root_node().id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        stack.extend(node.children.iter().copied());
+        if let Some(css) = node.attr(style.clone())
+            && let Some(css) = crate::container::units(css)
+        {
+            rewritten.push((id, css));
+        }
+    }
+    if rewritten.is_empty() {
+        return;
+    }
+    let qual = blitz_dom::QualName::new(None, blitz_dom::Namespace::from(""), style);
+    let mut mutator = doc.mutate();
+    for (id, css) in rewritten {
+        mutator.set_attribute(id, qual.clone(), &css);
+    }
+}
+
+struct Names {
+    fingerprint: u64,
+    map: HashMap<NodeId, (String, String)>,
+}
+
+fn name_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CSSDIFF_NO_NAME_CACHE").is_none())
+}
+
+/// Everything `walk` reads for keys and labels: tree order, tags, `id`,
+/// `class` and the `::before`/`::after` nodes.
+fn name_fingerprint(doc: &BaseDocument) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    let mut stack = vec![doc.root_node().id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let Some(data) = node.element_data() else {
+            if id == doc.root_node().id {
+                stack.extend(node.children.iter().rev());
+            }
+            continue;
+        };
+        (id, node.parent, node.before(), node.after()).hash(&mut hasher);
+        data.name.local.hash(&mut hasher);
+        node.attr(blitz_dom::local_name!("id")).hash(&mut hasher);
+        attr(node, "class").hash(&mut hasher);
+        stack.extend(node.children.iter().rev());
+    }
+    hasher.finish()
 }
 
 pub(crate) type Styles = [Option<ServoArc<ComputedValues>>; 3];
@@ -419,6 +480,7 @@ impl Page {
         )
         .into_inner();
         lang::tag(&mut doc);
+        container_units_in_style_attributes(&mut doc);
         Page {
             doc,
             status,
@@ -427,6 +489,7 @@ impl Page {
             font_warnings: Vec::new(),
             fetched,
             names: std::sync::OnceLock::new(),
+            stale_names: std::sync::Mutex::new(None),
             scheme: ColorScheme::Light,
             size: None,
             focused: None,
@@ -464,7 +527,7 @@ impl Page {
                 doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(now)))
             });
         }
-        self.names = std::sync::OnceLock::new();
+        self.forget_names();
         let mut fetched = self.fetched.lock().unwrap();
         self.warnings.append(&mut fetched.stylesheet_warnings);
         self.font_warnings.append(&mut fetched.font_warnings);
@@ -580,7 +643,7 @@ impl Page {
         self.set_flags(state.flags(), on);
         self.relayout();
         crate::container::settle(self);
-        self.names = std::sync::OnceLock::new();
+        self.forget_names();
     }
 
     /// Focus `target` alone, as the keyboard would, and restyle without layout.
@@ -800,23 +863,41 @@ impl Page {
         out
     }
 
-    /// `(key, label)` of every entry. Pseudo-elements come and go with the
-    /// viewport, so restyling clears it.
+    /// `(key, label)` of every entry. A restyle can add or drop pseudo-elements,
+    /// so the names are kept only while their inputs fingerprint the same.
     pub fn names(&self) -> &HashMap<NodeId, (String, String)> {
-        self.names.get_or_init(|| {
-            let mut entries = Vec::new();
-            walk(
-                &self.doc,
-                self.doc.root_node(),
-                ["", "", ""],
-                false,
-                &mut entries,
-            );
-            entries
-                .into_iter()
-                .map(|e| (e.node, (e.key, e.label)))
-                .collect()
-        })
+        &self
+            .names
+            .get_or_init(|| {
+                let fingerprint = name_fingerprint(&self.doc);
+                let stale = self.stale_names.lock().unwrap().take();
+                if let Some(stale) = stale.filter(|s| s.fingerprint == fingerprint && name_cache())
+                {
+                    return stale;
+                }
+                let mut entries = Vec::new();
+                walk(
+                    &self.doc,
+                    self.doc.root_node(),
+                    ["", "", ""],
+                    false,
+                    &mut entries,
+                );
+                Names {
+                    fingerprint,
+                    map: entries
+                        .into_iter()
+                        .map(|e| (e.node, (e.key, e.label)))
+                        .collect(),
+                }
+            })
+            .map
+    }
+
+    fn forget_names(&mut self) {
+        if let Some(names) = self.names.take() {
+            *self.stale_names.get_mut().unwrap() = Some(names);
+        }
     }
 
     pub fn entries(&self) -> Vec<Entry> {
