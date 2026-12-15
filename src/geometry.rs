@@ -967,9 +967,49 @@ fn side_by_side(page: &Page, parent: NodeId, child: NodeId) -> bool {
     }
 }
 
+/// `parent` stacks `child` under its siblings: block flow, a flex column, or a grid.
+fn stacked(page: &Page, parent: NodeId, child: NodeId) -> bool {
+    let display = |n| page.computed(n).map(|s| value(&s, LonghandId::Display));
+    match display(parent).as_deref() {
+        Some("flex" | "inline-flex") => page
+            .computed(parent)
+            .is_some_and(|s| value(&s, LonghandId::FlexDirection).starts_with("column")),
+        Some("grid" | "inline-grid" | "contents") => true,
+        Some(d) if d.contains("table") => false,
+        _ => display(child).is_none_or(|d| !d.starts_with("inline")),
+    }
+}
+
+fn in_flow_children(model: &Model) -> Vec<usize> {
+    let mut children = vec![0usize; model.elements.len()];
+    for e in &model.elements {
+        if let Some(p) = e.parent.filter(|_| !e.positioned) {
+            children[p] += 1;
+        }
+    }
+    children
+}
+
 /// Paths from `a` and `b` up to their common ancestor, which lays both out in
 /// one line, through boxes that are wrappers or lines themselves.
 fn one_line(page: &Page, model: &Model, children: &[usize], a: usize, b: usize) -> bool {
+    joined(page, model, children, a, b, side_by_side)
+}
+
+/// Paths from `a` and `b` up to their common ancestor, which stacks both in
+/// one column, through boxes that are wrappers or columns themselves.
+fn one_column(page: &Page, model: &Model, children: &[usize], a: usize, b: usize) -> bool {
+    joined(page, model, children, a, b, stacked)
+}
+
+fn joined(
+    page: &Page,
+    model: &Model,
+    children: &[usize],
+    a: usize,
+    b: usize,
+    along: fn(&Page, NodeId, NodeId) -> bool,
+) -> bool {
     let up = |mut i: usize| {
         let mut chain = vec![i];
         while let Some(p) = model.element(i).parent {
@@ -989,19 +1029,13 @@ fn one_line(page: &Page, model: &Model, children: &[usize], a: usize, b: usize) 
                 return false;
             };
             !e.positioned
-                && ((p != common && children[p] == 1)
-                    || side_by_side(page, model.element(p).node, e.node))
+                && ((p != common && children[p] == 1) || along(page, model.element(p).node, e.node))
         })
     })
 }
 
 fn rows(page: &Page, model: &Model, hits: &mut Hits) {
-    let mut children = vec![0usize; model.elements.len()];
-    for e in &model.elements {
-        if let Some(p) = e.parent.filter(|_| !e.positioned) {
-            children[p] += 1;
-        }
-    }
+    let children = in_flow_children(model);
     let composites: HashSet<usize> = composites(page, model, &hits.options.constraints);
     let group = |mut i: usize| {
         while let Some(p) = model.element(i).parent {
@@ -1116,6 +1150,7 @@ fn left_aligned(page: &Page, block: &Block) -> bool {
 
 /// Things whose edges line up with their neighbours: text columns and panels.
 struct Edge<'m> {
+    element: usize,
     rect: Rect,
     key: &'m str,
     label: &'m str,
@@ -1124,7 +1159,10 @@ struct Edge<'m> {
 
 fn near_align(page: &Page, model: &Model, hits: &mut Hits) {
     let mut edges: Vec<Edge> = Vec::new();
-    for (block, _) in model.flow_blocks() {
+    for (block, e) in model.flow_blocks() {
+        let Some(&element) = model.index.get(&e.node) else {
+            continue;
+        };
         let lines: Vec<Rect> = block
             .lines
             .iter()
@@ -1136,15 +1174,17 @@ fn near_align(page: &Page, model: &Model, hits: &mut Hits) {
         }
         let rect = lines.iter().skip(1).fold(lines[0], |a, b| a.union(b));
         edges.push(Edge {
+            element,
             rect,
             key: &block.key,
             label: &block.label,
             panel: false,
         });
     }
-    for (_, e) in model.flow_elements() {
+    for (i, e) in model.flow_elements() {
         if e.panel && !e.inline && !matches!(e.tag.as_str(), "html" | "body") {
             edges.push(Edge {
+                element: i,
                 rect: e.rect,
                 key: &e.key,
                 label: &e.label,
@@ -1153,6 +1193,7 @@ fn near_align(page: &Page, model: &Model, hits: &mut Hits) {
         }
     }
     let tolerance = hits.options.align_tolerance;
+    let children = in_flow_children(model);
     for c in &edges {
         let above = edges
             .iter()
@@ -1163,7 +1204,8 @@ fn near_align(page: &Page, model: &Model, hits: &mut Hits) {
                     && a.rect.overlaps_x(&c.rect)
                     && !related(a.key, c.key)
             })
-            .max_by(|x, y| x.rect.bottom().total_cmp(&y.rect.bottom()));
+            .max_by(|x, y| x.rect.bottom().total_cmp(&y.rect.bottom()))
+            .filter(|a| one_column(page, model, &children, a.element, c.element));
         let Some(a) = above else {
             continue;
         };

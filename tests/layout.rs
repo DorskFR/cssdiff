@@ -1123,6 +1123,36 @@ fn edges_a_few_pixels_apart_are_reported() {
 }
 
 #[test]
+fn near_align_compares_boxes_stacked_in_one_column_only() {
+    let css = ".row{display:flex;gap:2px} .row span{width:40px;background:#eee;padding:4px}
+               .col{display:flex;flex-direction:column}
+               .card{background:#eee;padding:8px}";
+    assert_eq!(
+        check_rule(
+            "near-align",
+            &[
+                (
+                    "across-rows.html",
+                    css,
+                    "<div class=row><span>A</span><span>B</span></div><div class=card style='margin-left:44px'>Below</div>"
+                ),
+                (
+                    "column.html",
+                    css,
+                    "<div class=col><div class=card style='margin-left:10px'>One</div><div class=card id=b style='margin-left:12px'>Two</div></div>"
+                ),
+            ],
+        ),
+        vec![found(
+            "column.html",
+            "warning",
+            "html > body > div.col > div#b.card[2]",
+            "left edge not aligned with html > body > div.col > div.card"
+        )]
+    );
+}
+
+#[test]
 fn one_uneven_gap_among_repeated_siblings_is_reported() {
     let css = "ul{margin:0;padding:0;list-style:none} li{margin:0 0 8px}";
     let items = "<li>One</li><li>Two</li><li>Three</li><li>Four</li>";
@@ -1934,6 +1964,84 @@ fn sticky_bars_covering_the_viewport_are_reported() {
                 "unverified".into(),
                 "html > body > nav.closed".into(),
                 vec![[390, 390]]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn popups_and_modals_are_not_sticky_bars() {
+    let css = ".pop{position:fixed;top:100px;left:0;right:0;height:400px;background:#fff}";
+    let bar = |attrs: &str| format!("<p>Body</p><div class=pop {attrs}>Panel</div>");
+    let combobox = "<input role=combobox aria-expanded=true aria-controls=lb><div class=pop id=lb>Options</div>";
+    let collapsed = "<input role=combobox aria-expanded=false aria-controls=lb><div class=pop id=lb>Options</div>";
+    assert_eq!(
+        check_rule(
+            "sticky-space",
+            &[
+                ("listbox.html", css, &bar("role=listbox")),
+                ("menu.html", css, &bar("role=menu")),
+                (
+                    "popover.html",
+                    &format!("{css} .pop {{ display: block }}"),
+                    &bar("popover=manual")
+                ),
+                ("modal.html", css, &bar("role=dialog aria-modal=true")),
+                ("closed.html", css, &bar("inert")),
+                ("hidden.html", css, &bar("aria-hidden=true")),
+                ("controlled.html", css, combobox),
+                (
+                    "dialog.html",
+                    "dialog{position:fixed;inset:0 0 auto auto;height:600px;width:100%;margin:0;padding:0;border:0}",
+                    "<p>Body</p><dialog open>Drawer</dialog>"
+                ),
+                ("bar.html", css, &bar("role=banner")),
+                ("collapsed.html", css, collapsed),
+            ],
+        ),
+        vec![
+            found(
+                "bar.html",
+                "warning",
+                "html > body > div.pop",
+                "fixed and sticky bars cover over 25% of the viewport height"
+            ),
+            found(
+                "collapsed.html",
+                "warning",
+                "html > body > div#lb.pop",
+                "fixed and sticky bars cover over 25% of the viewport height"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn contrast_composites_translucent_surfaces() {
+    let site = one_page(
+        "body { background: #121212 }
+         .sheet { background: rgba(255, 255, 255, 0.06); padding: 8px }
+         .well { background: color-mix(in oklab, #fff 5%, transparent); padding: 8px }
+         .tactile { background: linear-gradient(to bottom, rgba(255, 255, 255, 0.08), transparent), rgba(30, 30, 40, 0.88) }
+         #pass { color: #e6e9ef } #fail { color: #555 } #tactile { color: #e6e9ef } #tactile-fail { color: #444 }",
+        "<div class=sheet><div class=well><p id=pass>Readable</p><p id=fail>Dim</p></div></div>
+         <div class=tactile><p id=tactile>Tactile</p><p id=tactile-fail>Tactile dim</p></div>",
+    );
+    let run = layout(site.path(), &["-v", "600x800", "--rule", "contrast"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        conditioned(&run)
+            .into_iter()
+            .map(|f| (f.0, f.2))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "error".to_string(),
+                "html > body > div.sheet > div.well > p#fail[2]".to_string()
+            ),
+            (
+                "error".to_string(),
+                "html > body > div.tactile[2] > p#tactile-fail[2]".to_string()
             ),
         ]
     );
