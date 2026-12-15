@@ -39,8 +39,8 @@ jobs:
           pattern: cssdiff-*-linux-*
           merge-multiple: true
       - run: |
-          cp dist/cssdiff-x86_64-linux-musl dist/cssdiff-linux-amd64
-          cp dist/cssdiff-aarch64-linux-musl dist/cssdiff-linux-arm64
+          cp dist/cssdiff-x86_64-linux-gnu dist/cssdiff-linux-amd64
+          cp dist/cssdiff-aarch64-linux-gnu dist/cssdiff-linux-arm64
       - run: cd dist && sha256sum cssdiff-* > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:

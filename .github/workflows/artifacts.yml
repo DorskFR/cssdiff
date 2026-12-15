@@ -107,21 +107,13 @@ jobs:
           NAME: ${{ matrix.name }}
           RELEASE: ${{ inputs.release }}
         run: |
-          case $NAME in
-            cssdiff-x86_64-linux-musl) old=cssdiff-linux-amd64 ;;
-            cssdiff-aarch64-linux-musl) old=cssdiff-linux-arm64 ;;
-            *) old=$NAME ;;
-          esac
           tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 5 \
             --json tagName --jq '.[].tagName' | grep -vxF "$RELEASE" | head -n 1)
           [ -n "$tag" ] || exit 0
-          for asset in "$NAME" "$old"; do
-            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir previous 2>/dev/null; then
-              chmod +x "previous/$asset"
-              echo "BASELINE=previous/$asset" >> "$GITHUB_ENV"
-              break
-            fi
-          done
+          if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir previous 2>/dev/null; then
+            chmod +x "previous/$NAME"
+            echo "BASELINE=previous/$NAME" >> "$GITHUB_ENV"
+          fi
       - run: bench/budget.sh
         env:
           CSSDIFF: dist/${{ matrix.name }}
