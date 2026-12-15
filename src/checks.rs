@@ -8,7 +8,7 @@ use style::properties::{
 };
 use style::values::computed::Image;
 
-use crate::geometry::Model;
+use crate::geometry::{Model, Rect};
 use crate::layout::{Detail, Hit, Options, Rule, Severity};
 use crate::lines::Block;
 use crate::padding::Padding;
@@ -863,7 +863,12 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
         let Some(styles) = page.doc.get_node(e.node).and_then(|n| n.primary_styles()) else {
             continue;
         };
-        let transformed = value(&styles, LonghandId::Transform) != "none";
+        let shift = translation(&styles, &e.rect);
+        let transformed = shift.is_none();
+        let (dx, dy) = shift.unwrap_or_default();
+        if e.rect.x + dx >= width || e.rect.right() + dx <= 0.0 {
+            continue;
+        }
         let band = match *styles.get_box().get_position() {
             Position::Fixed => Some((e.rect.y, e.rect.bottom())),
             Position::Sticky if scrolls_with_viewport(model, i) => {
@@ -882,7 +887,9 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
             }
             _ => None,
         };
-        let Some((top, bottom)) = band else { continue };
+        let Some((top, bottom)) = band.map(|(t, b)| (t + dy, b + dy)) else {
+            continue;
+        };
         if e.rect.width < width / 2.0 || bottom <= 0.0 || top >= height {
             continue;
         }
@@ -895,6 +902,33 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
         });
     }
     bars
+}
+
+/// The offset of a transform made of translations only, resolved against the element's box.
+fn translation(styles: &ComputedValues, rect: &Rect) -> Option<(f32, f32)> {
+    use style::values::computed::Length;
+    use style::values::generics::transform::{TransformOperation as Op, Translate};
+    if value(styles, LonghandId::Rotate) != "none" || value(styles, LonghandId::Scale) != "none" {
+        return None;
+    }
+    let b = styles.get_box();
+    let (w, h) = (Length::new(rect.width), Length::new(rect.height));
+    let mut offset = match &b.translate {
+        Translate::None => (0.0, 0.0),
+        Translate::Translate(x, y, z) if z.px() == 0.0 => (x.resolve(w).px(), y.resolve(h).px()),
+        Translate::Translate(..) => return None,
+    };
+    for op in b.transform.0.iter() {
+        let (x, y) = match op {
+            Op::Translate(x, y) => (x.resolve(w).px(), y.resolve(h).px()),
+            Op::Translate3D(x, y, z) if z.px() == 0.0 => (x.resolve(w).px(), y.resolve(h).px()),
+            Op::TranslateX(x) => (x.resolve(w).px(), 0.0),
+            Op::TranslateY(y) => (0.0, y.resolve(h).px()),
+            _ => return None,
+        };
+        offset = (offset.0 + x, offset.1 + y);
+    }
+    Some(offset)
 }
 
 pub(crate) fn sticky_space(bars: &[Bar], model: &Model, size: Size, options: &Options) -> Vec<Hit> {

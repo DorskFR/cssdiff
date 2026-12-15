@@ -1954,16 +1954,46 @@ fn sticky_bars_covering_the_viewport_are_reported() {
             .into_iter()
             .map(|f| (f.0, f.2, f.4))
             .collect::<Vec<_>>(),
+        vec![(
+            "warning".into(),
+            "html > body > header".into(),
+            vec![[844, 844]]
+        )]
+    );
+}
+
+#[test]
+fn bars_translated_off_screen_are_not_sticky_bars() {
+    let css = ".d{position:fixed;top:0;left:0;right:0;height:600px;background:#fff}";
+    let drawer = |style: &str| format!("<p>Body</p><div class=d style='{style}'>Drawer</div>");
+    assert_eq!(
+        check_rule(
+            "sticky-space",
+            &[
+                ("right.html", css, &drawer("transform:translateX(100%)")),
+                (
+                    "calc.html",
+                    css,
+                    &drawer("transform:translateX(calc(-100% - 8px))")
+                ),
+                ("longhand.html", css, &drawer("translate:0 -100%")),
+                ("tucked.html", css, &drawer("transform:translateY(-75%)")),
+                ("peek.html", css, &drawer("transform:translate(0, -50%)")),
+                ("rotated.html", css, &drawer("transform:rotate(180deg)")),
+            ],
+        ),
         vec![
-            (
-                "warning".into(),
-                "html > body > header".into(),
-                vec![[844, 844]]
+            found(
+                "peek.html",
+                "warning",
+                "html > body > div.d",
+                "fixed and sticky bars cover over 25% of the viewport height"
             ),
-            (
-                "unverified".into(),
-                "html > body > nav.closed".into(),
-                vec![[390, 390]]
+            found(
+                "rotated.html",
+                "unverified",
+                "html > body > div.d",
+                "fixed and sticky bars cover over 25% of the viewport height"
             ),
         ]
     );
@@ -1983,7 +2013,9 @@ fn popups_and_modals_are_not_sticky_bars() {
                 ("menu.html", css, &bar("role=menu")),
                 (
                     "popover.html",
-                    &format!("{css} .pop {{ display: block }}"),
+                    &format!(
+                        "{css} .pop {{ display: block; width: auto; margin: 0; padding: 0; border: 0 }}"
+                    ),
                     &bar("popover=manual")
                 ),
                 ("modal.html", css, &bar("role=dialog aria-modal=true")),
