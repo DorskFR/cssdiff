@@ -455,6 +455,17 @@ Focusing one control restyles only what depends on it: the `:focus-within` marke
 
 Forcing `:hover`, `:focus` or `:active` on every element keeps the width, so only what the restyle damaged is laid out again: a hover that changes colours keeps the layout, one that changes a size or a `display` lays out what it touched. Every resolve at a new width still lays out the whole page, where Blitz's incremental layout keeps stale lines. Pages start largest first: `integrate/` takes 6.3 s of the sweep on its own and was 27th of 29, so it held up the end.
 
+A state restyles only the scopes of the `:has()` that read it: focusing a control leaves alone a `:has(:active)` nested in `:is()`, whose scope is the whole page. Nested rules resolve against their parent first, so `.field { &:has(input:focus) > .label {} }` restyles each `.field`'s parent, not the page. On the Tsumikit design gate (1,752 desktop pages × 13 widths, 1,752 phone pages) and the Kusaritoi gate (544 pages × 8 widths, 546 phone pages), every finding is byte-identical to 0.23.0:
+
+| 10 threads, glibc release builds | 0.23.0 | after |
+|---|---|---|
+| Tsumikit desktop | 89.0 s (779 s CPU) | 45.1 s (393 s CPU) |
+| Tsumikit phone | 17.3 s (150 s CPU) | 12.5 s (107 s CPU) |
+| Kusaritoi desktop, `320..1440:160` | 49.9 s (437 s CPU) | 23.6 s (212 s CPU) |
+| Kusaritoi phone | 13.3 s (117 s CPU) | 6.4 s (60 s CPU) |
+| Tsumikit's `principles` page alone, 13 widths | 15.8 s | 5.6 s |
+| the Tsumikit gate, cold | 116.6 s | 72.8 s |
+
 With `--font-dir`, the families of one `.ttc` file enter the `sans-serif` fallback list in file order. They came in hash order, so the Noto CJK fonts gave a different fallback face, and different findings, from one run to the next.
 
 On the cctui copy and the generated site (defaults, 141 widths, `--theme dark --state hover,focus`, `--theme dark,night:data-theme=night --state hover,focus,active`, the same with `--device mobile` and with `--stress text-spacing,text-200`), every finding is identical before and after.

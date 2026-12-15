@@ -276,7 +276,7 @@ pub struct Page {
     size: Option<Size>,
     focused: Option<NodeId>,
     focus_within: Option<bool>,
-    has_scopes: Option<Vec<NodeId>>,
+    has_scopes: [Option<Vec<NodeId>>; STATES.len()],
     clock: f64,
     containers_checked: bool,
     pub(crate) containers: Option<crate::container::Setup>,
@@ -494,7 +494,7 @@ impl Page {
             size: None,
             focused: None,
             focus_within: None,
-            has_scopes: None,
+            has_scopes: Default::default(),
             clock: 0.0,
             containers_checked: false,
             containers: None,
@@ -709,7 +709,7 @@ impl Page {
             }
         }
         self.focused = target;
-        self.restyle_for_has();
+        self.restyle_for_has(stylo_dom::ElementState::FOCUS);
         self.settle(|doc, now| doc.resolve_stylist(now));
     }
 
@@ -811,36 +811,46 @@ impl Page {
                 node.mark_ancestors_dirty();
             });
         }
-        self.restyle_for_has();
+        self.restyle_for_has(flags);
     }
 
     /// Stylo leaves `:has()` invalidation to the embedder and Blitz does none,
     /// so a state change restyles the parent of every element whose `:has()`
-    /// reads a state, with its subtree: the subject is that element, below or beside it.
-    fn restyle_for_has(&mut self) {
-        let scopes = match self.has_scopes.take() {
-            Some(scopes) => scopes,
-            None => self.has_scopes(),
-        };
-        for &id in &scopes {
-            if let Some(node) = self.doc.get_node_mut(id) {
-                node.set_restyle_hint(
-                    style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
-                );
+    /// reads that state, with its subtree: the subject is that element, below
+    /// or beside it. A `:has()` reading only other states matches as before.
+    fn restyle_for_has(&mut self, flags: stylo_dom::ElementState) {
+        use stylo_dom::ElementState as S;
+        for (i, state) in [S::HOVER, S::FOCUS, S::ACTIVE].into_iter().enumerate() {
+            if !flags.intersects(state) {
+                continue;
             }
+            let scopes = match self.has_scopes[i].take() {
+                Some(scopes) => scopes,
+                None => self.has_scopes(&[STATES[i]]),
+            };
+            for &id in &scopes {
+                if let Some(node) = self.doc.get_node_mut(id) {
+                    node.set_restyle_hint(
+                        style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                    );
+                }
+            }
+            self.has_scopes[i] = Some(scopes);
         }
-        self.has_scopes = Some(scopes);
     }
 
-    fn has_scopes(&self) -> Vec<NodeId> {
+    fn has_scopes(&self, states: &[&str]) -> Vec<NodeId> {
         let root = || self.doc.try_root_element().map(|n| n.id);
         let mut out = Vec::new();
         for (css, _) in self.css_sources() {
-            if !has_on_state(&css) {
+            if !has_on(&css, states) {
                 continue;
             }
-            for (prelude, _) in crate::layout::style_rules(&css) {
+            for prelude in nested_selectors(&css) {
                 for selector in split_top_level(&prelude, ',') {
+                    if !has_on(selector, states) {
+                        continue;
+                    }
                     let Some(anchor) = has_anchor(selector) else {
                         continue;
                     };
@@ -1089,18 +1099,18 @@ fn walk(
 
 const STATES: [&str; 3] = [":hover", ":focus", ":active"];
 
-/// Whether a `:has()` argument in `css` holds a state cssdiff toggles.
-fn has_on_state(css: &str) -> bool {
+/// Whether a `:has()` argument in `css` holds one of `states`.
+fn has_on(css: &str, states: &[&str]) -> bool {
     let lower = css.to_ascii_lowercase();
     lower
         .match_indices(":has(")
-        .any(|(at, m)| state_in(&lower[at + m.len()..]))
+        .any(|(at, m)| state_in(&lower[at + m.len()..], states))
 }
 
-/// Whether the parenthesised argument opening `arg` holds a state.
-fn state_in(arg: &str) -> bool {
+/// Whether the parenthesised argument opening `arg` holds one of `states`.
+fn state_in(arg: &str, states: &[&str]) -> bool {
     let end = closing(arg).unwrap_or(arg.len());
-    STATES.iter().any(|s| arg[..end].contains(s))
+    states.iter().any(|s| arg[..end].contains(s))
 }
 
 /// The byte index of the `)` closing an argument whose `(` precedes `arg`.
@@ -1114,6 +1124,61 @@ fn closing(arg: &str) -> Option<usize> {
         };
         (depth == 0).then_some(i)
     })
+}
+
+/// The selector list of every style rule, nested ones resolved against
+/// their parent: `&` becomes the parent, a selector without `&` its descendant.
+fn nested_selectors(css: &str) -> Vec<String> {
+    let css = crate::layout::strip_comments(css);
+    let mut out = Vec::new();
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut start = 0;
+    for (i, c) in css.char_indices() {
+        match c {
+            '{' => {
+                let prelude = css[start..i].trim();
+                let parent = open.iter().rev().find_map(|p| p.as_ref());
+                let resolved = if prelude.starts_with('@') || prelude.is_empty() {
+                    parent.cloned()
+                } else {
+                    Some(match parent {
+                        Some(parent) => {
+                            let parent = if split_top_level(parent, ',').len() > 1 {
+                                format!(":is({parent})")
+                            } else {
+                                parent.clone()
+                            };
+                            split_top_level(prelude, ',')
+                                .iter()
+                                .map(|s| {
+                                    let s = s.trim();
+                                    if s.contains('&') {
+                                        s.replace('&', &parent)
+                                    } else {
+                                        format!("{parent} {s}")
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                        None => prelude.to_string(),
+                    })
+                };
+                let style = !prelude.starts_with('@') && !prelude.is_empty();
+                open.push(resolved.filter(|_| style));
+                start = i + 1;
+            }
+            '}' => {
+                if let Some(Some(selector)) = open.pop() {
+                    out.push(selector);
+                }
+                start = i + 1;
+            }
+            ';' => start = i + 1,
+            _ => {}
+        }
+    }
+    out
 }
 
 fn split_top_level(list: &str, at: char) -> Vec<&str> {
@@ -1140,7 +1205,7 @@ fn has_anchor(selector: &str) -> Option<Option<String>> {
     let lower = selector.to_ascii_lowercase();
     let (at, _) = lower
         .match_indices(":has(")
-        .find(|(at, m)| state_in(&lower[at + m.len()..]))?;
+        .find(|(at, m)| state_in(&lower[at + m.len()..], &STATES))?;
     let depth = lower[..at].matches('(').count() - lower[..at].matches(')').count();
     let after = at + ":has(".len() + closing(&lower[at + 5..])? + 1;
     let end = lower[after..]
@@ -1163,7 +1228,17 @@ fn has_anchor(selector: &str) -> Option<Option<String>> {
         rest = &tail[closing(tail).map_or(tail.len(), |c| c + 1)..];
     }
     prefix.push_str(rest);
+    let lower = prefix.to_ascii_lowercase();
+    let element = lower.find("::").or_else(|| {
+        [":before", ":after", ":first-line", ":first-letter"]
+            .iter()
+            .find_map(|p| lower.strip_suffix(p).map(str::len))
+    });
+    if let Some(at) = element {
+        prefix.truncate(at);
+    }
     if depth > 0
+        || prefix.contains('&')
         || STATES
             .iter()
             .any(|s| prefix.to_ascii_lowercase().contains(s))
@@ -1184,6 +1259,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_rules_resolve_against_their_parent() {
+        assert_eq!(
+            nested_selectors(
+                ".f { color: red; &:has(input:focus) > .l { x: 1 } @media (width > 1px) { .h:has(a:hover) { y: 2 } } } .a, .b { & .c {} }"
+            ),
+            [
+                ".f:has(input:focus) > .l",
+                ".f .h:has(a:hover)",
+                ".f",
+                ":is(.a, .b) .c",
+                ".a, .b"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_state_restyles_only_the_has_that_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><style>
+             .s:active:is(:has(.a:active)) { color: red }
+             .f:has(input:focus) .hint { color: red }
+             .n { &:has(input:focus) > .l { color: red } }
+             .g:has(:focus)::after { content: 'x' }
+             </style><div class=s><a class=a href=#x>x</a></div>
+             <div class=f><input><p class=hint>h</p></div>
+             <div class=n><input><p class=l>l</p></div><div class=g><a href=#g>g</a></div>",
+        )
+        .unwrap();
+        let source = Source::Dir {
+            root: dir.path().into(),
+            base: String::new(),
+        };
+        let page = Page::load(&source, Path::new("index.html"), None).unwrap();
+        let root = page.doc.try_root_element().unwrap().id;
+        let f = page.doc.query_selector(".f").unwrap().unwrap();
+        let parent = page.doc.get_node(f).unwrap().parent.unwrap();
+        assert_eq!(page.has_scopes(&[":focus"]), [parent]);
+        assert_eq!(page.has_scopes(&[":active"]), [root]);
+        assert_eq!(page.has_scopes(&STATES), [root]);
+    }
+
+    #[test]
     fn has_anchor_is_the_compound_holding_a_stateful_has() {
         let anchor = |s: &str| has_anchor(s).map(|a| a.unwrap_or_else(|| "ROOT".into()));
         assert_eq!(
@@ -1197,7 +1316,22 @@ mod tests {
         assert_eq!(anchor(":is(.a:has(b:hover)) c").as_deref(), Some("ROOT"));
         assert_eq!(anchor(".a:hover:has(b:focus)").as_deref(), Some("ROOT"));
         assert_eq!(anchor(".field:has(> .label + .wrap) > .label"), None);
-        assert!(!has_on_state(".field:has(> .label + .wrap) > .label {}"));
-        assert!(has_on_state("a{} .f:has(input:is(:focus, [x=on])) b {}"));
+        assert_eq!(
+            anchor(".ig:has(:focus-visible)::after").as_deref(),
+            Some(".ig")
+        );
+        assert_eq!(anchor(".a:has(b:focus):Before").as_deref(), Some(".a"));
+        assert_eq!(anchor(":has(b:focus)::after").as_deref(), Some("*"));
+        assert_eq!(
+            anchor("&:has(input:focus) > .label").as_deref(),
+            Some("ROOT")
+        );
+        assert!(!has_on(".field:has(> .label + .wrap) > .label {}", &STATES));
+        assert!(has_on("a{} .f:has(input:is(:focus, [x=on])) b {}", &STATES));
+        assert!(has_on(".s:active:is(:has(.m:focus)) {}", &[":focus"]));
+        assert!(!has_on(
+            ".s:active:is(:has(.a:active)), .t:has(> a:hover) {}",
+            &[":focus"]
+        ));
     }
 }
