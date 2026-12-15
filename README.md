@@ -35,7 +35,7 @@ chmod +x cssdiff
 | `cssdiff-x86_64-linux-musl`, `cssdiff-aarch64-linux-musl` | Alpine and other systems without glibc. Static, but slower: musl's allocator does not scale across threads (the 141-width sweep is 2.7 times slower on a CI runner, 5 to 8 times on 10 threads). |
 | `cssdiff-darwin-arm64` | macOS on Apple silicon |
 
-`cssdiff-linux-amd64` and `cssdiff-linux-arm64`, the names before 0.12.0, are still published as copies of the musl builds. `SHA256SUMS` lists every binary. Container image: `ghcr.io/dorskfr/cssdiff` (glibc, distroless). Timings per binary: [benchmark.md](docs/benchmark.md#release-binaries).
+`cssdiff-linux-amd64` and `cssdiff-linux-arm64` are copies of the glibc builds (up to 0.20.0 they were copies of the musl builds). `SHA256SUMS` lists every binary. Container image: `ghcr.io/dorskfr/cssdiff` (glibc, distroless). Timings per binary: [benchmark.md](docs/benchmark.md#release-binaries).
 
 ## Quick start
 
@@ -393,7 +393,7 @@ The scale is a JSON file of CSS values per category. Values are resolved by the 
 }
 ```
 
-Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. Colours compare by value: a colour that computes to another colour space (`color(srgb-linear 1 1 1)` from relative colour syntax) is on the scale when it rounds to the same 8-bit sRGB as a scale colour. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
+Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. A variable written with `currentColor` (`--glow: 0 0 6px currentColor`) takes the colour of the element using it: a shadow matches it when it is the same shadow in that element's `color`. Colours compare by value: a colour that computes to another colour space (`color(srgb-linear 1 1 1)` from relative colour syntax) is on the scale when it rounds to the same 8-bit sRGB as a scale colour. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
 
 ## Fonts
 
