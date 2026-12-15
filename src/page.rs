@@ -279,6 +279,8 @@ pub struct Page {
     clock: f64,
     containers_checked: bool,
     pub(crate) containers: Option<crate::container::Setup>,
+    ratios_checked: bool,
+    pub(crate) ratios: Option<crate::ratio::Ratios>,
 }
 
 pub(crate) type Styles = [Option<ServoArc<ComputedValues>>; 3];
@@ -433,6 +435,8 @@ impl Page {
             clock: 0.0,
             containers_checked: false,
             containers: None,
+            ratios_checked: false,
+            ratios: None,
         }
     }
 
@@ -440,12 +444,21 @@ impl Page {
         self.size = Some(size);
         self.doc
             .set_viewport(Viewport::new(size.width, size.height, 1.0, self.scheme));
+        crate::ratio::reset(self, size);
         self.relayout();
         if !self.containers_checked {
             self.containers_checked = true;
             self.containers = crate::container::setup(self);
         }
         crate::container::settle(self);
+        if !self.ratios_checked {
+            self.ratios_checked = true;
+            self.ratios = crate::ratio::setup(self);
+            crate::ratio::reset(self, size);
+        }
+        if crate::ratio::settle(self) {
+            crate::container::settle(self);
+        }
         if crate::lines::size_fields(self) {
             self.settle(|doc, now| {
                 doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(now)))

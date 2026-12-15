@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { font: 16px/1.25 "Site"; color: #111; background: #fff; }
+.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+.card { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.wrap { position: relative; display: block; }
+a.cover { display: block; position: relative; }
+.art { display: flex; aspect-ratio: 1; container-type: inline-size; overflow: hidden; position: relative; background: #345; color: #fff; align-items: center; justify-content: center; }
+.play { position: absolute; left: 4px; bottom: 4px; width: 44px; height: 44px; }
+</style></head><body><div class="grid">
+<div class="card"><span class="wrap"><a class="cover" href="/a"><div class="art"><span>HW</span></div></a><button class="play" aria-label="Play A">P</button></span><a href="/a">Title A</a></div>
+<div class="card"><span class="wrap"><a class="cover" href="/b"><div class="art"><span>AB</span></div></a><button class="play" aria-label="Play B">P</button></span><a href="/b">Title B</a></div>
+</div></body></html>
