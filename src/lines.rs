@@ -461,6 +461,7 @@ pub fn is_cjk(c: char) -> bool {
 }
 
 const FIELD_WIDTH: &str = "--cssdiff-field-width";
+const FIELD_LINE: &str = "--cssdiff-field-line-height";
 const CARET: f32 = 1.0;
 
 /// The input types Blitz lays out as a single line of editable text.
@@ -476,8 +477,9 @@ pub(crate) fn is_text_input(node: &Node) -> bool {
 
 /// Gives text inputs the intrinsic width Chrome does and Blitz lacks: the
 /// value (or placeholder) under `field-sizing: content`, else `size` average
-/// characters. Written to a custom property the UA sheet reads, so an author
-/// `width` still wins. Returns whether a width changed.
+/// characters; and Chrome's `line-height: normal`, which Blitz takes as 1.2.
+/// Written to custom properties the UA sheet reads, so an author `width` or
+/// `line-height` still wins. Returns whether one changed.
 pub fn size_fields(page: &mut Page) -> bool {
     let sizing = crate::layout::field_sizing(page);
     let doc = &mut page.doc;
@@ -519,7 +521,16 @@ pub fn size_fields(page: &mut Page) -> bool {
         let b = node.final_layout();
         let insets = b.padding.left + b.padding.right + b.border.left + b.border.right;
         let style = attr(blitz_dom::local_name!("style"));
+        let normal_line = node.primary_styles().is_some_and(|s| {
+            use style::values::computed::font::LineHeight;
+            match s.clone_line_height() {
+                LineHeight::Normal => true,
+                LineHeight::Length(v) => written(&style, FIELD_LINE) == Some(v.px()),
+                LineHeight::Number(_) => false,
+            }
+        });
         let mut width = None;
+        let mut line = None;
         doc.with_text_input(id, |driver| {
             let styles: Vec<_> = driver
                 .editor
@@ -539,16 +550,21 @@ pub fn size_fields(page: &mut Page) -> bool {
                 layout.break_all_lines(None);
                 layout
             };
+            let zero = measure("0");
+            let run = zero
+                .lines()
+                .flat_map(|l| l.runs().collect::<Vec<_>>())
+                .next();
+            line = run
+                .as_ref()
+                .filter(|_| normal_line)
+                .and_then(|run| normal_line_height(run.font(), run.font_size()));
             width = if content && text.is_empty() {
                 Some(CARET)
             } else if content {
                 Some(measure(&text).full_width())
             } else {
-                let zero = measure("0");
-                zero.lines()
-                    .flat_map(|l| l.runs().collect::<Vec<_>>())
-                    .next()
-                    .map(|run| average_width(run.font(), run.font_size(), size, zero.full_width()))
+                run.map(|run| average_width(run.font(), run.font_size(), size, zero.full_width()))
             };
         });
         let Some(width) = width else {
@@ -560,7 +576,10 @@ pub fn size_fields(page: &mut Page) -> bool {
             .map_or(style.as_str(), |at| &style[..at])
             .trim_end()
             .trim_end_matches(';');
-        let ours = format!("{FIELD_WIDTH}: {width:.3}px");
+        let mut ours = format!("{FIELD_WIDTH}: {width:.3}px");
+        if let Some(line) = line {
+            ours.push_str(&format!("; {FIELD_LINE}: {line}px"));
+        }
         let new = if kept.is_empty() {
             ours
         } else {
@@ -583,6 +602,30 @@ pub fn size_fields(page: &mut Page) -> bool {
         mutator.set_attribute(id, qual.clone(), &style);
     }
     true
+}
+
+fn written(style: &str, property: &str) -> Option<f32> {
+    let at = style.find(property)? + property.len();
+    let value = style[at..].trim_start().strip_prefix(':')?;
+    value
+        .split(';')
+        .next()?
+        .trim()
+        .strip_suffix("px")?
+        .parse()
+        .ok()
+}
+
+/// Chrome's `line-height: normal` on Linux: the `hhea` ascent, descent and
+/// line gap, each rounded to whole pixels.
+fn normal_line_height(font: &parley::FontData, font_size: f32) -> Option<f32> {
+    let data = font.data.as_ref();
+    let head = sfnt_table(data, font.index, b"head")?;
+    let hhea = sfnt_table(data, font.index, b"hhea")?;
+    let upem = f32::from(be_u16(head, 18)?);
+    let px = |v: i16| (f32::from(v) / upem * font_size).abs().round();
+    (upem > 0.0).then_some(())?;
+    Some(px(be_i16(hhea, 4)?) + px(be_i16(hhea, 6)?) + px(be_i16(hhea, 8)?))
 }
 
 /// Chrome's width for `size` characters of the font: from its OS/2 average

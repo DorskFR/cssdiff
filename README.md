@@ -397,7 +397,7 @@ Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`,
 
 ## Fonts
 
-Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and only checked for contrast, which needs no glyphs: a `<button>` keeps the browser's `system-ui` unless the site sets `font: inherit`. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
+Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and only checked for contrast, which needs no glyphs: a `<button>` keeps the browser's `system-ui` unless the site sets `font: inherit`. A text input gets Chrome's `13.33px Arial`: a site font named `Arial`, `Liberation Sans` or `Arimo` (same metrics) sizes it as in Chrome, else it falls back to `system-ui`. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
 
 ```sh
 cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/

@@ -39,8 +39,24 @@ iframe:focus {
     outline-style: none;
 }
 
+/* Chrome's -webkit-small-control is Arial; Liberation Sans and Arimo share its metrics. */
 input:is(:not([type]), [type="text" i], [type="search" i], [type="email" i], [type="url" i], [type="tel" i], [type="password" i]) {
-    padding-inline: 2px;
-    border-width: 2px;
+    font: 13.333333px Arial, "Liberation Sans", Arimo, system-ui, sans-serif;
+    padding: 1px 2px;
+    border: 2px inset light-dark(#767676, #858585);
     width: var(--cssdiff-field-width, auto);
+    line-height: var(--cssdiff-field-line-height, normal);
+}
+
+[popover] {
+    position: fixed;
+    inset: 0;
+    width: fit-content;
+    height: fit-content;
+    margin: auto;
+    border: solid;
+    padding: 0.25em;
+    overflow: auto;
+    color: light-dark(#000, #fff);
+    background-color: light-dark(#fff, #121212);
 }

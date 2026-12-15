@@ -197,6 +197,50 @@ fn inputs_are_as_wide_as_in_chrome() {
     }
 }
 
+/// Chrome's border boxes at 400x900, its Arial being the fixture's font. Inputs
+/// compare by size: Blitz sits an inline-block's bottom on the baseline.
+#[test]
+fn form_controls_and_popovers_get_chrome_user_agent_boxes() {
+    let site = site("ua-boxes.html");
+    let page = page_at(site.path(), 400);
+    let boxes = |selector: &str| -> Vec<[f32; 4]> {
+        page.doc
+            .query_selector_all(selector)
+            .unwrap()
+            .iter()
+            .map(|&id| {
+                let r = page.doc.get_client_bounding_rect(id).unwrap();
+                [r.x, r.y, r.width, r.height].map(|v| v as f32)
+            })
+            .collect()
+    };
+    let field = |w, h| [f32::NAN, f32::NAN, w, h];
+    for (selector, chrome) in [
+        (
+            "#default input",
+            &[field(179.0, 21.0), field(179.0, 21.0), field(109.0, 21.0)][..],
+        ),
+        (
+            "#inherit input",
+            &[field(208.0, 28.39), field(208.0, 28.39)],
+        ),
+        ("#author input", &[field(193.0, 29.0)]),
+        ("#shown", &[[139.69, 431.8, 120.63, 36.39]]),
+        ("#sized", &[[97.0, 435.8, 206.0, 28.39]]),
+    ] {
+        let ours = boxes(selector);
+        assert_eq!(ours.len(), chrome.len(), "{selector}");
+        for (ours, chrome) in ours.iter().zip(chrome) {
+            assert!(
+                ours.iter()
+                    .zip(chrome)
+                    .all(|(a, b)| b.is_nan() || (a - b).abs() < 0.05),
+                "{selector}: {ours:?} in cssdiff, {chrome:?} in Chrome"
+            );
+        }
+    }
+}
+
 #[test]
 fn text_around_inputs_breaks_as_in_chrome() {
     let site = site("inline-inputs.html");
