@@ -14,6 +14,7 @@ use crate::config::Constraints;
 use crate::geometry::{self, View};
 use crate::lang;
 use crate::lines::{self, Block, Break, Wrap, WrapStyle};
+use crate::padding::{self, Padding};
 use crate::page::{Device, Page, Size, Source, State};
 
 #[derive(
@@ -800,7 +801,7 @@ pub fn check_page(
     let mut layouts = 0;
     let mut labels: HashMap<String, String> = HashMap::new();
     let mut tally = Tally::default();
-    let mut padding: Option<[checks::Padding; 2]> = None;
+    let mut padding: Option<Vec<(String, String)>> = None;
     let mut losses: Vec<BTreeSet<(Rule, String, String)>> = Vec::new();
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
@@ -887,7 +888,11 @@ pub fn check_page(
                 base.extend(checks::sticky_space(&bars, &model, size, options));
             }
             if options.on(Rule::FocusObscured) {
-                let padding = *padding.get_or_insert_with(|| scroll_padding(&page));
+                let padding = padding_at(
+                    &page,
+                    padding.get_or_insert_with(|| scroll_padding(&page)),
+                    size,
+                );
                 base.extend(checks::focus_obscured(&page, &model, &bars, size, padding));
             }
         }
@@ -1071,7 +1076,11 @@ pub fn check_page(
                 }
                 if obscured {
                     let bars = checks::bars(&page, &model, size);
-                    let padding = *padding.get_or_insert_with(|| scroll_padding(&page));
+                    let padding = padding_at(
+                        &page,
+                        padding.get_or_insert_with(|| scroll_padding(&page)),
+                        size,
+                    );
                     focus_hits.extend(checks::focus_obscured(&page, &model, &bars, size, padding));
                 }
             }
@@ -2084,14 +2093,9 @@ pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
-    let rem = page
-        .doc
-        .try_root_element()
-        .and_then(|n| n.primary_styles())
-        .map_or(16.0, |s| s.slow_clone_font_size().computed_size().px());
+fn scroll_padding(page: &Page) -> Vec<(String, String)> {
     let root = page.doc.try_root_element().map(|n| n.id);
-    let mut out = [checks::Padding::None; 2];
+    let mut out = Vec::new();
     for (css, inline) in page.css_sources() {
         let rules: Vec<(String, String)> = match inline {
             Some(node) if Some(node) == root => vec![(String::new(), css)],
@@ -2107,30 +2111,41 @@ fn scroll_padding(page: &Page) -> [checks::Padding; 2] {
                     .doc
                     .query_selector_all(&selector)
                     .is_ok_and(|nodes| root.is_some_and(|r| nodes.contains(&r)));
-            if !matches_root {
-                continue;
-            }
-            for (property, value) in declarations(&body) {
-                let p = |v: &str| checks::Padding::parse(v, rem);
-                match property.as_str() {
-                    "scroll-padding" | "scroll-padding-block" => {
-                        let parts: Vec<&str> = value.split_whitespace().collect();
-                        let top = parts.first().copied().unwrap_or("");
-                        let bottom = match (property.as_str(), parts.len()) {
-                            ("scroll-padding", 3 | 4) => parts[2],
-                            ("scroll-padding-block", 2) => parts[1],
-                            _ => top,
-                        };
-                        out = [p(top), p(bottom)];
-                    }
-                    "scroll-padding-top" | "scroll-padding-block-start" => out[0] = p(&value),
-                    "scroll-padding-bottom" | "scroll-padding-block-end" => out[1] = p(&value),
-                    _ => {}
-                }
+            if matches_root {
+                out.extend(
+                    declarations(&body)
+                        .filter(|(property, _)| property.starts_with("scroll-padding")),
+                );
             }
         }
     }
     out
+}
+
+fn padding_at(page: &Page, declarations: &[(String, String)], size: Size) -> [Padding; 2] {
+    if declarations.is_empty() {
+        return [Padding::None; 2];
+    }
+    let styles = page.doc.try_root_element().and_then(|n| n.primary_styles());
+    let rem = styles
+        .as_ref()
+        .map_or(16.0, |s| s.slow_clone_font_size().computed_size().px());
+    let mut vars = HashMap::new();
+    if let Some(styles) = &styles {
+        let custom = styles.custom_properties();
+        for (name, value) in custom.inherited.iter().chain(custom.non_inherited.iter()) {
+            if let Some(value) = value {
+                vars.insert(name.to_string(), value.to_variable_value().css.clone());
+            }
+        }
+    }
+    let env = padding::Env {
+        rem,
+        width: size.width as f32,
+        height: size.height as f32,
+        vars: &vars,
+    };
+    padding::resolve(declarations, &env)
 }
 
 /// Properties that change where lines break but that the layout engine does
