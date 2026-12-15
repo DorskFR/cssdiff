@@ -1,0 +1,21 @@
+<!doctype html><html lang=en><head><title>Container units</title><style>
+body { margin: 0; font-family: "DejaVu Sans" }
+.art { width: 120px; container-type: inline-size }
+.initials { font-size: 28cqw; color: #949494 }
+.px { font-size: 33.6px; color: #949494 }
+.t { height: 10px }
+.w { width: 120px; container-type: inline-size } .w .t { width: 50cqw }
+.s { width: 200px; height: 100px; container-type: size } .s > .t { width: 10cqh }
+.inner { width: 80px; container-type: inline-size } .inner .t { width: 20cqh; height: 25cqi }
+.self { width: 30cqh; container-type: inline-size; height: 5px }
+.pad { width: 100px; padding: 10px; border: 2px solid; container-type: inline-size } .pad .t { width: 50cqi }
+.m { width: 300px; height: 50px; container-type: size } .m .t { width: 10cqmin; height: calc(2cqmax + 1px) }
+.none .t { width: 10cqw }
+</style></head><body>
+<div class="art"><span class="initials">AB</span></div><p class="px">AB</p>
+<div class="w"><div class="t"></div></div>
+<div class="s"><div class="t"></div><div class="inner"><div class="t"></div></div><div class="self"></div></div>
+<div class="pad"><div class="t"></div></div>
+<div class="m"><div class="t"></div></div>
+<div class="none"><div class="t"></div></div>
+</body></html>

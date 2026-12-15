@@ -255,3 +255,47 @@ fn parallel_runs_with_several_stresses_are_identical() {
         assert!(run == &serial, "run {i} differs from -j 1");
     }
 }
+
+#[test]
+fn container_units_resolve_against_the_query_container() {
+    let page = page_at("units.html", 400);
+    let got = [
+        ".w .t",
+        ".s > .t",
+        ".inner .t",
+        ".self",
+        ".pad .t",
+        ".m .t",
+        ".none .t",
+    ]
+    .map(|s| box_of(&page, s));
+    assert_eq!(
+        got,
+        [
+            (60.0, 10.0),
+            (10.0, 10.0),
+            (20.0, 20.0),
+            (30.0, 5.0),
+            (50.0, 10.0),
+            (5.0, 7.0),
+            (40.0, 10.0),
+        ]
+    );
+    let initials = page.doc.query_selector(".initials").unwrap().unwrap();
+    let size = page
+        .doc
+        .get_node(initials)
+        .unwrap()
+        .primary_styles()
+        .unwrap()
+        .slow_clone_font_size()
+        .computed_size()
+        .px();
+    assert!((size - 33.6).abs() < 0.01, "{size}");
+}
+
+#[test]
+fn text_sized_in_container_units_is_large_text() {
+    let run = layout("units.html", &["--rule", "contrast", "-v", "390x844"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+}
