@@ -101,7 +101,7 @@ enum Command {
     /// off, too small or misaligned, in one version of a site.
     ///
     /// Exits 0 when no error is found, 1 on errors, 2 on failure.
-    Layout(LayoutArgs),
+    Layout(Box<LayoutArgs>),
     /// List the spacing, type, colour, radius and shadow values a site uses,
     /// near-duplicates among them, and values off the design scale.
     ///
@@ -182,7 +182,13 @@ struct A11yArgs {
 #[derive(clap::Args)]
 struct TokensArgs {
     /// HTML file, directory or `http://` server
-    site: String,
+    #[arg(required_unless_present = "census")]
+    site: Option<String>,
+    /// Report on the census files `layout --tokens-out` wrote instead of
+    /// loading pages: each page once, at the viewports of its layout run
+    /// (repeatable or comma separated)
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["site", "routes", "viewports", "device"])]
+    census: Vec<PathBuf>,
     /// Routes to fetch from the server: `/path` values, or files listing one
     /// route per line (repeatable or comma separated)
     #[arg(short, long, value_delimiter = ',')]
@@ -201,6 +207,9 @@ struct TokensArgs {
         default_value = "375x812,768x1024,1440x900"
     )]
     viewports: Vec<Size>,
+    /// The device the page is styled for
+    #[arg(long, value_enum, default_value_t = Device::Desktop)]
+    device: Device,
     /// Only list these categories (repeatable or comma separated)
     #[arg(short, long = "category", value_enum, value_delimiter = ',')]
     categories: Vec<Category>,
@@ -344,6 +353,10 @@ struct LayoutArgs {
     /// (repeatable or comma separated; added to the defaults)
     #[arg(long = "hash-class", value_delimiter = ',')]
     hash_classes: Vec<String>,
+    /// Also write the values the checked pages render at each viewport to
+    /// this file, for `cssdiff tokens --census`
+    #[arg(long)]
+    tokens_out: Option<PathBuf>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -424,7 +437,7 @@ fn server(arg: &str) -> Result<Option<url::Url>> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Some(Command::Layout(args)) => run_layout(args),
+        Some(Command::Layout(args)) => run_layout(*args),
         Some(Command::Tokens(args)) => run_tokens(args),
         Some(Command::A11y(args)) => run_a11y(args),
         None => run(cli),
@@ -652,24 +665,21 @@ fn one_site(
 
 fn run_tokens(args: TokensArgs) -> Result<bool> {
     let start = Instant::now();
-    let (source, pages) = one_site(&args.site, &args.routes, args.timeout, &args.base)?;
     let scale_file = match args.scale.as_deref() {
         None | Some("site") => None,
         Some(path) => Some(tokens::read_scale(Path::new(path))?),
     };
-    let results = parallel(pages.len(), jobs(args.jobs), |i| {
-        tokens::census_page(&source, &pages[i], &args.viewports, None)
-            .map(|(c, w)| (pages[i].display().to_string(), c, w))
-    });
-    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
-    let mut census = tokens::Census::default();
-    for (page, c, warnings) in checked {
-        for w in warnings {
-            eprintln!("warning: {page}: {w}");
+    let (census, checked, errors, viewports) = match &args.site {
+        Some(site) => {
+            let (census, checked, errors) = tokens_census(site, &args)?;
+            let viewports = args.viewports.iter().map(Size::to_string).collect();
+            (census, checked, errors, viewports)
         }
-        census.merge(c);
-    }
-    print_errors(&errors);
+        None => {
+            let (census, checked, viewports) = tokens::read_census(&args.census)?;
+            (census, checked, Vec::new(), viewports)
+        }
+    };
     let scale = match (&args.scale, &scale_file) {
         (_, Some(file)) => Some(tokens::file_scale(&census, file)?),
         (Some(_), None) => Some(tokens::site_scale(&census)),
@@ -679,17 +689,11 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
         .into_iter()
         .filter(|c| args.categories.is_empty() || args.categories.contains(c))
         .collect();
-    let mut report = tokens::report(
-        &census,
-        &args.viewports,
-        pages.len() - errors.len(),
-        &categories,
-        scale.as_ref(),
-    );
+    let mut report = tokens::report(&census, viewports, checked, &categories, scale.as_ref());
     let run = RunRecord {
         command: "tokens".into(),
         rules: categories.iter().map(|c| c.name().to_string()).collect(),
-        viewports: args.viewports.iter().map(Size::to_string).collect(),
+        viewports: report.viewports.clone(),
         ..RunRecord::default()
     };
     if let Some(path) = &args.write_baseline
@@ -730,6 +734,26 @@ fn run_tokens(args: TokensArgs) -> Result<bool> {
     );
     fail_on_errors(&errors)?;
     Ok(args.write_baseline.is_none() && off > 0)
+}
+
+/// The census of the pages of `site`, how many were taken and the pages that failed.
+fn tokens_census(site: &str, args: &TokensArgs) -> Result<(tokens::Census, usize, Vec<PageError>)> {
+    let (source, pages) = one_site(site, &args.routes, args.timeout, &args.base)?;
+    let results = parallel(pages.len(), jobs(args.jobs), |i| {
+        tokens::census_page(&source, &pages[i], &args.viewports, None, args.device)
+            .map(|(c, w)| (pages[i].display().to_string(), c, w))
+    });
+    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
+    let mut census = tokens::Census::default();
+    let count = checked.len();
+    for (page, c, warnings) in checked {
+        for w in warnings {
+            eprintln!("warning: {page}: {w}");
+        }
+        census.merge(tokens::Census::from_page(c));
+    }
+    print_errors(&errors);
+    Ok((census, count, errors))
 }
 
 fn list_rules(a11y: bool) {
@@ -854,6 +878,7 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
         })
         .collect();
     options.stress = args.stress.clone();
+    options.census = args.tokens_out.is_some();
     if let Some(path) = &args.config {
         options.constraints = Constraints::read(path)?;
         options.constraints.check_selectors()?;
@@ -889,7 +914,16 @@ fn run_layout(args: LayoutArgs) -> Result<bool> {
     let results = parallel_heaviest_first(&weights, jobs(args.jobs), |i| {
         layout::check_page(&source, &pages[i], &viewports, fonts.as_ref(), &options)
     });
-    let (checked, errors) = split_errors(results, |i| pages[i].display().to_string());
+    let (mut checked, errors) = split_errors(results, |i| pages[i].display().to_string());
+    if let Some(path) = &args.tokens_out {
+        tokens::CensusFile {
+            version: tokens::CENSUS_VERSION,
+            device: device_name(args.device),
+            viewports: viewports.iter().map(Size::to_string).collect(),
+            pages: checked.iter_mut().filter_map(|p| p.census.take()).collect(),
+        }
+        .write(path)?;
+    }
     let output = Output {
         baseline: args.baseline.as_deref(),
         baseline_write: args.baseline_write,

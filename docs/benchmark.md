@@ -503,6 +503,50 @@ The two profiles ran under different load, so the rows that did not change diffe
 
 At the three default viewports, each theme adds about 0.1 s to `--rule focus-visible` (0.26 s, 0.35 s with `dark`, 0.52 s with `dark,paper:data-theme=light`).
 
+## Tokens census from the layout run
+
+`layout --tokens-out` takes the census at each viewport right after the base layout, from the document the layout run already loaded and styled, so `tokens --census` needs no page load. An element whose styles are the same object as at the previous viewport adds nothing and is not read again.
+
+On the Tsumikit demo pages (1,752 pages, the gate's desktop run: 13 widths, `--config`, `--font-dir`), CPU seconds (user) of one binary, Intel i7-12700 with 10 threads, under another lane's builds (load average 2 to 13):
+
+| | CPU | Wall |
+|---|---|---|
+| `layout` | 376 | 40 s |
+| `layout --tokens-out` | 403 | 42 s |
+| `tokens --scale site`, as the gate runs it beside `layout` (3 default viewports) | 106 | 12 s |
+| `tokens --scale site --census` (22 MB file) | 0.2 | 0.25 s |
+
+`layout` plus a separate `tokens` costs 482 CPU-s; `layout --tokens-out` plus `tokens --census` costs 403. On Kusaritoi (544 pages, `--widths 320..1440:160`), alternating runs: `layout` 198 and 208, `layout --tokens-out` 217 and 221; a separate `tokens` at the same 8 widths costs 118. The census at the layout run's widths reports byte for byte what `tokens --device D -v WIDTHS` reports on the same pages (Tsumikit desktop and phone, Kusaritoi desktop and phone), and the layout report is byte-identical to 0.23.1's with and without the flag.
+
+## Engine
+
+Where the Tsumikit gate's engine time goes, from gdb stack samples and Stylo's traversal statistics:
+
+- A focus toggle restyles the control that loses focus and the one that gains it, about 4 elements per toggle, not the page. Each restyled element costs 35 to 50 µs (the kit's custom properties); a resolve that restyles nothing costs 1 µs. On top of that, every `:has()` reading `:focus` restyled its scope at each toggle, wherever focus moved (on `route.looks`, 119 of 961 elements per toggle, 23 now). A transition on focus needs a second pass (56% of toggles), and an infinite animation is sampled again at every pass, which the page's results depend on, so the passes stay.
+- The 63,660 "whole tree dirty" frames are the full layout each resolve does at a new width, not style.
+- Across widths Blitz already restyles only what a flipped media query or a viewport unit touches: after the first width, a page restyles 12 elements per width on average and 275 of 517 page-widths restyle none. At a breakpoint Stylo restyles the whole page; making that partial needs Stylo.
+- Every page parsed and rewrote the 435 KB kit stylesheet.
+
+What changed:
+
+- Focus restyles a `:has()` scope only when the control gaining or losing focus is inside it or after it among its siblings, where its `:has()` can see it.
+- Focusing each control at a width reuses what it found at the previous width when every element's styles hold the same values, every `@media` and `media=` condition evaluates the same, no attribute changed, the focused styles use no viewport unit and nothing animates. The toggles read styles only, never layout.
+- A linked stylesheet is rewritten and parsed once per process. Each page gets its own sheet object under its own lock and media list, sharing the parsed rules. A page whose CSS can `@import` loads its stylesheets as before. Stylo still indexes the rules once per page: the author cascade data lives in each document's stylist, which Blitz does not expose.
+
+Every report is byte-identical to 0.23.1 on the Tsumikit gate (1,752 desktop pages × 13 widths, 1,752 phone pages, the tokens census) and the Kusaritoi gate (544 pages, `320..1440:160`, 546 phone pages). CPU seconds (user), 10 threads, i7-12700:
+
+| | 0.23.1 | 0.24.0 | 0.23.1, paired | 0.24.0, paired |
+|---|---|---|---|---|
+| Tsumikit desktop | 394 | 329 | 415 | 375 |
+| Tsumikit phone | 108 | 78 | 121 | 84 |
+| Kusaritoi desktop | 219 | 192 | 223 | 191 |
+| Kusaritoi phone | 62 | 47 | 63 | 50 |
+| Tsumikit `tokens --scale site` | 108 | 58 | 112 | 61 |
+
+The first two columns ran at load 0.1 to 7.6, the paired ones back to back under another job's builds (load 2 to 19).
+
+The Tsumikit gate, cold (`tmp/design-gate` removed, 438 entries rendered), three runs of each, alternating: 639 to 647 CPU-s with 0.23.1, 510 to 511 with 0.24.0. Wall time is the desktop layout's: 74.4, 77.9 and 79.3 s with 0.23.1; 83.9, 65.2 and 71.9 s with 0.24.0, the gate's three cssdiff runs sharing 10 cores (load 14 to 19).
+
 ## Release binaries
 
 `bench/build-artifact.sh TARGET NAME` builds every release binary, in CI and in the release, through one reusable workflow (`.github/workflows/artifacts.yml`). The glibc binaries are built in `manylinux_2_28` (AlmaLinux 8) so they run on glibc 2.28 and newer; the script checks it with `objdump -T` and fails over `GLIBC_MAX`, and checks that the musl binaries are static.

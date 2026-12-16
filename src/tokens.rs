@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -8,6 +8,7 @@ use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use serde::{Deserialize, Serialize};
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::servo_arc::Arc as ServoArc;
 
 use crate::baseline::RunRecord;
 use crate::page::{Page, Size, Source};
@@ -205,7 +206,7 @@ const CURRENT: &str = "currentcolor";
 /// Colour the probe gives a `currentColor` value, so it can be told apart.
 const CURRENT_PROBE: &str = "rgb(201, 3, 107)";
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Census {
     values: BTreeMap<(Category, String), Usage>,
     /// `:root` custom properties, after `var()` substitution.
@@ -230,19 +231,54 @@ impl Census {
             self.root_font_size = other.root_font_size;
         }
     }
+
+    pub fn from_page(p: PageCensus) -> Census {
+        let element = |i: usize| (p.page.clone(), i.to_string());
+        Census {
+            values: p
+                .values
+                .into_iter()
+                .map(|v| {
+                    let usage = Usage {
+                        elements: (0..v.elements).map(element).collect(),
+                        example: v.example.map(|label| (p.page.clone(), label)),
+                        current: v
+                            .current
+                            .into_iter()
+                            .map(|(form, ids)| (form, ids.into_iter().map(element).collect()))
+                            .collect(),
+                    };
+                    ((v.category, v.value), usage)
+                })
+                .collect(),
+            root_tokens: p.root_tokens.into_iter().collect(),
+            root_font_size: p.root_font_size,
+        }
+    }
 }
 
-pub fn census_page(
-    source: &Source,
-    relative: &Path,
-    viewports: &[Size],
-    fonts: Option<&parley::FontContext>,
-) -> Result<(Census, Vec<String>)> {
-    let mut page = Page::load(source, relative, fonts)?;
-    let name = relative.display().to_string();
-    let mut census = Census::default();
-    for &size in viewports {
-        page.resolve_at(size);
+#[derive(Debug, Default)]
+struct PageUsage {
+    elements: BTreeSet<u32>,
+    label: Option<String>,
+    current: BTreeMap<String, BTreeSet<u32>>,
+}
+
+/// The values one page renders, taken at each viewport it is laid out at.
+#[derive(Debug, Default)]
+pub struct PageTokens {
+    ids: HashMap<String, u32>,
+    /// The styles each element was last recorded with: the same styles add nothing.
+    recorded: HashMap<u32, ServoArc<ComputedValues>>,
+    root: Option<ServoArc<ComputedValues>>,
+    values: BTreeMap<(Category, String), PageUsage>,
+    root_tokens: BTreeSet<String>,
+    root_font_size: Option<String>,
+}
+
+impl PageTokens {
+    /// Adds the values `page` renders at its current viewport.
+    pub fn record(&mut self, page: &Page) {
         for entry in page.entries() {
             let Some(node) = page.doc.get_node(entry.node) else {
                 continue;
@@ -255,43 +291,184 @@ pub fn census_page(
             {
                 continue;
             }
+            let next = self.ids.len() as u32;
+            let id = *self.ids.entry(entry.key).or_insert(next);
+            if self
+                .recorded
+                .get(&id)
+                .is_some_and(|s| ServoArc::ptr_eq(s, &styles))
+            {
+                continue;
+            }
+            self.recorded.insert(id, ServoArc::clone(&styles));
             let color = value(&styles, LonghandId::Color);
             for (category, v) in samples(node, &styles) {
-                let element = (name.clone(), entry.key.clone());
                 let form = (category != Category::Color && v.contains(&color))
                     .then(|| v.replace(&color, CURRENT));
-                let usage = census.values.entry((category, v)).or_default();
+                let usage = self.values.entry((category, v)).or_default();
                 if let Some(form) = form {
-                    usage
-                        .current
-                        .entry(form)
-                        .or_default()
-                        .insert(element.clone());
+                    usage.current.entry(form).or_default().insert(id);
                 }
-                usage.elements.insert(element);
-                usage
-                    .example
-                    .get_or_insert_with(|| (name.clone(), entry.label.clone()));
+                usage.elements.insert(id);
+                usage.label.get_or_insert_with(|| entry.label.clone());
             }
         }
         if let Some(root) = page.doc.try_root_element()
             && let Some(styles) = root.primary_styles()
+            && !self
+                .root
+                .as_ref()
+                .is_some_and(|s| ServoArc::ptr_eq(s, &styles))
         {
-            census
-                .root_font_size
+            self.root = Some(ServoArc::clone(&styles));
+            self.root_font_size
                 .get_or_insert_with(|| value(&styles, LonghandId::FontSize));
             for (_, v) in styles.custom_properties().inherited.iter() {
                 if let Some(v) = v {
-                    census.root_tokens.insert(v.to_variable_value().css.clone());
+                    self.root_tokens.insert(v.to_variable_value().css.clone());
                 }
             }
         }
+    }
+
+    pub fn finish(self, name: &str) -> PageCensus {
+        PageCensus {
+            page: name.to_string(),
+            root_font_size: self.root_font_size,
+            root_tokens: self.root_tokens.into_iter().collect(),
+            values: self
+                .values
+                .into_iter()
+                .map(|((category, value), u)| {
+                    let index: HashMap<u32, usize> = u
+                        .elements
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &e)| (e, i))
+                        .collect();
+                    ValueCensus {
+                        category,
+                        value,
+                        elements: u.elements.len(),
+                        example: u.label,
+                        current: u
+                            .current
+                            .into_iter()
+                            .map(|(form, elements)| {
+                                (form, elements.iter().map(|e| index[e]).collect())
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The values one page renders. Elements are counted, not named: a report
+/// only needs how many there are and which ones a `currentColor` form covers.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PageCensus {
+    pub page: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_font_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    root_tokens: Vec<String>,
+    values: Vec<ValueCensus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ValueCensus {
+    category: Category,
+    value: String,
+    elements: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    example: Option<String>,
+    /// Indices among the value's elements, per `currentcolor` form.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    current: BTreeMap<String, Vec<usize>>,
+}
+
+pub const CENSUS_VERSION: u32 = 1;
+
+/// What `layout --tokens-out` writes and `tokens --census` reads.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CensusFile {
+    pub version: u32,
+    pub device: String,
+    pub viewports: Vec<String>,
+    pub pages: Vec<PageCensus>,
+}
+
+impl CensusFile {
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("writing census {}", path.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut out, self)?;
+        std::io::Write::flush(&mut out)
+            .with_context(|| format!("writing census {}", path.display()))
+    }
+
+    pub fn read(path: &Path) -> Result<CensusFile> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("reading census {}", path.display()))?;
+        let census: CensusFile = serde_json::from_reader(std::io::BufReader::new(file))
+            .with_context(|| format!("parsing census {}", path.display()))?;
+        if census.version != CENSUS_VERSION {
+            bail!(
+                "census {} is version {}, this cssdiff reads version {CENSUS_VERSION}: write it again",
+                path.display(),
+                census.version
+            );
+        }
+        Ok(census)
+    }
+}
+
+/// The census of the pages of `files`, in order, and the viewports they were taken at.
+pub fn read_census(files: &[std::path::PathBuf]) -> Result<(Census, usize, Vec<String>)> {
+    let mut census = Census::default();
+    let mut viewports: Vec<String> = Vec::new();
+    let mut pages: BTreeSet<String> = BTreeSet::new();
+    for path in files {
+        let file = CensusFile::read(path)?;
+        for v in file.viewports {
+            if !viewports.contains(&v) {
+                viewports.push(v);
+            }
+        }
+        for page in file.pages {
+            if !pages.insert(page.page.clone()) {
+                bail!(
+                    "page {} is in more than one census; give each page once",
+                    page.page
+                );
+            }
+            census.merge(Census::from_page(page));
+        }
+    }
+    Ok((census, pages.len(), viewports))
+}
+
+pub fn census_page(
+    source: &Source,
+    relative: &Path,
+    viewports: &[Size],
+    fonts: Option<&parley::FontContext>,
+    device: crate::page::Device,
+) -> Result<(PageCensus, Vec<String>)> {
+    let mut page = Page::load_as(source, relative, fonts, device)?;
+    let mut tokens = PageTokens::default();
+    for &size in viewports {
+        page.resolve_at(size);
+        tokens.record(&page);
     }
     let mut warnings = page.warnings;
     if let Some(status) = page.status.filter(|s| !(200..300).contains(s)) {
         warnings.push(format!("HTTP status {status}"));
     }
-    Ok((census, warnings))
+    Ok((tokens.finish(&relative.display().to_string()), warnings))
 }
 
 /// `[r, g, b, alpha]` of an `rgb()` or `rgba()` computed value.
@@ -642,7 +819,7 @@ fn on_scale(category: Category, v: &str, allowed: &BTreeSet<String>) -> bool {
 
 pub fn report(
     census: &Census,
-    viewports: &[Size],
+    viewports: Vec<String>,
     pages: usize,
     categories: &[Category],
     scale: Option<&Scale>,
@@ -731,7 +908,7 @@ pub fn report(
     }
     findings.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.category.cmp(&b.category)));
     TokensReport {
-        viewports: viewports.iter().map(Size::to_string).collect(),
+        viewports,
         pages,
         categories: out,
         findings,

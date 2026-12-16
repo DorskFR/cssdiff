@@ -3,7 +3,62 @@ use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use style::servo_arc::Arc as ServoArc;
+use style::stylesheets::StylesheetContents;
+
 use crate::{container, emulate, lang};
+
+/// Rewritten and parsed stylesheets, by URL and device, with the bytes they
+/// came from.
+type Parsed = (Vec<u8>, Arc<str>, ServoArc<StylesheetContents>);
+type Sheets = HashMap<(String, bool), Vec<Parsed>>;
+static SHARED: LazyLock<Mutex<Sheets>> = LazyLock::new(Default::default);
+
+/// The stylesheet at `url` rewritten and parsed once per process, readable
+/// by every document. `None` for what Blitz parses differently from text:
+/// a byte order mark, `@charset` or `@import`.
+fn shared_sheet(
+    url: &blitz_traits::net::Url,
+    bytes: &[u8],
+    touch: bool,
+) -> Option<(Arc<str>, ServoArc<StylesheetContents>)> {
+    use style::stylesheets::{AllowImportRules, Origin, UrlExtraData};
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.starts_with('\u{feff}') || text.contains("@charset") || text.contains("@import") {
+        return None;
+    }
+    let key = (url.to_string(), touch);
+    if let Some((_, css, contents)) = SHARED
+        .lock()
+        .unwrap()
+        .get(&key)
+        .and_then(|all| all.iter().find(|(raw, _, _)| raw == bytes))
+    {
+        return Some((css.clone(), contents.clone()));
+    }
+    let css: Arc<str> = rewrite_css(text, touch).into();
+    let contents = StylesheetContents::from_str(
+        &css,
+        UrlExtraData::from(url.clone()),
+        Origin::Author,
+        &style::shared_lock::SharedRwLock::read_only(),
+        None,
+        None,
+        style::context::QuirksMode::NoQuirks,
+        AllowImportRules::No,
+        None,
+    );
+    let mut shared = SHARED.lock().unwrap();
+    let all = shared.entry(key).or_default();
+    if let Some((_, css, contents)) = all.iter().find(|(raw, _, _)| raw == bytes) {
+        return Some((css.clone(), contents.clone()));
+    }
+    all.push((bytes.to_vec(), css.clone(), contents.clone()));
+    Some((css, contents))
+}
 
 /// What a page's providers fetched.
 #[derive(Default)]
@@ -13,6 +68,13 @@ pub struct Fetched {
     /// Bodies of the stylesheets that loaded.
     pub stylesheets: Vec<String>,
     pub touch: bool,
+    /// Stylesheets loaded empty, to be attached from the process-wide cache,
+    /// by URL.
+    pub(crate) shared: HashMap<String, ServoArc<StylesheetContents>>,
+    /// The page's stylesheet links: only these are served from the cache.
+    pub(crate) links: std::collections::HashSet<String>,
+    /// Whether a stylesheet holds `@import`, which can fetch a linked URL.
+    imports: bool,
 }
 
 pub type SharedFetched = Arc<Mutex<Fetched>>;
@@ -47,6 +109,21 @@ impl Fetched {
     fn record(&mut self, url: &blitz_traits::net::Url, body: Result<Vec<u8>, String>) -> Vec<u8> {
         match body {
             Ok(bytes) => {
+                if !self.imports
+                    && self.links.contains(url.as_str())
+                    && let Some((css, contents)) = shared_sheet(url, &bytes, self.touch)
+                {
+                    self.stylesheets.push(css.to_string());
+                    self.shared.insert(url.to_string(), contents);
+                    return Vec::new();
+                }
+                if !looks_like_font(url)
+                    && bytes
+                        .windows(b"@import".len())
+                        .any(|w| w.eq_ignore_ascii_case(b"@import"))
+                {
+                    self.imports = true;
+                }
                 let bytes = match std::str::from_utf8(&bytes) {
                     Ok(text) if !looks_like_font(url) => match rewrite_css(text, self.touch) {
                         std::borrow::Cow::Owned(css) => css.into_bytes(),
