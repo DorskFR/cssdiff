@@ -426,6 +426,8 @@ pub struct Options {
     pub states: Vec<State>,
     pub stress: Vec<Stress>,
     pub constraints: Constraints,
+    /// Also take the tokens census of the page at each viewport.
+    pub census: bool,
 }
 
 impl Options {
@@ -443,6 +445,7 @@ impl Options {
             states: Vec::new(),
             stress: Vec::new(),
             constraints: Constraints::default(),
+            census: false,
         }
     }
 
@@ -724,6 +727,8 @@ pub struct PageLayout {
     pub coverage: Vec<Coverage>,
     #[serde(skip)]
     pub layouts: usize,
+    #[serde(skip)]
+    pub census: Option<crate::tokens::PageCensus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -803,9 +808,13 @@ pub fn check_page(
     let mut tally = Tally::default();
     let mut padding: Option<Vec<(String, String)>> = None;
     let mut losses: Vec<BTreeSet<(Rule, String, String)>> = Vec::new();
+    let mut census = options.census.then(crate::tokens::PageTokens::default);
     for (index, &size) in viewports.iter().enumerate() {
         page.resolve_at(size);
         layouts += 1;
+        if let Some(census) = census.as_mut() {
+            census.record(&page);
+        }
         if options.on(Rule::ContainerQuery) {
             hits.extend(container_hits(&page).into_iter().map(|h| (index, None, h)));
         }
@@ -1192,6 +1201,7 @@ pub fn check_page(
     );
     out.partial = partial.into_values().collect();
     out.coverage = tally.finish(&exempt);
+    out.census = census.map(|c| c.finish(&out.page));
     Ok(out)
 }
 
@@ -1369,6 +1379,7 @@ pub(crate) fn finish(
         warnings,
         coverage: Vec::new(),
         layouts,
+        census: None,
     }
 }
 

@@ -275,3 +275,87 @@ fn a_current_color_token_matches_at_the_element_using_it() {
         ]
     );
 }
+
+fn cssdiff(args: &[&str]) -> (i32, Vec<u8>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        out.stdout,
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn two_pages() -> tempfile::TempDir {
+    let dir = site(
+        ":root{--glow:0 0 6px currentColor;--gap:8px;--ink:rgb(255, 0, 0)}
+         p{margin:0;padding:var(--gap);color:var(--ink);border:1px solid red;box-shadow:var(--glow)}
+         .x{padding:9px} @media (min-width:700px){p{color:blue;padding:12px}}
+         @media (pointer:coarse){p{padding:20px}}",
+        "<p>a</p><p class=x>b</p><div style='padding:3px'>c</div>",
+    );
+    std::fs::write(
+        dir.path().join("b.html"),
+        "<!doctype html><html><body style='margin:0'><p style='color:#333;padding:7px'>b</p></body></html>",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_layout_run_writes_the_census_tokens_would_take() {
+    let dir = two_pages();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("census.json");
+    let (site, file) = (dir.path().to_str().unwrap(), file.to_str().unwrap());
+    for device in ["desktop", "mobile"] {
+        let viewports = "600x800,900x800";
+        let direct = cssdiff(&[
+            "tokens", "--json", "--scale", "site", "--device", device, "-v", viewports, site,
+        ]);
+        assert_eq!(direct.0, 1, "{}", direct.2);
+        let layout = |extra: &[&str]| {
+            let mut args = vec!["layout", "--json", "--device", device, "-v", viewports];
+            args.extend_from_slice(extra);
+            args.push(site);
+            cssdiff(&args)
+        };
+        let plain = layout(&[]);
+        let with = layout(&["--tokens-out", file]);
+        assert_eq!(with.0, plain.0, "{}", with.2);
+        assert_eq!(with.1, plain.1, "--tokens-out changes the layout report");
+        let from = cssdiff(&["tokens", "--json", "--scale", "site", "--census", file]);
+        assert_eq!(from.0, 1, "{}", from.2);
+        assert_eq!(
+            String::from_utf8(from.1).unwrap(),
+            String::from_utf8(direct.1).unwrap(),
+            "{device}"
+        );
+        let text = cssdiff(&["tokens", "--top", "0", "--census", file]);
+        let direct_text = cssdiff(&[
+            "tokens", "--top", "0", "--device", device, "-v", viewports, site,
+        ]);
+        assert_eq!(text.1, direct_text.1);
+    }
+}
+
+#[test]
+fn a_census_counts_each_page_once() {
+    let dir = two_pages();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("census.json");
+    let (site, file) = (dir.path().to_str().unwrap(), file.to_str().unwrap());
+    let layout = cssdiff(&["layout", "-v", "600x800", "--tokens-out", file, site]);
+    assert_ne!(layout.0, 2, "{}", layout.2);
+    let twice = cssdiff(&["tokens", "--census", &format!("{file},{file}")]);
+    assert_eq!(twice.0, 2);
+    assert!(
+        twice.2.contains("page b.html is in more than one census"),
+        "{}",
+        twice.2
+    );
+    let with_site = cssdiff(&["tokens", "--census", file, site]);
+    assert_eq!(with_site.0, 2, "--census takes no site: {}", with_site.2);
+}

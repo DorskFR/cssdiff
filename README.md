@@ -395,6 +395,16 @@ The scale is a JSON file of CSS values per category. Values are resolved by the 
 
 Categories: `spacing`, `font-size`, `line-height`, `font-weight`, `font-family`, `color`, `background`, `border-color`, `border-width`, `radius`, `shadow`. Only categories in the file are checked. `--scale site` uses the custom properties the site defines on `:root` instead, checked for spacing, font sizes, colours, radii and shadows. A variable written with `currentColor` (`--glow: 0 0 6px currentColor`) takes the colour of the element using it: a shadow matches it when it is the same shadow in that element's `color`. Colours compare by value: a colour that computes to another colour space (`color(srgb-linear 1 1 1)` from relative colour syntax) is on the scale when it rounds to the same 8-bit sRGB as a scale colour. Fluid values (`vw`, `clamp()`) compute to a different length at each viewport and are off any fixed scale. `--baseline` and `--write-baseline` work as for `layout`.
 
+A gate that already runs `layout` can take the census in the same pass instead of loading every page again. `layout --tokens-out FILE` writes the values its pages render at each of its viewports; `tokens --census FILE` reports on them without loading a page:
+
+```sh
+cssdiff layout --json --device mobile --tokens-out phone.census dist/phone
+cssdiff layout --json --widths 320..1440:160 --tokens-out desktop.census dist/desktop
+cssdiff tokens --json --scale site --census phone.census,desktop.census
+```
+
+The report is byte for byte what `tokens --device D -v VIEWPORTS` prints on the same pages, D and VIEWPORTS being the layout run's; `tokens` loads no `--font-dir`, so fallback fonts that resize a query container can change what a container query applies. `--scale`, `--category`, `--top` and the baselines work as usual. Several files merge in the order given, their viewports listed once; a page in two files is refused (exit 2), so give pages that two runs share to one of them only.
+
 ## Fonts
 
 Line breaks depend on the fonts. cssdiff loads the fonts a page declares with `@font-face` (TTF, OTF, WOFF, WOFF2) and never reads the system's fonts, so results are the same on every machine. Text whose font is missing is reported in a warning and only checked for contrast, which needs no glyphs: a `<button>` keeps the browser's `system-ui` unless the site sets `font: inherit`. A text input gets Chrome's `13.33px Arial`: a site font named `Arial`, `Liberation Sans` or `Arimo` (same metrics) sizes it as in Chrome, else it falls back to `system-ui`. `--font-dir DIR` supplies fallback fonts, for a site relying on system fonts or for scripts its fonts do not cover:
@@ -428,6 +438,9 @@ cssdiff layout --font-dir /usr/share/fonts/opentype/noto dist/
 | `tokens -c, --category` | all | Categories listed |
 | `tokens --scale` | none | JSON scale file, or `site` |
 | `tokens --top` | `12` | Values listed per category (`0`: all) |
+| `tokens --device` | `desktop` | `mobile` styles pages for a touch phone, as `layout --device` |
+| `layout --tokens-out` | none | Also write the tokens census of the checked pages to this file |
+| `tokens --census` | none | Report on census files instead of loading pages |
 
 The full list is in `cssdiff --help`.
 
