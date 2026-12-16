@@ -197,3 +197,30 @@ fn a_bar_fixed_in_one_theme_can_hide_focus_in_that_theme() {
         )]
     );
 }
+
+fn widths(page: &str) -> Vec<Value> {
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(["layout", "--json", "--rule", "focus-visible", "--font-dir"])
+        .arg(fixtures().join("fonts"))
+        .args(["-v", "600x600,650x600,800x600,900x600"])
+        .arg(fixtures().join("focus").join(page))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["widths"].clone())
+        .collect()
+}
+
+#[test]
+fn a_focus_ring_behind_a_media_query_is_judged_at_each_width() {
+    assert_eq!(widths("media.html"), [serde_json::json!([[600, 650]])]);
+}
+
+#[test]
+fn a_focus_ring_sized_by_the_viewport_is_judged_at_each_width() {
+    assert_eq!(widths("viewport.html"), [serde_json::json!([[600, 600]])]);
+}

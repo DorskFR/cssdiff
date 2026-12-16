@@ -515,6 +515,7 @@ fn blank_text(page: &Page, node: &blitz_dom::Node) -> Option<bool> {
     out
 }
 
+#[derive(Clone)]
 struct Measure {
     ratio: f32,
     needed: f32,
@@ -1189,6 +1190,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_toggles_are_replayed_while_nothing_they_read_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><style>a:focus { outline: 2px solid red }
+             @media (min-width: 700px) { a:focus { outline-color: blue } }</style>
+             <p><a href=#a>a</a></p>",
+        )
+        .unwrap();
+        let source = crate::page::Source::Dir {
+            root: dir.path().into(),
+            base: String::new(),
+        };
+        let mut page = Page::load(&source, std::path::Path::new("index.html"), None).unwrap();
+        let a = page.doc.query_selector("a").unwrap().unwrap();
+        let targets = [Focusable {
+            node: a,
+            key: "a".into(),
+            label: "a".into(),
+        }];
+        let mut toggled_at = |width| {
+            page.resolve_at(Size { width, height: 600 });
+            page.focus_only(None);
+            let styles = page.styles_of(a).unwrap();
+            focus_each(&mut page, &targets, &[], true, None);
+            !page.unchanged(a, &styles)
+        };
+        assert!(toggled_at(600));
+        assert!(!toggled_at(650));
+        assert!(toggled_at(800));
+    }
+
+    #[test]
     fn wcag_ratios() {
         let black = [0.0; 3];
         let white = [1.0; 3];
@@ -1665,10 +1699,29 @@ fn within_any(page: &Page, node: NodeId, ids: &HashSet<NodeId>) -> bool {
     false
 }
 
+/// One call's toggles, replayed while nothing they read has changed.
+pub(crate) struct FocusMemo {
+    before: Vec<(NodeId, Styles)>,
+    toggles: Vec<Toggle>,
+    clock: f64,
+}
+
+struct Toggle {
+    node: NodeId,
+    key: String,
+    label: String,
+    shown: Vec<Hit>,
+    changed: HashSet<NodeId>,
+    measured: HashMap<NodeId, Option<Measure>>,
+}
+
 /// Focuses each control alone, as Tab does: `:focus` on it, `:focus-within` on
 /// its ancestors. Restyles without layout, so a focus style that moves things
 /// is judged with the unfocused boxes. `contrast` rechecks the text whose
 /// colours or backgrounds changed (`Some(dark)`).
+///
+/// What a toggle finds reads styles only, so another viewport with the same
+/// styles, media results and attributes reuses the toggles of the last one.
 pub(crate) fn focus_each(
     page: &mut Page,
     targets: &[Focusable],
@@ -1678,12 +1731,30 @@ pub(crate) fn focus_each(
 ) -> Focused {
     page.focus_only(None);
     let before = page.styles();
-    let fills: Vec<Pixel> = targets.iter().map(|t| fill(page, t.node)).collect();
     let reachable: std::collections::HashMap<NodeId, &Text> =
         text.iter().map(|e| (e.node, e)).collect();
+    let key = memo_key(page, visible, contrast);
+    if let Some(key) = key
+        && let Some(out) = replay(
+            page,
+            key,
+            &before,
+            targets,
+            contrast.map(|_| text),
+            &reachable,
+        )
+    {
+        return out;
+    }
+    let start = page.clock();
+    let fills: Vec<Pixel> = targets.iter().map(|t| fill(page, t.node)).collect();
     let mut out = Focused::default();
+    let mut outcomes: Option<Vec<Toggle>> = key.map(|_| Vec::with_capacity(targets.len()));
     for (t, &unfocused) in targets.iter().zip(&fills) {
         page.focus_only(Some(t.node));
+        if page.doc.is_animating() {
+            outcomes = None;
+        }
         let mut changed: Vec<(NodeId, Vec<&'static str>)> = Vec::new();
         for (id, old) in &before {
             if page.unchanged(*id, old) {
@@ -1692,6 +1763,13 @@ pub(crate) fn focus_each(
             let Some(new) = page.styles_of(*id) else {
                 continue;
             };
+            if new.iter().flatten().any(|s| {
+                s.flags.intersects(
+                    style::computed_value_flags::ComputedValueFlags::USES_VIEWPORT_UNITS,
+                )
+            }) {
+                outcomes = None;
+            }
             let names = repainted(old, &new);
             if !names.is_empty() {
                 changed.push((*id, names));
@@ -1702,26 +1780,107 @@ pub(crate) fn focus_each(
         } else {
             Vec::new()
         };
-        let measured: Vec<(NodeId, Measure)> = match contrast {
+        let ids: HashSet<NodeId> = changed.iter().map(|c| c.0).collect();
+        let measured: Vec<(NodeId, Option<Measure>)> = match contrast {
             Some(dark) if !changed.is_empty() => {
-                let ids: HashSet<NodeId> = changed.iter().map(|c| c.0).collect();
                 let canvas = canvas(page, dark);
                 text.iter()
                     .filter(|e| within_any(page, e.node, &ids))
-                    .filter_map(|e| Some((e.node, measure(page, e.node, canvas)?)))
+                    .map(|e| (e.node, measure(page, e.node, canvas)))
                     .collect()
             }
             _ => Vec::new(),
         };
-        out.visible.extend(shown);
+        out.visible.extend(shown.iter().cloned());
         out.contrast.extend(
             measured
                 .iter()
-                .filter_map(|(node, m)| contrast_hit(reachable.get(node)?, m)),
+                .filter_map(|(node, m)| contrast_hit(reachable.get(node)?, m.as_ref()?)),
         );
+        if let Some(outcomes) = outcomes.as_mut() {
+            outcomes.push(Toggle {
+                node: t.node,
+                key: t.key.clone(),
+                label: t.label.clone(),
+                shown,
+                changed: ids,
+                measured: measured.into_iter().collect(),
+            });
+        }
     }
     page.focus_only(None);
+    if let (Some(key), Some(outcomes)) = (key, outcomes)
+        && !page.doc.is_animating()
+    {
+        let clock = page.clock() - start;
+        page.focus_memo.insert(
+            key,
+            FocusMemo {
+                before,
+                toggles: outcomes,
+                clock,
+            },
+        );
+    }
     out
+}
+
+/// What the toggles read besides the styles: the options, the colour scheme,
+/// every media condition and every attribute. `None` while anything animates,
+/// as toggles then sample the animations.
+fn memo_key(page: &mut Page, visible: bool, contrast: Option<bool>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if page.doc.is_animating() {
+        return None;
+    }
+    let media = page.media_results()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    (visible, contrast, page.dark(), media).hash(&mut hasher);
+    page.attributes_fingerprint().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn replay(
+    page: &mut Page,
+    key: u64,
+    before: &[(NodeId, Styles)],
+    targets: &[Focusable],
+    text: Option<&[Text]>,
+    reachable: &HashMap<NodeId, &Text>,
+) -> Option<Focused> {
+    let memo = page.focus_memo.get(&key)?;
+    let same_targets = memo.toggles.len() == targets.len()
+        && memo
+            .toggles
+            .iter()
+            .zip(targets)
+            .all(|(o, t)| o.node == t.node && o.key == t.key && o.label == t.label);
+    let same_styles = memo.before.len() == before.len()
+        && memo
+            .before
+            .iter()
+            .zip(before)
+            .all(|((a, x), (b, y))| a == b && crate::page::same_styles(x, y));
+    if !same_targets || !same_styles {
+        return None;
+    }
+    let mut out = Focused::default();
+    for o in &memo.toggles {
+        out.visible.extend(o.shown.iter().cloned());
+        let text = text.unwrap_or_default();
+        for e in text.iter().filter(|e| within_any(page, e.node, &o.changed)) {
+            let m = o.measured.get(&e.node)?;
+            if let Some(hit) = m
+                .as_ref()
+                .and_then(|m| contrast_hit(reachable.get(&e.node)?, m))
+            {
+                out.contrast.push(hit);
+            }
+        }
+    }
+    let clock = memo.clock;
+    page.advance_clock(clock);
+    Some(out)
 }
 
 /// An error when nothing painted changes (WCAG F78); a pass for an outline
