@@ -2000,6 +2000,42 @@ fn bars_translated_off_screen_are_not_sticky_bars() {
 }
 
 #[test]
+fn fixed_app_shells_that_scroll_inside_are_not_sticky_bars() {
+    let css = "#app{position:fixed;inset:0;display:flex;flex-direction:column}
+         main{flex:1;overflow-y:auto} .tall{height:3000px}";
+    let shell = "<div id=app><main><div class=tall>Body</div></main></div>";
+    let self_scroll = "<div id=app style='overflow-y:auto'><div class=tall>Body</div></div>";
+    let clipped =
+        "<div id=app><main style='overflow-y:hidden'><div class=tall>Body</div></main></div>";
+    let short = "<p>Body</p><div id=app style='bottom:auto;height:400px'><main><div class=tall>Body</div></main></div>";
+    assert_eq!(
+        check_rule(
+            "sticky-space",
+            &[
+                ("shell.html", css, shell),
+                ("self.html", css, self_scroll),
+                ("clipped.html", css, clipped),
+                ("short.html", css, short),
+            ],
+        ),
+        vec![
+            found(
+                "clipped.html",
+                "warning",
+                "html > body > div#app",
+                "fixed and sticky bars cover over 25% of the viewport height"
+            ),
+            found(
+                "short.html",
+                "warning",
+                "html > body > div#app",
+                "fixed and sticky bars cover over 25% of the viewport height"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn popups_and_modals_are_not_sticky_bars() {
     let css = ".pop{position:fixed;top:100px;left:0;right:0;height:400px;background:#fff}";
     let bar = |attrs: &str| format!("<p>Body</p><div class=pop {attrs}>Panel</div>");
