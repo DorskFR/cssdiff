@@ -129,7 +129,8 @@ struct Layer {
     /// `mix-blend-mode`, `filter` or `backdrop-filter`: the colours drawn are not the ones declared.
     blend: bool,
     opacity: f32,
-    /// Positioned out of the flow: whatever it is drawn over is unknown.
+    /// Positioned out of the flow: what it is drawn over is unknown unless
+    /// [`alone`] proves it is only its ancestors.
     layered: bool,
 }
 
@@ -385,7 +386,7 @@ fn element_of(page: &Page, model: &Model, mut id: NodeId) -> Option<usize> {
 
 /// One finding per element whose text fails 1.4.3, keyed `(path, subject)`.
 pub(crate) fn contrast(page: &Page, model: &Model, blocks: &[&Block], dark: bool) -> Vec<Hit> {
-    contrast_of(page, &text_elements(page, model, blocks), dark)
+    contrast_checked(page, model, blocks, dark).0
 }
 
 /// A visible, enabled element that draws some of the text of `blocks`.
@@ -393,6 +394,12 @@ pub(crate) struct Text {
     node: NodeId,
     key: String,
     label: String,
+    element: usize,
+    /// Where its glyphs are drawn; without a font, its box or its nearest
+    /// ancestor's when it has none (an inline span).
+    ink: Vec<Rect>,
+    /// The blocks whose inline flow lays out its text.
+    blocks: Vec<NodeId>,
 }
 
 pub(crate) fn text_elements(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<Text> {
@@ -443,13 +450,17 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
         let shown = model.view(block).is_some();
         let fontless = block.has_no_font();
         let holder = element_of(page, model, block.node).map(|i| &model.elements[i]);
+        let mut inks: HashMap<NodeId, Vec<Rect>> = HashMap::new();
         let brushes: Vec<NodeId> = if fontless {
             unshaped_text(page, block.node)
         } else {
             let mut brushes = Vec::new();
-            for &(brush, _) in block.lines.iter().flat_map(|l| &l.pieces) {
+            for &(brush, ink) in block.lines.iter().flat_map(|l| &l.pieces) {
                 if !brushes.contains(&brush) {
                     brushes.push(brush);
+                }
+                if ink.width > 0.0 && ink.height > 0.0 {
+                    inks.entry(brush).or_default().push(ink);
                 }
             }
             brushes
@@ -477,8 +488,18 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
                 e.reachable
             };
             let skipped = !shown || !reachable || disabled(page, e.node);
+            let ink = match inks.remove(&brush) {
+                Some(ink) if !fontless => ink,
+                _ => vec![boxed(model, i)],
+            };
             match at.get(&i) {
-                Some(&j) => out[j].1 &= skipped,
+                Some(&j) => {
+                    out[j].1 &= skipped;
+                    out[j].0.ink.extend(ink);
+                    if !out[j].0.blocks.contains(&block.node) {
+                        out[j].0.blocks.push(block.node);
+                    }
+                }
                 None => {
                     at.insert(i, out.len());
                     out.push((
@@ -486,6 +507,9 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
                             node: e.node,
                             key: e.key.clone(),
                             label: e.label.clone(),
+                            element: i,
+                            ink,
+                            blocks: vec![block.node],
                         },
                         skipped,
                     ));
@@ -494,6 +518,20 @@ fn text_candidates(page: &Page, model: &Model, blocks: &[&Block]) -> Vec<(Text, 
         }
     }
     out
+}
+
+/// The border box of element `i`, or of its nearest ancestor with an area.
+fn boxed(model: &Model, mut i: usize) -> Rect {
+    loop {
+        let e = &model.elements[i];
+        if e.rect.width > 0.0 && e.rect.height > 0.0 {
+            return e.rect;
+        }
+        match e.parent {
+            Some(p) => i = p,
+            None => return e.rect,
+        }
+    }
 }
 
 /// Whether the text of `node` is all white space, `None` when it has none.
@@ -584,6 +622,201 @@ fn unknown_reason(layers: &[Layer]) -> Reason {
     Reason::Unresolved
 }
 
+/// Whether nothing but its ancestors' backgrounds is drawn under `text`'s
+/// glyphs, so where positioning stacks it does not change its backdrop: no
+/// other text or painted box touches the glyphs, and they lie inside every
+/// ancestor background they are composited over, clear of its border. A
+/// positioned box that content scrolls under (fixed, or absolute across a
+/// scroll container) is never alone: the page shows its backdrop at one
+/// scroll offset only.
+fn alone(page: &Page, model: &Model, texts: &[(Text, bool)], text: &Text) -> bool {
+    let touches = |area: Rect| {
+        text.ink.iter().any(|ink| {
+            ink.intersect(&area)
+                .is_some_and(|r| r.width > 0.5 && r.height > 0.5)
+        })
+    };
+    let inside = |area: Rect| {
+        text.ink.iter().all(|r| {
+            r.x >= area.x - 0.5
+                && r.y >= area.y - 0.5
+                && r.right() <= area.right() + 0.5
+                && r.bottom() <= area.bottom() + 0.5
+        })
+    };
+    if text.ink.is_empty() {
+        return false;
+    }
+    let mut chain = HashSet::new();
+    let mut covered = false;
+    let mut opaque_so_far = true;
+    let mut current = Some(text.element);
+    while let Some(i) = current {
+        chain.insert(i);
+        let e = &model.elements[i];
+        current = e.parent;
+        if covered || matches!(e.tag.as_str(), "html" | "body") {
+            continue;
+        }
+        let Some(node) = page.doc.get_node(e.node) else {
+            return false;
+        };
+        let Some(styles) = node.primary_styles() else {
+            return false;
+        };
+        let background = styles.get_background();
+        let colour = rgba(styles.resolve_color(&background.background_color));
+        let image = background
+            .background_image
+            .0
+            .iter()
+            .any(|i| !matches!(i, Image::None));
+        if (colour[3] > 0.0 || image) && !inside(e.rect) {
+            return false;
+        }
+        let effects = styles.get_effects();
+        let band = effects
+            .box_shadow
+            .0
+            .iter()
+            .filter(|s| s.inset)
+            .map(|s| {
+                s.base.horizontal.px().abs().max(s.base.vertical.px().abs())
+                    + s.base.blur.px()
+                    + s.spread.px().max(0.0)
+            })
+            .fold(0.0f32, f32::max);
+        let border = node.final_layout().border;
+        if border.left + border.top + border.right + border.bottom + band > 0.0
+            && !inside(Rect {
+                x: e.rect.x + border.left + band,
+                y: e.rect.y + border.top + band,
+                width: e.rect.width - border.left - border.right - 2.0 * band,
+                height: e.rect.height - border.top - border.bottom - 2.0 * band,
+            })
+        {
+            return false;
+        }
+        opaque_so_far &= effects.opacity >= 0.999;
+        covered = opaque_so_far && colour[3] >= 0.999 && !image;
+        if !covered && scrolled_under(model, i, *styles.get_box().get_position()) {
+            return false;
+        }
+    }
+    let pseudo_painted = |id: NodeId| {
+        let Some(node) = page.doc.get_node(id) else {
+            return false;
+        };
+        [node.before(), node.after()]
+            .into_iter()
+            .flatten()
+            .any(|p| {
+                page.doc.get_node(p).is_some_and(|n| {
+                    n.primary_styles().is_some_and(|s| {
+                        !s.get_box().display.is_none()
+                            && crate::geometry::has_panel(&s)
+                            && page.doc.get_client_bounding_rect(p).is_some_and(|r| {
+                                touches(outset(
+                                    &s,
+                                    Rect {
+                                        x: r.x as f32,
+                                        y: r.y as f32,
+                                        width: r.width as f32,
+                                        height: r.height as f32,
+                                    },
+                                ))
+                            })
+                    })
+                })
+            })
+    };
+    for (j, e) in model.elements.iter().enumerate() {
+        if pseudo_painted(e.node) {
+            return false;
+        }
+        if chain.contains(&j) || !e.painted {
+            continue;
+        }
+        let paints = e.panel
+            || e.kind == crate::geometry::Kind::Media
+            || matches!(
+                e.tag.as_str(),
+                "input" | "select" | "textarea" | "button" | "progress" | "meter"
+            );
+        let outlined = page
+            .doc
+            .get_node(e.node)
+            .and_then(|n| n.primary_styles())
+            .map(|s| {
+                let area = outset(&s, e.rect);
+                (area != e.rect, area)
+            });
+        let (decorated, area) = outlined.unwrap_or((false, e.rect));
+        if (paints || decorated) && touches(area) {
+            return false;
+        }
+    }
+    texts
+        .iter()
+        .filter(|(t, _)| {
+            t.element != text.element
+                && model.elements[t.element].painted
+                && !t.blocks.iter().any(|b| text.blocks.contains(b))
+        })
+        .all(|(t, _)| t.ink.iter().all(|&r| !touches(r)))
+}
+
+/// Whether content can scroll under element `i`: it is fixed, or absolute
+/// with a scroll container between it and the positioned box it is placed in.
+fn scrolled_under(model: &Model, i: usize, position: Position) -> bool {
+    match position {
+        Position::Fixed => true,
+        Position::Absolute => {
+            let mut current = model.elements[i].parent;
+            while let Some(p) = current {
+                let e = &model.elements[p];
+                if e.placed {
+                    return false;
+                }
+                if e.scrolls {
+                    return true;
+                }
+                current = e.parent;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The border box grown by its outer shadows and outline, where it paints.
+fn outset(styles: &ComputedValues, rect: Rect) -> Rect {
+    let mut grow = 0.0f32;
+    for s in styles
+        .get_effects()
+        .box_shadow
+        .0
+        .iter()
+        .filter(|s| !s.inset)
+    {
+        let reach = s.base.horizontal.px().abs().max(s.base.vertical.px().abs())
+            + s.base.blur.px()
+            + s.spread.px();
+        grow = grow.max(reach);
+    }
+    let outline = styles.get_outline();
+    if !outline.outline_style.none_or_hidden() {
+        grow = grow
+            .max(outline.outline_width.0.to_f32_px() + outline.outline_offset.to_f32_px().max(0.0));
+    }
+    Rect {
+        x: rect.x - grow,
+        y: rect.y - grow,
+        width: rect.width + 2.0 * grow,
+        height: rect.height + 2.0 * grow,
+    }
+}
+
 /// What contrast found for one text element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -606,6 +839,12 @@ fn canvas(page: &Page, dark: bool) -> Pixel {
 }
 
 fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
+    measure_over(page, node, canvas, false)
+}
+
+/// With `alone`, positioned ancestors are painted over their own ancestors:
+/// [`alone`] proved nothing else is drawn under the text.
+fn measure_over(page: &Page, node: NodeId, canvas: Pixel, alone: bool) -> Option<Measure> {
     let styles = page.doc.get_node(node)?.primary_styles()?;
     let text = rgba(styles.clone_color());
     if text[3] == 0.0 {
@@ -613,7 +852,12 @@ fn measure(page: &Page, node: NodeId, canvas: Pixel) -> Option<Measure> {
     }
     let needed = needed(&styles);
     let shadow = !styles.slow_clone_text_shadow().0.is_empty();
-    let layers = layers(page, node);
+    let mut layers = layers(page, node);
+    if alone {
+        for layer in &mut layers {
+            layer.layered = false;
+        }
+    }
     let Some(combinations) = combinations(&layers) else {
         let (under, over) = paint(&layers, &[], canvas, text);
         return Some(Measure {
@@ -758,18 +1002,6 @@ pub fn contrast_ratios(page: &Page, size: Size, dark: bool) -> Vec<(String, f32,
         .collect()
 }
 
-pub(crate) fn contrast_of<'a>(
-    page: &Page,
-    elements: impl IntoIterator<Item = &'a Text>,
-    dark: bool,
-) -> Vec<Hit> {
-    let canvas = canvas(page, dark);
-    elements
-        .into_iter()
-        .filter_map(|e| contrast_hit(e, &measure(page, e.node, canvas)?))
-        .collect()
-}
-
 /// [`contrast`], with what it found for every text element: `(path, outcome)`.
 pub(crate) fn contrast_checked(
     page: &Page,
@@ -780,18 +1012,28 @@ pub(crate) fn contrast_checked(
     let canvas = canvas(page, dark);
     let mut hits = Vec::new();
     let mut outcomes = Vec::new();
-    for (e, skipped) in text_candidates(page, model, blocks) {
-        let measured = if skipped {
+    let candidates = text_candidates(page, model, blocks);
+    for (e, skipped) in &candidates {
+        let measured = if *skipped {
             None
         } else {
-            measure(page, e.node, canvas)
+            measure(page, e.node, canvas).and_then(|m| {
+                if m.unknown
+                    && m.reason == Reason::PositionedOverlap
+                    && alone(page, model, &candidates, e)
+                {
+                    measure_over(page, e.node, canvas, true)
+                } else {
+                    Some(m)
+                }
+            })
         };
         let Some(m) = measured else {
             outcomes.push((e.key.clone(), Outcome::Skipped));
             continue;
         };
         outcomes.push((e.key.clone(), outcome(&m)));
-        hits.extend(contrast_hit(&e, &m));
+        hits.extend(contrast_hit(e, &m));
     }
     (hits, outcomes)
 }

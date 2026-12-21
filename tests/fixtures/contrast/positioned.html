@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+@font-face { font-family: "Site"; src: url("fonts/DejaVuSans-Latin.ttf"); }
+body { margin: 0; padding: 16px; font: 16px/1.4 "Site"; color: #111; background: #fff; }
+section { position: relative; height: 72px; margin-bottom: 16px; }
+.rows { position: absolute; top: 0; left: 0; right: 0; }
+.row { height: 24px; }
+.row.add { background: rgba(0, 160, 0, 0.15); }
+.row.sel { box-shadow: inset 0 0 0 999px rgba(0, 0, 255, 0.3); }
+.probe { position: absolute; top: 0; left: 0; visibility: hidden; }
+.ok { color: #333; }
+.faint { color: #aaa; }
+.over { position: absolute; top: 0; left: 0; margin: 0; }
+.tint { height: 24px; background: rgba(255, 0, 0, 0.2); }
+.below { position: absolute; top: 40px; left: 0; }
+.scroller { height: 48px; overflow: auto; }
+.pinned { position: absolute; top: 0; left: 260px; }
+.stack p { margin: 0; }
+.fixed { position: fixed; bottom: 0; left: 0; }
+</style></head><body>
+<section class="list"><span class="probe">00000000000000</span><div class="rows">
+<div class="row"><span class="ok">context line</span></div>
+<div class="row add"><span class="faint">added line</span></div>
+<div class="row sel"><span class="ok">selected line</span></div>
+</div></section>
+<section class="photo"><img src="photo.png" width="200" height="60" alt=""><p class="over">Caption</p></section>
+<section class="stack"><p>Text beneath</p><span class="over">Overlay</span></section>
+<section class="out"><div class="tint"><span class="below">Below its tint</span></div></section>
+<section class="pin"><div class="scroller"><p>Scrolled text</p><p>More scrolled text</p><p>Even more</p><span class="pinned">Pinned</span></div></section>
+<div class="fixed">Fixed footer</div>
+</body></html>

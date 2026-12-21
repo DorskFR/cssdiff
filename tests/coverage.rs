@@ -15,7 +15,7 @@ body { margin: 0; font: 16px/1.4 "Site"; color: #111; background: #fff; }
 <p class="solid">Solid</p>
 <p class="gradient">Gradient</p>
 <p class="image">Image</p>
-<div class="hero"><p class="caption">Overlay</p></div>
+<div class="hero"><img src="hero.png" width="200" height="80" alt=""><p class="caption">Overlay</p></div>
 </body></html>"#;
 
 const EXCEPTIONS: &str = r#"{"constraints": {"contrast-exceptions": [
@@ -290,4 +290,81 @@ fn disabled_controls_are_skipped_and_enabled_ones_pass() {
     assert_eq!(coverage["checked"], 4, "{coverage}");
     assert_eq!(coverage["passed"], 4, "{coverage}");
     assert_eq!(coverage["skipped"], 3, "{coverage}");
+}
+
+#[test]
+fn positioned_text_is_measured_only_when_nothing_else_is_under_it() {
+    let dir = fixture("positioned.html");
+    let out = Command::new(env!("CARGO_BIN_EXE_cssdiff"))
+        .args(["layout", "--json", "--rule", "contrast", "-v", "390x844"])
+        .args(["--state", "none", "--require-contrast-coverage", "0"])
+        .arg(dir.path().join("index.html"))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings: Vec<(String, String, String)> = report["pages"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["element"].as_str().unwrap().to_string(),
+                f["severity"].as_str().unwrap().to_string(),
+                f["reason"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let finding = |element: &str, severity: &str, reason: &str| {
+        (
+            element.to_string(),
+            severity.to_string(),
+            reason.to_string(),
+        )
+    };
+    assert_eq!(
+        findings,
+        [
+            finding(
+                "html > body > section.list > div.rows > div.row.add[2] > span.faint",
+                "error",
+                ""
+            ),
+            finding(
+                "html > body > section.list > div.rows > div.row.sel[3] > span.ok",
+                "unverified",
+                "positioned-overlap"
+            ),
+            finding(
+                "html > body > section.photo[2] > p.over",
+                "unverified",
+                "positioned-overlap"
+            ),
+            finding(
+                "html > body > section.stack[3] > span.over",
+                "unverified",
+                "positioned-overlap"
+            ),
+            finding(
+                "html > body > section.out[4] > div.tint > span.below",
+                "unverified",
+                "positioned-overlap"
+            ),
+            finding(
+                "html > body > section.pin[5] > div.scroller > span.pinned",
+                "unverified",
+                "positioned-overlap"
+            ),
+            finding(
+                "html > body > div.fixed",
+                "unverified",
+                "positioned-overlap"
+            ),
+        ],
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let coverage = &report["pages"][0]["coverage"][0];
+    assert_eq!(coverage["passed"], 5, "{coverage}");
+    assert_eq!(coverage["failed"], 1, "{coverage}");
+    assert_eq!(coverage["reasons"]["positioned-overlap"], 6, "{coverage}");
 }
