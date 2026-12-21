@@ -870,7 +870,8 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
         if e.rect.x + dx >= width || e.rect.right() + dx <= 0.0 {
             continue;
         }
-        let band = match *styles.get_box().get_position() {
+        let position = *styles.get_box().get_position();
+        let band = match position {
             Position::Fixed => Some((e.rect.y, e.rect.bottom())),
             Position::Sticky if scrolls_with_viewport(model, i) => {
                 let px = |id| {
@@ -892,6 +893,13 @@ pub(crate) fn bars(page: &Page, model: &Model, size: Size) -> Vec<Bar> {
             continue;
         };
         if e.rect.width < width / 2.0 || bottom <= 0.0 || top >= height {
+            continue;
+        }
+        if position == Position::Fixed
+            && top <= 0.0
+            && bottom >= height
+            && scrolls_inside(page, model, i)
+        {
             continue;
         }
         bars.push(Bar {
@@ -989,6 +997,21 @@ fn within(outer: &str, inner: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A full-height fixed box whose content scrolls inside it is the page's own viewport: an app shell.
+fn scrolls_inside(page: &Page, model: &Model, element: usize) -> bool {
+    use style::computed_values::overflow_y::T as Overflow;
+    let key = &model.elements[element].key;
+    model.elements.iter().any(|d| {
+        d.scrolls
+            && within(key, &d.key)
+            && page
+                .doc
+                .get_node(d.node)
+                .and_then(|n| n.primary_styles())
+                .is_some_and(|s| matches!(s.clone_overflow_y(), Overflow::Auto | Overflow::Scroll))
+    })
 }
 
 fn scrolls_with_viewport(model: &Model, element: usize) -> bool {
