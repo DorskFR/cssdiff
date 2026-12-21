@@ -99,6 +99,8 @@ pub(crate) struct Element {
     pub(crate) layered: bool,
     /// `position: absolute | fixed` itself: out of its parent's flow.
     pub(crate) positioned: bool,
+    /// `position` other than `static`: absolute descendants are placed in it.
+    pub(crate) placed: bool,
     /// Where the element can be seen through the scroll containers and clips around it.
     pub(crate) frame: Option<Rect>,
     pub(crate) in_table: bool,
@@ -379,6 +381,7 @@ impl<'a> Model<'a> {
                 *styles.get_box().get_position(),
                 Position::Absolute | Position::Fixed
             );
+            let placed = *styles.get_box().get_position() != Position::Static;
             let layered = state.layered || positioned;
             let own_clip = clip_region(&styles, rect);
             let clip = match (state.clip, own_clip) {
@@ -477,6 +480,7 @@ impl<'a> Model<'a> {
                 painted: styles.clone_visibility() == Visibility::Visible && !transparent,
                 layered,
                 positioned,
+                placed,
                 frame: clip,
                 in_table: state.in_table,
                 inline: node.inline_fragment_boxes().is_some(),
